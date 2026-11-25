@@ -1,0 +1,4020 @@
+# macOS migration
+
+The goal is a native Apple Silicon version of the complete ALIEN application,
+including its artificial-life engine, scene persistence, CLI, GUI, and rendering.
+The CUDA and HIP implementations must remain supported.
+
+## Current implementation
+
+The implementation provides a Metal physics engine, a GPU-independent build of
+the shared C++ libraries, and an experimental production CLI using the Metal
+worker. This is not yet a complete simulation backend or a supported macOS
+release of ALIEN.
+
+Implemented:
+
+- C++/Metal buffer layouts with compile-time size and alignment checks.
+- Metal device discovery, runtime shader compilation, buffers, command submission,
+  device-dependent threadgroup sizing, and GPU error reporting.
+- Periodic world geometry, linear spring forces, angular connection forces,
+  velocity Verlet integration, and prescribed motion for static objects.
+- SPH density, pressure, viscosity, overlap correction, fluid/boundary reactions,
+  and static-object collision forces, using ALIEN's existing force formulas and
+  timestep ordering. Particle types and creature construction identities are carried
+  into the Metal buffers.
+- Global friction and inner friction. Angular forces and inner friction follow the
+  every-third-timestep schedule. The clock also advances for empty simulations.
+- Circular and rectangular parameter layers with opacity, fadeout, periodic motion,
+  and ordered friction blending. Linear, central, radial, and time-varying Perlin
+  force fields use the original CUDA formulas, with shared Perlin source code.
+- Overstretch bond breaking using the smaller endpoint color threshold. Deletions
+  are detected after positions advance and committed after the current timestep's
+  forces and friction, preserving cyclic reference angles.
+- Force-triggered stochastic bond decay, using raw SPH/collision forces, strict
+  color thresholds, and ordered maximum-force layers. Seeded GPU random streams
+  preserve reproducibility across step batches.
+- Sticky-object fusion with ordered fusion-velocity layers, six reserved connection
+  slots per object, two-endpoint rollback, and cyclic reference-angle insertion.
+  Growth and pending deletions are committed together before rebuilding incoming
+  indices on the GPU.
+- Dynamic inner friction for growing graphs. Device-coherent pair locks protect
+  velocity updates; conflicting directed edges are retried until all are processed.
+- Solid-cluster rigidity with ordered layer blending and squared object stiffness.
+  GPU member indexing and reductions handle both small and large clusters.
+- Energy-particle motion and reflection from moving solid bonds, including periodic
+  boundaries, relative wall velocity, clearance, and the three-bounce limit.
+- Energy-particle merging with energy-weighted velocity, device-coherent pair
+  locks, persistent IDs, and GPU compaction of deleted particles.
+- Absorption into free-cell energy or cell raw energy, with construction/static
+  eligibility, absorption history, receiver-color layers, and merge precedence.
+- Stochastic energy-particle splitting, GPU population growth, stable child IDs,
+  and random streams carried through compaction and resizing.
+- Object radiation from usable and raw energy pools, ordered strength layers,
+  strict age/energy thresholds, and basic cell/free-cell age advancement.
+- Radiation-source routing with circular and rectangular sampling, fixed or outward
+  directions, source weights, disabling layers, periodic motion, and source readback.
+- External-energy backflow with per-color factors, whole-credit cap rejection,
+  a software binary64 GPU ledger, and float rounding between timesteps.
+- Source inflow from finite or unlimited external-energy pools, partial grants,
+  per-color rates, bounded GPU particle creation, and shared birth ID allocation.
+- Energy-particle conversion into free cells, GPU object-buffer growth, stable
+  object IDs, newborn defaults, and validated readback of a growing scene.
+- Color-transition aging with per-color durations and targets, first-covered-layer
+  selection, strict thresholds, age reset/wrap, and scene readback of new colors.
+- Cell activation countdowns, staged state transitions, constructor offspring
+  confirmation, and periodic creature head updates with connection-angle propagation.
+  Cell/creature metadata survives buffer growth and validated scene readback.
+- Usable-energy sharing and digestor raw-energy conduction over the current GPU
+  connection graph, with constructor priority and layered donor minimum energy.
+- Neural signals with quantized weights, memory gating, all activation functions,
+  telemetry, highlights, cell-event lifetimes, and digestor raw-to-usable conversion.
+- Square/sawtooth generators and delay, integrator, recorder, and storage memory
+  cells, including pulse counters, pooled signal entries, and process-state readback.
+- Depot energy storage/withdrawal and inter-creature communication with lineage,
+  color, direction, range, and distance-priority rules.
+- Sensors for energy, solids, free cells, and creatures, with density/occupancy
+  snapshots, own-connection and solid blocking, cached-target relocation, output
+  channels, and sparse attacker tags. Broader CUDA sensor validation is pending.
+- Attacks on free cells and sensor-tagged creatures, passive anti-attacker
+  defenders, lineage/offspring/size protections, layered food chains and costs,
+  ordered energy-pool withdrawal, events, and cost-particle emission.
+- Injector target selection, anti-injector cost multipliers, GPU creature cloning,
+  constructor resets, and cost radiation. Twenty-six deterministic, three shared-genome
+  contention, and seven randomized-cost CUDA cases cover injection and live readback.
+  Heterogeneous competing genomes and mixed construction remain validation work.
+- All six muscle modes with CUDA scheduling, original-angle head references,
+  reciprocal bond changes, per-cell impulse limits, executed-movement costs,
+  source routing/backflow, and shared birth allocation. Construction-time restoration
+  and broader concurrent/physically active creature validation remain pending.
+- Void energy redistribution, muscle-angle restoration, instant cell removal, and
+  stable GPU compaction of surviving objects, state planes, and connection indices.
+  General cell/free-cell decay with layered energy thresholds and death probabilities,
+  per-color age limits, preview-cell behavior, and retained per-object random streams.
+  CUDA checks cover deterministic timing and randomized cell/free-cell survival,
+  layered probability, and recycling; mixed death/birth stress and creature/genome
+  heap collection remain pending.
+- Detonator activation/countdowns, blast impulses, chain activation, and expanding
+  shock waves, with event timing and scene readback. Deterministic and isolated
+  concurrent CUDA checks cover ready-chain scheduling, probability, and bounded
+  overlapping impulses. Larger mixed-scene stress remains a validation gate.
+- Initial reconnectors for solids, free cells, and foreign creatures, with color,
+  size, lineage, connectivity, and crossing-bond filters, deferred reciprocal graph
+  edits, and validated state readback. Forty-four dedicated CUDA cases cover
+  selection, capacity ordering, removal, geometric rollback, cadence, and compaction.
+- Constructor preparation with trigger and finished-gene gating, transitive
+  reserves, proportional external-energy grants, and per-creature inflow claims.
+  Thirty-four underfunded CUDA scenes pass. Opt-in construction creates cells from
+  genome templates, extends branches and shapes, and clones and separates offspring
+  from already mutated parents. Construction is disabled in application settings.
+  An additional opt-in genome pool now clones
+  genome templates, applies neuron, connection-weight, geometry, genome-wide
+  customization, cell properties, cell-type mode, cell-type, and void mutations, and updates accumulated mutations and lineage IDs.
+  The GPU also cleans disconnected node components, breaks non-root gene cycles,
+  prunes unreachable genes, limits separation targets, and rebuilds transitive
+  construction budgets. Other mutation families and genome pool collection remain
+  pending.
+- A live scene export view that retains metadata reachable from current cells,
+  shares referenced genomes, and preserves heap history for later readback.
+- GPU rebuilding of incoming connection indices using a hierarchical exclusive
+  prefix sum and scatter. Small counts decide rebuilding and object compaction;
+  graph data stays on the GPU.
+- An atomic spatial grid with index-based linked lists and neighbor queries.
+- Conversion between ALIEN object IDs and GPU buffer indices. Position and velocity
+  readback preserves scene metadata and validates the entire update before applying it.
+- Tests covering physical results, exhaustive neighbor comparisons, dense grids,
+  resizing, invalid inputs, scene conversion, and JSON serialization of GPU results.
+- CPU builds of Base, Data, EngineInterface, Network, McpTools, PersisterInterface,
+  and Video, with their GPU-independent test suites.
+- macOS executable path discovery and opening links using the system `open` program.
+- A portable enumeration adapter and Base64 encoding without unsupported C++ range adapters.
+
+The Metal backend lives under `source/Engine/Impl/Metal`. It currently exposes a
+physics prototype, not an implementation of the complete SimulationFacade.
+
+SPH is explicitly enabled through `PhysicsSettings::enableFluidForces`. Its default
+is off for the isolated spring probe. The default friction coefficients of the
+prototype are zero. `MetalPhysicsSettingsConverter` maps the implemented physics
+and layer settings from ALIEN simulation parameters. Complete parameter behavior
+and production-facade integration remain pending.
+
+The shared test port also fixes two existing test lifetime/initialization errors
+and supplies the missing comparison for quantized neural weights.
+
+### Initial verification
+
+On November 21, 2026, the code was built with Apple Clang 21 on an Apple M5 Pro.
+All six shared test executables passed. The 11 standalone Metal physics checks and
+six scene integration checks passed, including a run with Metal API validation and
+GPU shader validation enabled. Validation caught and helped fix an undersized
+placeholder buffer when a scene has no connections.
+
+Three existing video encoding tests were skipped because the host's FFmpeg fails
+to start: its `libx265.215.dylib` dependency is missing. Video encoding therefore
+initially required a separate working encoder installation.
+
+An illustrative spring-lattice probe used 16,384 particles and 65,024 directed
+connections. One run completed 100 timed steps in 0.02065 seconds, approximately
+4,842 steps per second. This is a prototype workload, not a full-engine benchmark
+or a comparison against CUDA. Windows and HIP validation remain pending; the
+later CUDA reference verification is recorded below.
+
+### Extended physics verification
+
+Angular forces have analytic checks for force/torque balance, periodic directions,
+degenerate connections, and timestep cadence. SPH has analytic density/pressure and
+viscosity cases, collision and boundary reaction checks, and an exhaustive CPU
+neighbor reference evaluated across multiple timesteps with density history.
+Friction tests cover prescribed static velocities, directed connection processing,
+cadence, momentum conservation, and kinetic energy dissipation.
+
+Inner friction uses host-built edge batches with disjoint endpoints, so each batch
+can update velocities without simultaneous writes to the same particle. Every
+directed connection is processed. CUDA interleaves these operations with atomics;
+cross-backend bitwise agreement is not expected. The reference scenes below check
+momentum conservation and energy dissipation for this case.
+
+Metal scans complete spatial-grid chains and deterministically chooses the closest
+static object. CUDA currently bounds these scans and the fixed-object pool at ten
+entries. Dense scenes require dedicated CUDA comparisons before claiming equivalent
+behavior for the full simulator.
+
+A fluid probe with 4,096 particles completed 1,000 timed steps in 0.2907 seconds on
+the M5 Pro and produced finite particle state. A 16,384-particle probe completed
+100 fluid steps in 0.04588 seconds. These are illustrative physics workloads, not
+full artificial-life simulation benchmarks.
+
+The extended suite contains 21 Metal motion/angular/friction checks, 11 SPH checks,
+and eight ALIEN scene integration checks. All pass with Metal API and GPU shader
+validation enabled, alongside the six shared CPU test executables.
+
+Video encoding was subsequently verified using a private, self-contained FFmpeg
+9.0 binary supplied by `imageio-ffmpeg==0.8.1` under `build-agent-tools`. All 21 video
+tests pass with that encoder on `PATH`, including the three previously skipped
+cases. The broken system installation was left unchanged. A working `ffmpeg` on
+`PATH` remains necessary to exercise encoding tests and the non-Windows video writer.
+That combined run passed all 430 test cases across nine executables, with no skips
+and with Metal API/GPU validation enabled.
+
+### Dynamic graph verification
+
+The graph suite adds 13 checks for deferred deletion, post-position stretch
+detection, color thresholds, periodic distance, static bonds, cyclic angle merging,
+angular-index rebuilding, and friction after deletion. Prefix scans are checked
+against the graph's exact incoming-edge structure for partial blocks, high incoming
+degree, and a 262,657-particle graph spanning multiple recursive scan levels.
+
+`PhysicsSettings::enableBondBreaking` explicitly enables this prototype feature.
+`getConnectionStorage()` returns the allocated buffer, which may contain unused
+tail slots after deletion. The live graph is described by each particle's
+`connectionStart` and `connectionCount`; `analyzeConnections()` exposes its incoming
+index for validation. The graph-aware scene readback overload uses those ranges,
+preserves object IDs even after reordering, and rejects invalid updates before
+changing the ALIEN description.
+
+At this checkpoint the suite passed all 447 test cases across ten executables with
+no skips, using the private encoder and Metal API/GPU validation. Connection
+creation through biological processors and object removal remain pending.
+The existing friction batches remain valid for deletion-only changes; growing
+graphs will need their schedules rebuilt.
+
+## Build the standalone Metal prototype
+
+Requirements: an Apple Silicon Mac, macOS 15 or newer, Xcode command-line tools,
+and CMake 3.31 or newer. This build uses Apple's frameworks and has no vcpkg,
+CUDA, HIP, or Ninja requirement. Kernels are embedded and compiled by Metal at
+runtime; the optional offline Metal compiler is not required.
+
+From the repository root:
+
+```sh
+cmake --preset macos-metal-agent
+cmake --build --preset macos-metal-agent -j 8
+ctest --preset macos-metal-agent
+./build-agent-metal/alien-metal-probe 16384 100
+./build-agent-metal/alien-metal-probe 16384 100 fluid
+```
+
+The probe measures either a connected spring lattice or unconnected fluid
+particles. It does not load `.sim` files or measure full ALIEN simulation performance.
+Shader compilation and initial upload are excluded from the timed steps;
+synchronous CPU submission is included.
+
+After changing shared GPU structs or layouts, rebuild with `--clean-first`.
+For API and GPU memory validation:
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ctest --preset macos-metal-agent
+```
+
+GPU tests require an interactive macOS session with access to Metal. A sandbox or
+headless runner may return no Metal device. Missing devices and shader compilation
+failures are test failures, not successful skips.
+
+## Build shared libraries and integration tests
+
+The shared code requires a recent C++23 compiler/library. The initial port has
+been built with Apple Clang 21. Other Xcode versions still need validation.
+
+Use a separate checkout of the pinned vcpkg revision so the repository's submodule
+remains unchanged:
+
+```sh
+git clone --local external/vcpkg build-agent-deps/vcpkg
+./build-agent-deps/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+cmake --preset core-tests-agent \
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/build-agent-deps/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+    -DALIEN_BUILD_METAL_PROTOTYPE=OFF
+cmake --build --preset core-tests-agent -j 8
+ctest --preset core-tests-agent
+```
+
+For the combined shared/Metal build, use the dedicated macOS preset. Its overlay
+triplet builds all dependencies with a macOS 15 deployment target; using libraries
+built for a newer OS does not establish deployment compatibility:
+
+```sh
+cmake --preset macos-core-agent \
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/build-agent-deps/vcpkg/scripts/buildsystems/vcpkg.cmake"
+cmake --build --preset macos-core-agent -j 8
+ctest --preset macos-core-agent
+```
+
+The `desktop` vcpkg feature remains enabled by default for existing builds. The
+core build disables default features to avoid installing Vulkan, GLFW, and ImPlot.
+Core-only and Metal prototype builds do not produce `alien` or `alien-cli`.
+
+To build the experimental production CLI with Metal, enable it explicitly in the
+combined macOS build:
+
+```sh
+cmake --preset macos-core-agent \
+    -DCMAKE_TOOLCHAIN_FILE="$PWD/build-agent-deps/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+    -DALIEN_BUILD_METAL_CLI=ON
+cmake --build --preset macos-core-agent --target alien-cli -j 8
+./build-agent-macos/alien-cli -i input.sim -o output.sim -t 100 --plain --no-count-as-active
+```
+
+This uses the production CLI and native simulation file format with the Metal
+worker. Unsupported engine mutation families and application operations still
+fail explicitly. The GUI executable `alien` is not part of this build. Complete
+stochastic save/resume equivalence, full-scene engine coverage, and sustained
+performance remain migration gates.
+
+## Compare CUDA and Metal physics captures
+
+The shared `PhysicsReferenceCases` library defines 572 scenes covering free
+motion, periodic springs, angular forces, SPH pressure and viscosity, fluid/solid
+boundaries, static collisions, overlap correction, bond breaking, friction, moving
+layers, opacity/fadeout blending, all four force-field types, and stochastic bond
+decay, fusion, cyclic insertion, insertion/deletion ordering, and friction after
+graph growth. Later cases cover energy particles, radiation and external-energy
+budgets, cell states and signals, sensors, communication, attacks, injection, muscles,
+void processing, cell/free-cell decay, detonators, reconnectors, and constructor
+preparation, same-creature births, offspring, genome copying, neural mutation, geometry, customization, cell-property, cell-type and mode mutations, void mutation, gene pruning, and graph cleanup, as detailed
+in the verification sections below.
+Both capture applications load those same descriptions and record positions,
+velocities, connection targets, distances, and cyclic angles at fixed timesteps.
+These scenes exercise a physics subset; they do not establish equivalence of the
+full simulation. The source-tree `CudaPhysicsReference.json.gz` includes the original
+source revision, GPU, compiler, CUDA version, and fixture source hashes. The baseline
+is stored as deterministic gzip; the comparator accepts either plain JSON or gzip
+without changing the decoded capture or numerical tolerances.
+
+The combined core/Metal and headless CUDA test builds require Python 3. CTest
+captures the active backend and compares it against that original CUDA recording
+automatically. CTest fixtures ensure capture runs before comparison, including
+when selecting only the comparison test. It also runs the comparator's 390
+unit tests. The standalone Metal prototype does not require Python.
+
+On a Linux NVIDIA machine with a CUDA toolkit, C++23 compiler, and the pinned vcpkg
+checkout available:
+
+```sh
+cmake --preset cuda-tests-agent
+cmake --build --preset cuda-tests-agent -j 8
+ctest --preset cuda-tests-agent
+./build-agent-cuda/alien-cuda-reference cuda-physics-reference.json
+```
+
+Set `CUDA_VISIBLE_DEVICES` before configuring, building, and running on a shared
+host. Set `CMAKE_CUDA_ARCHITECTURES` explicitly when the build GPU differs from the
+target GPU. The headless build excludes Vulkan, GLFW, and the desktop application;
+it includes the existing CUDA engine and persistence tests. Use compatible C++
+and CUDA host compiler toolchains with a consistent sysroot.
+
+On the Mac, use the combined core/Metal build described above:
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+    ./build-agent-macos/alien-metal-reference metal-physics-reference.json
+python3 tools/compare_physics_references.py \
+    cuda-physics-reference.json metal-physics-reference.json \
+    --report physics-comparison.json
+python3 -m unittest discover -s tools/tests -v
+```
+
+The comparator requires matching cases, snapshots, object IDs, metadata, and
+connection topology. It allows cyclic rotations of connection lists and periodic
+position wrapping. Default numeric tolerances are `1e-4` absolute and `1e-5`
+relative; the report records these values and every mismatch. Missing cases,
+nonfinite values, and topology changes fail comparison. CUDA inner-friction
+updates can interleave differently, so that scene compares initial state,
+topology, momentum conservation, and kinetic-energy dissipation rather than
+requiring identical individual velocities. It must dissipate energy on both
+backends to pass.
+
+The force-decay cohort compares trajectories and surviving bond attributes while
+allowing different random bond selections. Each backend must delete reciprocal
+pairs, preserve a subset of the original graph, and never restore a deleted bond.
+For 256 independent collision-driven pairs, the accepted deletion fractions are
+`[0.12, 0.28]` after one step and `[0.37, 0.61]` after three steps. Backend fractions
+must also differ by at most `0.12`. A separate 4,096-pair GPU test checks the first
+step's configured 20-percent event rate within two percentage points.
+
+### CUDA reference verification
+
+On November 21, 2026, an isolated Linux build used the original engine sources
+from commit `54a34d5596c1af7f0d1bef12473029de98379b20`, with the headless build
+harness and shared capture fixtures added. It used CUDA 12.6.85, GCC 13.3, and
+an NVIDIA RTX 4500 Ada GPU. All eight shared/CUDA test executables passed
+(2,854 test cases passed, two existing constructor-energy cases were skipped,
+and two engine tests were disabled in the original sources);
+`EngineTests` took 85.30 seconds and the complete CTest run took 86.51 seconds.
+Video tests used a private FFmpeg 9.0.2 binary.
+
+The original CUDA capture and the Apple M5 Pro Metal capture passed all 13 scene
+comparisons at the default tolerances: 12 trajectory/topology comparisons and one
+inner-friction momentum/dissipation comparison. The largest absolute numeric
+difference across the deterministic cases was `4.76837158203125e-7`, in the
+fluid/solid boundary scene. This evidence covers the named small fixtures, not
+dense-grid behavior, biological processing, or complete simulation parity.
+
+The migration snapshot also completed a separate clean Linux/CUDA build and
+regression run. All 11 CTest entries passed in 91.67 seconds, including the
+reference capture/comparison and comparator unit tests. The C++ suites passed
+2,861 cases, with the same two constructor-energy skips and two disabled engine
+tests as the original baseline. The engine suite took 86.16 seconds. The Mac's
+combined core/Metal build passed all 13 CTest entries with Metal API and GPU shader
+validation enabled, including the automated original-CUDA comparison.
+
+### Layer and force-field verification
+
+The expanded corpus adds 14 CUDA/Metal comparisons for circular and rectangular
+friction layers, layer ordering, moving layers across periodic boundaries, linear
+and central fields, both radial orientations with drift, time-varying Perlin noise
+and its scale clamps, enabled zero-force layers, disabled layers, force/SPH
+ordering, and velocity limiting. All 27 scenes pass against the original CUDA
+engine at the same tolerances. The largest absolute difference among the new
+scenes was `1.043081283569336e-7`.
+
+Eight additional analytic GPU checks cover core/fadeout friction, rectangular
+corners, ordered blending, force/friction timestep ordering, prescribed static
+motion, empty-world layer movement, negative velocity wrapping, and invalid
+layer settings. The combined Mac build passes all 14 CTest entries with Metal API
+and GPU shader validation enabled: 455 C++ checks, the capture/comparison, and the
+seven Python comparator tests. The standalone prototype also passes its four GPU
+test executables after a clean rebuild. The expanded CUDA capture/comparison and
+comparator unit tests pass on the migration snapshot on Linux.
+
+### Stochastic decay verification
+
+Force decay adds nine focused checks, bringing the graph suite to 22 checks.
+They cover strict/color thresholds, maximum-force layer blending, deferred
+deletion, static objects, zero probability, raw force versus field-induced
+velocity, seed replay, and the configured event rate across 4,096 collision pairs.
+The shared corpus also checks a 256-pair cohort against CUDA while allowing
+different random selections. Trajectories, bond attributes, reciprocity, monotonic
+deletion, and the documented statistical bounds must all pass.
+
+Metal uses independent seeded PCG32 streams, following the
+[PCG reference implementation](https://www.pcg-random.org/using-pcg-c-basic.html),
+with a published reference-vector check. This differs from CUDA's shared random
+table and atomic draw order; matching seeds do not imply identical trajectories.
+Uploading a new particle set initializes new random states. Complete state
+persistence and broader biological stochastic validation remain pending. The
+adapted code's Apache-2.0 license is included under `external/pcg` and copied into
+the Metal build's `licenses/pcg` directory.
+
+### Dynamic graph and deployment verification
+
+Fusion captures candidates from the pre-movement state, creates reciprocal bonds
+after the current timestep's forces/friction, and uses the post-movement distance
+for the new rest length. Insertion preserves the original first connection and
+splits cyclic reference angles. Pending deletion flags move with shifted slots,
+so adding a bond cannot redirect a scheduled deletion to a different target.
+
+Twelve GPU checks cover eligibility, layered thresholds from either endpoint,
+capacity limits, deferred forces, later tearing, angle insertion, rollback,
+simultaneous growth/deletion, dense growth, multi-block incoming prefix rebuilding,
+and friction after growth. A high
+incoming-degree directed graph verifies that friction retries contended edges
+without dropping them. Candidate storage is bounded at `1000 + particleCount / 2`;
+overflow is reported through `GraphUpdateStats`. Candidate ordering and contention
+are not bitwise equivalent to CUDA, especially when its structural queue saturates.
+
+Seven additional CUDA/Metal scenes exercise the new behavior. All 37 comparisons
+pass: 34 trajectory/topology comparisons, two friction invariant comparisons, and
+one force-decay statistical comparison. Dense biological scenes still need
+dedicated comparisons.
+
+Device-coherent buffers and device-scoped fences use Metal 3.2, as specified in
+[Apple's Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf).
+The minimum deployment target is macOS 15. The `macos-core-agent` preset builds
+matching dependencies with the `arm64-macos15` overlay triplet. The executable and
+Boost.JSON archive were inspected and report a macOS 15 minimum, with no linker
+warnings about dependencies requiring a newer OS. Runtime validation was performed
+on macOS 26.5.1 with an Apple M5 Pro; macOS 15 runtime and older Apple Silicon
+hardware validation remain pending.
+
+This deployment build exposed a floating-point `std::from_chars` call requiring
+macOS 26. Serialization now uses precise Boost.JSON number parsing while preserving
+shortest float decimals, signed zero, and nonfinite values. Three new primitive
+serialization checks pass. The combined build passes all 16 CTest entries with
+Metal API and GPU shader validation enabled, covering 479 C++ checks, the reference
+capture/comparison, and nine comparator unit tests. The clean standalone Metal
+build also passes all five GPU executables. The Linux CUDA migration snapshot
+passes all 11 CTest entries in 97.82 seconds, including the full engine and
+persistence suites and the expanded reference comparison.
+
+### Rigidity and energy motion
+
+Rigidity runs every third timestep after friction and before structural graph
+updates. Only solids participate; static solids participate with their prescribed
+velocities, while other object types do not connect rigid clusters. The port keeps
+CUDA's three propagation passes and bounded walks, rather than assuming those
+passes always find complete connected components. In a branching graph, scheduling
+can change cluster membership. That reference case therefore checks linear and
+angular momentum conservation and energy dissipation, together with unchanged
+topology, instead of requiring identical per-object velocities.
+
+Member counts, hierarchical prefix scans, and scatter build cluster membership on
+the GPU. Small clusters use a bounded serial reduction per root. Larger clusters
+use indirect threadgroup dispatch and parallel reductions without floating-point
+atomics or CPU membership readback. Periodic centroids retain the source engine's
+integer-third boundary convention. Layer blending and squared stiffness determine
+the final velocity blend. Eleven focused rigidity tests cover these behaviors,
+including large clusters and membership spanning multiple scan blocks.
+
+Energy particles now have separate Metal buffers and stable-ID scene conversion.
+Their motion runs after fluid/field velocity updates and before object positions
+advance, matching the source engine. A GPU reduction measures solid connection
+reach before acceleration. Each energy thread searches the spatial grid for the
+earliest crossing with a solid-to-solid bond, reflects in the interpolated wall
+reference frame, and applies the source engine's clearance and three-bounce limit.
+Energy motion uses its own velocity without object friction or velocity clamping.
+The current Metal grid visits full cell chains; CUDA's ten-record traversal limit
+and scheduling-dependent tie breaking remain differences for dense cells.
+
+Ten focused GPU tests cover energy motion, and two additional scene tests cover
+stable IDs, validation before readback mutation, and serialization of energy
+results. These tests do not establish support for energy merging, absorption,
+splitting, transformation, radiation, or sources; those stages remain pending.
+
+The shared recording now includes energy IDs, color, energy, position, and velocity.
+All 62 CUDA/Metal comparisons pass: 58 trajectory/topology comparisons, two friction
+invariant comparisons, one rigidity invariant comparison, and one force-decay
+statistical comparison. The maximum recorded absolute error was approximately
+`5.31e-7`. The comparator has eleven unit tests, including failures for changed
+energy state and lost angular momentum. The recording includes hashes of the
+fixture sources and CUDA capture application for reproducibility.
+
+The combined macOS 15 deployment build passes all eighteen CTest entries with
+Metal API and GPU shader validation enabled, covering 502 C++ checks and eleven
+Python comparator tests. A clean standalone Metal build passes all seven GPU
+test executables. Validation still uses the M5 Pro/macOS 26 host described above;
+it does not establish runtime support on macOS 15 or earlier Apple Silicon chips.
+The NVIDIA migration snapshot also passes the updated CUDA capture, reference
+comparison, and comparator unit-test targets in 17.00 seconds. The earlier complete
+CUDA engine regression remains the most recent full-suite run; this increment
+changes Metal code and reference tooling, not the CUDA engine implementation.
+
+### Energy merging and compaction
+
+Energy merging uses the pre-movement energy grid and the source engine's strict
+squared-distance threshold of `0.5`. Both energies must exceed `1e-4`; zero and
+near-zero particles remain present. A successful merge preserves the target's ID
+and color, adds energy, sets the energy-weighted velocity, and clears the target's
+absorption history. Device-coherent, nonblocking pair locks protect every energy,
+velocity, and liveness update. Contended attempts can be dropped, as in CUDA.
+
+The Metal energy grid selects the highest buffer index in each occupied cell.
+CUDA's unsynchronized last-writer grid assignment can select a different target.
+Metal also separates movement and merging into ordered dispatches, whereas CUDA
+can interleave them within each far/near movement kernel. These differences can
+change survivor IDs, positions, and later trajectories. The reference comparisons
+for merging therefore validate each backend's energy, energy-weighted momentum,
+color retention, survivor count, monotonic ID deletion, and subsequent ballistic
+motion, rather than requiring identical survivors. Mixed moving/dense biological
+scenes still require validation with absorption and the other energy stages.
+
+Deleted energies are compacted on the GPU using hierarchical prefix sums and
+scatter. Energy data and stable-ID metadata move together. Energy scans have their
+own capacity and work without any simulation objects; unused capacity is zeroed
+before scans after the population shrinks. The host reads one live-count value,
+then swaps buffers. Scene readback removes only deleted IDs, preserves the order
+of surviving ALIEN descriptions, and validates the complete update before mutation.
+The uploaded capacity remains reserved until the next energy upload.
+
+Five new GPU checks cover merge eligibility, momentum, IDs, world wrapping,
+compaction across scan blocks, resizing, and 1,025 contending particles over eight
+timesteps. Two scene checks cover removal and serialization of survivors. Seven
+new CUDA reference scenes include a cohort of 300 independent pairs. All 69
+comparisons pass: 61 trajectory/topology comparisons and eight comparisons using
+physical invariants or decay statistics. Thirteen comparator unit tests include
+failures for energy transfer between unrelated pairs and resurrected IDs.
+
+The merge checkpoint passed all eighteen Mac CTest entries with 509 C++ checks and
+thirteen Python tests. The clean standalone Metal build passed seven executables.
+The NVIDIA migration reference targets passed in 19.17 seconds.
+
+### Energy absorption
+
+Absorption looks up the first object at the energy particle's updated position
+plus its full velocity, without multiplying that lookahead by the timestep.
+Solids and fluids do not absorb. Static free cells and ordinary static cells do
+not absorb; static digestor cells can. Cells under construction are excluded.
+The scene converter carries these eligibility flags and the receiver's energy
+into separate GPU buffers. Cell-state transitions and digestor processing are
+still unported; these flags describe the uploaded scene until that work is done.
+
+Absorption uses the receiver's color and position when blending radiation
+absorption layers in order. The port keeps the source's `1e-4` absorption cutoff,
+full absorption of particles below `0.01` energy, residual deletion threshold,
+and last-receiver history. History survives GPU compaction and is cleared by a
+successful merge. A qualifying merge candidate suppresses the source's absorption
+attempt even if the merge fails. Separate device-coherent receiver and particle
+locks protect transfers without floating-point atomics; contended attempts can
+be dropped, as in the CUDA implementation.
+
+Readback updates free-cell energy or cell raw energy, preserves other cell data,
+and validates the complete object-energy update before mutation. The reference
+capture now records object energy as well as energy-particle state. For cells,
+this field records raw energy; it does not claim complete cellular energy behavior.
+Absorption comparisons check transferred values, particle deletion, unchanged
+physical state, and energy conservation across each complete fixture.
+
+Seven focused GPU tests cover eligibility, partial transfers to successive
+receivers, lookahead, thresholds, layers, merge precedence, and 1,025 contending
+particles. Two additional scene tests cover energy conversion and serialization.
+Thirteen new CUDA reference cases bring the corpus to 82 passing comparisons,
+with fourteen comparator unit tests. Splitting, radiation, source behavior,
+transformation into free cells, and representative mixed biological scenes remain
+pending.
+
+The combined macOS build passes all eighteen CTest entries in 14.33 seconds,
+covering 518 C++ checks, the 82-scene capture/comparison, and fourteen Python
+comparator tests. The clean standalone Metal build passes seven test executables
+in 6.02 seconds. Both runs enable Metal API and GPU shader validation. The updated
+NVIDIA migration reference targets pass in 22.50 seconds. The CUDA engine sources
+are unchanged by this increment; the earlier complete CUDA regression remains
+the latest full-engine run.
+
+### Energy splitting
+
+Splitting runs after energy movement/absorption and the object position update.
+Only particles present at the start of the timestep are considered. Each living
+particle draws from its random stream, including particles below the threshold.
+The default split probability is `0.01`, and the particle's color selects a strict
+energy threshold. Splits halve the energy, move parent and child by opposite
+`0.2` position offsets, and add opposite velocity perturbations scaled by the
+halved energy plus one. Positions wrap independently. Parents retain absorption
+history, while children start with no previous receiver.
+
+GPU proposal flags and prefix sums allocate child slots and unique 64-bit IDs.
+The caller supplies the first new ID after the uploaded objects and energies.
+ID exhaustion reports an error without wrapping IDs or partially halving parents.
+The host reserves enough space for every original particle to split, grows buffers
+geometrically when needed, and copies live energy, metadata, and random state using
+Metal blits. Compaction carries parents and children together. Only small live and
+birth counters are read by the host; particle data stays on the GPU.
+
+Per-energy PCG streams are initialized from the simulation seed and stable ID.
+Children receive independent seeded streams. GPU tests verify that absorbing an
+unrelated particle, compacting the population, resizing buffers, and batching
+timesteps leave the surviving population's split outcomes unchanged. This is
+in-memory state continuity. Application-wide allocation and complete allocator/RNG
+save/load remain part of the unfinished production-backend integration.
+
+Seven new GPU tests cover split formulas, periodic positions, color thresholds,
+newborn cadence, repeated growth, scans across multiple blocks, absorption
+history, stream continuity, and ID exhaustion. Two scene tests cover child IDs,
+serialization, and validation before readback mutation. Readback can explicitly
+accept newly created energy IDs, while rejecting duplicates and object-ID collisions.
+
+Two CUDA comparison cohorts start with 4,096 isolated particles each. Children
+have energy below the next split threshold and occupy different grid cells, so
+merging does not obscure the split probability. One cohort also includes an
+ineligible color at the exact threshold. Comparisons check energy and weighted
+momentum for every original particle, parent/child IDs within each backend,
+position and velocity formulas, later ballistic motion, uniform-angle moments,
+and binomial split-rate bounds at steps one and twenty-five. The all-eligible
+25-step fractions were `0.22290039` for CUDA and `0.22094727` for Metal.
+
+Both backends accumulate small float position errors over twenty-five updates,
+including center drift around `0.0002` at large coordinates. Split center and
+radius checks add a per-coordinate half-ULP bound derived from float precision,
+coordinate magnitude, and update count. Other trajectory tolerances, energy
+checks, and rate bounds are unchanged. The comparator's sixteen unit tests
+include rejection of wrong energy, momentum, trajectories, identities, and rates.
+All 85 reference comparisons pass. Radiation, source behavior, transformation,
+and representative mixed biological scenes remain pending.
+
+The combined macOS build passes all eighteen CTest entries in 14.68 seconds,
+covering 527 C++ checks, the 85-scene capture/comparison, and sixteen Python tests.
+A clean standalone Metal build passes seven GPU executables in 6.16 seconds.
+Both runs enable Metal API and GPU shader validation. The updated NVIDIA
+migration reference targets pass in 24.69 seconds. CUDA engine sources remain
+unchanged by this increment, and the earlier complete CUDA regression remains
+the latest full-engine run.
+
+### Object radiation and basic aging
+
+Object-energy buffers now carry usable energy, raw/free-cell energy, age, and
+identity. Dynamic cells and free cells increment an unsigned age counter each
+timestep; static objects, solids, and fluids do not. Color transitions, death,
+and the rest of the cell-state pipeline remain unported.
+
+Object radiation runs before forces and object movement. It uses the source
+engine's `0.03` event probability, strict minimum age, strength layers selected by
+emitter color, and separate type-two energy thresholds for each pool. Usable and raw
+losses use separate random draws, preserve a one-unit reservoir floor, and combine
+into one emitted particle. Static objects, including digestors, do not radiate;
+solids and fluids are also excluded. The emitter's velocity and a radial random
+perturbation determine the emitted velocity and compensated starting position.
+
+Radiation births use GPU prefix allocation and share the 64-bit ID range with
+split births. They are appended after processing the original particle population,
+so they cannot move, absorb, merge, or split in their birth timestep. This follows
+the CUDA array's saved original count, despite an outdated comment suggesting
+same-step movement. Empty energy populations can now grow directly from emitters.
+Buffers reserve space for original particles, split children, and one radiation
+particle per object. Basic age advancement runs after radiation, preserving the
+minimum-age boundary. Separate object radiation random streams are retained across
+timesteps; complete application state persistence is still pending.
+
+Eight GPU tests cover both energy pools and emission geometry, exclusions, ages,
+thresholds, ordered layers, allocation shared with splits, multi-block growth,
+conservation, batching, and ID exhaustion. Two scene tests cover usable/raw energy
+and age readback, validation, unsigned age bits, and serialization.
+
+Three comparison cohorts contain 4,096 isolated emitters each: free cells, cells
+with usable and raw energy, and a layered strength case. Absorption and splitting
+are disabled in these fixtures to isolate radiation; photon merging can still
+occur. Comparisons check conservation separately for each emitter, donor floors,
+ages, color, IDs, first-frame geometry, later bounds, uniform direction moments,
+participation probability, and analytic energy-loss mean/variance bounds. Two
+additional cases cover the strict age boundary and excluded types. Captures now
+include usable energy and age alongside the previous state. All 90 comparisons
+pass, with eighteen comparator unit tests including intentionally incorrect energy
+debits, birth timing, ages, and emission distributions.
+
+This stage does not yet route emitted particles through radiation sources or
+apply external-energy backflow. The fixtures use no sources and zero backflow.
+Source routing, external budgets, function-specific radiation, transformation into
+free cells, and complete biological behavior remain migration work.
+
+The combined macOS build passes all nineteen CTest entries in 16.98 seconds,
+covering 537 C++ checks, the 90-scene capture/comparison, and eighteen Python tests.
+A clean standalone Metal build passes eight GPU executables in 7.44 seconds.
+Both runs enable Metal API and GPU shader validation. The updated NVIDIA migration
+reference targets pass in 28.27 seconds. This increment leaves CUDA engine sources
+unchanged; the earlier complete CUDA regression remains the latest full-engine run.
+
+### Radiation-source routing
+
+Radiation sources now have GPU buffers for their geometry, relative weights,
+emission angles, position, and velocity. Source activity is recomputed before
+emission. A disabling layer blocks a source only when its weight at the source
+center is below `1e-4`; partial opacity usually leaves the source active. Source
+positions advance after the timestep, use the same strict velocity epsilon as
+layers, and wrap periodically, including worlds with no objects or energy particles.
+
+Routing preserves CUDA's direct cumulative-weight selection. Active weights are
+not renormalized. If they sum to less than one, the remaining probability leaves
+the particle at its original emitter. All-zero weights or all-disabled sources
+skip the selection draw, preserving the radiation stream's next values.
+
+Circular sources clamp radius to at least one and use at most ten rejection
+attempts. As in CUDA, the final attempt can rarely remain outside the circle while
+inside its bounding square. Circular velocities point outward unless a fixed
+angle is enabled. Rectangular sources preserve the source's rounded-corner and
+side-normal calculation. Both shapes sample speed in `[0.5, 1]`, support fixed
+angles, and wrap final positions. Routing changes neither particle color nor the
+sampled amount of emitted energy.
+
+Seven GPU checks cover radius clamping, wrapping, rounded rectangular normals,
+fixed angles, speed sampling, unnormalized weights and fallback, disabling-layer
+thresholds, random continuity, and moving coverage. Two scene tests verify ALIEN
+source-parameter conversion and invalid settings. Five new CUDA/Metal cohorts
+cover source geometry, angles, fallback, and deactivation. A sixth case verifies
+source motion with an empty particle population. Snapshots include source positions.
+
+The source comparator checks selection fractions, geometry and distribution
+moments, direction, speed mean and variance, color-wise energy conservation, and
+source clocks. These are birth-timestep cohorts with external inflow disabled;
+they do not establish equivalence for complete interacting source-driven scenes.
+All 96 comparisons pass, and twenty-one comparator tests include incorrect colors,
+source clocks, speed variance, and falsely normalized weights. At this checkpoint,
+external-energy backflow, source inflow, and complete source-driven biological
+scenes remained pending.
+
+The combined macOS build passes all twenty CTest entries in 19.05 seconds,
+covering 546 C++ checks, the 96-scene capture/comparison, and twenty-one Python tests.
+A clean standalone Metal build passes nine GPU executables in 8.26 seconds.
+Both runs enable Metal API and GPU shader validation. The updated NVIDIA migration
+reference targets pass in 32.16 seconds. The CUDA engine implementation is unchanged
+by this increment; the earlier complete CUDA regression remains the latest full-engine run.
+
+### External-energy backflow
+
+Radiation now returns a per-color fraction of the combined usable/raw emission
+to the external-energy pool. Credits are accepted in full when the updated pool
+does not exceed its limit; rejected credits leave the photon energy unchanged.
+Full backflow can return energy without creating a photon or consuming an ID.
+Positive emissions below the photon creation cutoff still participate in backflow.
+The settings converter carries the pool, cap, and ten color factors, and
+`getExternalEnergy()` exposes the updated pool.
+
+CUDA accumulates this pool as a double within a timestep and rounds it to float
+between timesteps. Metal has no native double arithmetic, so the port implements
+the required nonnegative binary64 addition, subtraction, and float conversions
+with integer operations and round-to-nearest-even. CPU and Metal checks compare
+524,531 cases each against native double arithmetic, including subnormals,
+cancellation, exponent gaps, rounding ties, and float conversion boundaries.
+
+The GPU gathers positive radiation events into a compact index list and processes
+their credits in a serial ledger, avoiding dropped transactions or GPU spin waits.
+CUDA's concurrent transaction order and random streams differ, so the backends
+are compared by energy accounting and statistics rather than identical acceptances
+in capped cohorts. Rejected credits preserve CUDA's add-then-refund rounding.
+Particle ID exhaustion rolls back both the donor debit and the associated credits.
+The additional scans and serial ledger still need profiling in full simulations.
+
+Nine budget checks cover both donor pools, color selection, full backflow, exact
+cap boundaries, small-credit accumulation, add/refund rounding, tiny emissions,
+ID rollback, timestep rounding/batching, and invalid settings. One scene check
+verifies parameter conversion. Four new CUDA cohorts cover varying color factors,
+full backflow, a partially filled cap, and a blocked pool. Their comparator checks
+per-emitter whole-credit behavior, global pool conservation with derived float
+rounding bounds, particle geometry, age, and radiation statistics. At this checkpoint,
+source inflow and biological use of the pool remained pending.
+
+The combined macOS run passes all twenty-two CTest entries in 21.73 seconds:
+558 C++ checks, the 100-scene capture/comparison, and twenty-three Python tests.
+A clean standalone build followed by the final incremental update passes eleven
+Metal executables in 9.04 seconds. Both runs enable API and GPU shader validation.
+The final arithmetic checks also exercise the actual Metal float bit-cast wrappers
+and random operands across all finite exponents. The updated NVIDIA migration
+reference targets pass in 35.74 seconds. This stage changes no CUDA engine code;
+the earlier full-engine regression remains the latest complete CUDA suite run.
+
+### External-energy source inflow
+
+Active sources now request each color's inflow rate multiplied by their relative
+strength. These requests are independent; source weights are not normalized.
+The implementation preserves the total-rate, per-request, and granted-energy
+cutoffs, including debiting a grant that falls below the particle creation cutoff.
+A pool equal to the finite `FLT_MAX` sentinel is unlimited and is not debited.
+Other pools grant the available amount when a request cannot be fully funded.
+The source settings converter carries all ten inflow rates.
+
+The GPU ledger grants at most forty sources times ten colors, then creates
+`max(1, min(1000, int(grantedEnergy / 10)))` particles for each eligible grant.
+Each particle receives the grant divided by its count. Creation samples the
+existing circle/rectangle source geometry and angle rules at the source's old
+position; source motion happens afterward. New particles join the population
+after the existing particles' movement, merging, absorption, and splitting.
+Backflow from the same timestep can fund inflow. Radiation, split children, and
+inflow particles share a checked ID range; an exhausted inflow range leaves its
+grant unpublished and its pool debit unapplied.
+
+Capacity reservation bounds particle creation before GPU submission. Grant tasks
+stay on the GPU, and emission uses their offsets to locate each source/color
+range. Only final population/birth counters and the small budget value return to
+the host. Source/color transaction order is serial on Metal and concurrent across
+sources on CUDA, so competing sources can receive different valid partial grants.
+GPU random streams also differ; complete random-state persistence remains pending.
+
+Twelve GPU checks cover finite, empty, partial, and unlimited pools, all forty
+sources and ten colors, weights, particle limits, cutoffs, disabling layers,
+source motion, same-frame recirculation, newborn exclusion, the shared ID range,
+ID exhaustion, growth, batching, and invalid requests. A scene test verifies rate
+conversion and readback of new particles into ALIEN descriptions.
+
+Ten new CUDA reference scenes check these source rules, including tiny discarded
+grants and double accumulation followed by one float rounding per frame. Their
+comparator requires exact counts and final pool values when fully funded,
+bounded partial grants, equal energy within each grant, source geometry,
+directions, speed/position distributions, and global energy accounting. CUDA's
+`-use_fast_math` division produces a measured one-ULP difference for some grants;
+the comparator permits one float ULP for particle energy and rejects two ULPs.
+Its rounding bounds are local to division and preserve exact budget checks.
+
+All 110 CUDA/Metal scenes pass. The combined macOS run passes twenty-three CTest
+entries in 22.19 seconds, covering 571 C++ checks and twenty-seven Python tests.
+The standalone Metal build passes twelve executables in 9.92 seconds. Both runs
+enable Metal API and GPU shader validation. These results establish source inflow
+in the physics prototype; full biological source-driven scenes remain a migration
+gate.
+
+The updated NVIDIA migration capture/comparison and comparator targets pass in
+38.32 seconds on the authorized remote GPU. CUDA engine implementation files
+remain unchanged by this stage, so the earlier complete engine regression is
+still the latest full CUDA suite run.
+
+### Particle conversion and object growth
+
+Energy particles can now become free cells when their surviving energy is greater
+than or equal to their color's normal-cell threshold. The settings converter maps
+the enable flag and all ten thresholds. Conversion runs after movement, merging,
+absorption, splitting, and the existing objects' age/friction/graph work. It only
+examines surviving particles from the population present at frame start.
+Radiation, split children, and source inflow therefore wait until a later frame
+before becoming cells. A converted split parent no longer causes compaction to
+discard its newborn energy child.
+
+Converted cells keep the moved particle's position, velocity, energy, and color.
+They receive a new shared-allocator ID, random stiffness, age zero, density one,
+no connections, and clear object/energy flags. Existing-cell updates begin on
+the next timestep. The creation range is checked before any candidate is removed;
+ID exhaustion leaves the candidates alive.
+
+Object population growth uses geometric buffer capacity and GPU blits, preserving
+existing positions, graph ranges, density/history, and random streams. New slots
+are initialized on the GPU. Connection reservations, incoming indices, rigidity
+storage, radiation buffers, and later grid rebuilds follow the increased object
+count. When existing capacity can cover every candidate, creation stays in the
+current command buffer. Otherwise the host reads the proposed count and grows
+buffers only when necessary. This synchronization and allocation policy still
+needs profiling in representative full simulations.
+
+`getObjectIds()` and `getParticleProperties()` expose the growing population.
+`MetalSceneConverter::updateScene` validates an entire snapshot before applying it,
+preserves existing object metadata, adds new free cells, and removes converted
+energy particles. It also handles delayed readback after new free cells have
+formed connections. Unknown types, duplicate/colliding IDs, invalid graph data,
+or invalid energy/motion values cannot partially update the description.
+
+Eleven GPU checks cover inclusive color thresholds, disabled conversion, newborn
+defaults/cadence, periodic motion, split-child retention, source/radiation newborn
+exclusion, merge ordering, ID exhaustion, multi-block and repeated growth,
+existing physics/graph preservation, batched steps, and an already-advanced
+radiation random stream. Three scene checks cover conversion parameters,
+serialization, metadata preservation, atomic validation, and delayed graph
+readback.
+
+Six additional CUDA scenes cover full and color-filtered cohorts, disabled and
+insufficient-energy cases, periodic motion, and growth beside an existing graph.
+The comparator matches new cells to moved parents, permits different new IDs and
+random stiffness, checks uniform stiffness statistics, and then verifies stable
+identity, energy/color/type, zero birth age, later friction/motion, and retained
+below-threshold particles. Complete biological behavior remains outside these
+physics-reference checks.
+
+All 116 CUDA/Metal scenes pass. The combined macOS run passes twenty-four CTest
+entries in 23.55 seconds, covering 585 C++ checks and thirty Python tests. The
+standalone Metal build passes thirteen executables in 11.46 seconds. Both runs
+enable Metal API and GPU shader validation. The updated NVIDIA migration
+capture/comparison and comparator targets pass in 42.32 seconds. This stage
+changes no CUDA engine implementation files; the earlier complete CUDA regression
+remains the latest full-engine suite run.
+
+### Color-transition aging
+
+The aging kernel now applies ALIEN's color-transition rules to dynamic cells and
+free cells. It increments unsigned age first, selects a rule using the original
+color, and changes color only when a positive duration has been strictly exceeded.
+The transition resets age even when its target is the current color. Zero and
+negative durations disable the selected transition. Static objects, solids, and
+fluids keep their existing age and color; disabling color transitions still permits
+ordinary aging through `enableCellAging`.
+
+Rules use the first enabled layer whose weight is below `1e-4`; they are not
+blended. A matching layer with a disabled duration also blocks later layers and
+the base rule. Geometry uses periodic circle/rectangle coverage, opacity, and
+fadeout. The lookup observes the object's advanced position and each layer's
+position before that timestep's layer motion. The settings converter maps the
+toggle, ten base rules, and each layer's enable flag/rules.
+
+Radiation and absorption run before aging, so they use the original color in the
+transition frame. Later radiation observes both the new color and the reset age.
+Converted newborns begin aging on the next frame. Object growth and full scene
+readback preserve the resulting age/color while retaining existing cell metadata.
+
+Ten GPU checks cover strict thresholds, single-rule application, all object types,
+disabled/nonpositive durations, unsigned overflow and signed-duration boundaries,
+same-color resets, first-layer precedence, opacity/fadeout/periodic coverage,
+moving coverage, radiation/absorption ordering, newborn exclusion, batching, and
+invalid targets. Two scene checks verify parameter conversion, readback,
+serialization, and rejection of invalid targets.
+
+Twelve deterministic CUDA reference scenes exercise these rules. The comparator
+checks each captured age/color against an independent timestep model as well as
+against the other backend. Additional comparator tests reject matching captures
+that contain premature transitions, missing age resets, extra transitions, wrong
+layer precedence, or a disabled-toggle mismatch. Activation countdowns, cell-state
+transitions, creature host confirmation, and head-update propagation are still
+pending; this stage does not implement those biological rules.
+
+All 128 CUDA/Metal scenes pass. The combined macOS run passes twenty-five CTest
+entries in 21.35 seconds, covering 597 C++ checks and thirty-three Python tests.
+The standalone Metal build passes fourteen executables in 5.73 seconds. Both
+runs enable Metal API and GPU shader validation and follow clean rebuilds after
+the shared layer layout changed. The updated NVIDIA migration reference targets
+pass in 45.55 seconds. CUDA engine implementation files remain unchanged; the
+earlier complete CUDA regression is still the latest full-engine suite run.
+
+## Cell activation and creature head updates
+
+The next stage adds explicit cell and creature GPU metadata. Converted scenes
+enable cell-state processing; direct physics-prototype inputs can opt in through
+`PhysicsSettings::enableCellStates`. Upload validates metadata and ownership before
+replacing the live scene. Object-buffer growth preserves the metadata, and newly
+converted free cells receive empty cell state. Birth ID allocation now includes
+creature and genome IDs as well as physical object and energy-particle IDs.
+
+Aging decrements activation time only for nonstatic ready cells. State changes
+use the previous state: being-activated cells become ready, and under-construction
+cells activate when their first connected cell is being activated. Static cells
+become ready. Stale cells and abandoned under-construction heads become dying;
+this stage does not remove them. The under-construction flag used by absorption
+is synchronized with the resulting state for the following timestep.
+
+Every hundred timesteps, connected constructor offspring are confirmed and each
+active creature advances its head-update counter once. On the following frame,
+head cells acquire that counter and the genome's front angle. Other cells propagate
+newer values one edge per frame within their own creature, preserving connection
+order and periodic angles. Their byte-sized stale counters increment, wrap, or reset
+when an update arrives. Head propagation also uses the original bending reference
+angles of initialized automatic/manual muscles, as detailed below. Structural
+restoration of those angles during construction and void processing remains pending. Creature confirmation is runtime state and is not yet persisted in a complete
+Metal simulation checkpoint.
+
+Scene conversion and readback preserve cell states, activation/stale counters,
+head flags, head-update IDs, optional front angles, and creature counters. Invalid
+readback is rejected before modifying the description. Reference fixtures now
+canonicalize creature/genome IDs to avoid compiler-dependent argument-evaluation
+order when generating shared scene inputs.
+
+Twelve GPU checks cover activation chains across threadgroups, first-neighbor
+selection, static states, stale thresholds, abandoned heads, constructor confirmation,
+per-creature clocks, angle propagation, creature boundaries, absorption ordering,
+growth/batching, and invalid metadata. Three additional scene checks cover roundtrip
+serialization, atomic rejection, and the expanded ID namespace. Twelve new CUDA
+scenes capture cell and creature metadata. Six additional comparator tests reject
+incorrect states, counters, ownership, angles, missing metadata, and duplicate
+creatures while accepting wrapped front angles.
+
+All 140 CUDA/Metal scenes pass. The combined macOS run passes twenty-six CTest
+entries in 24.17 seconds, covering 612 C++ checks and thirty-nine Python tests.
+The standalone Metal build passes fifteen executables in 12.95 seconds. Both
+runs enable Metal API and GPU shader validation. The updated NVIDIA migration
+reference targets pass in 49.22 seconds. CUDA engine implementation files remain
+unchanged. These checks establish parity for the captured state/head-update rules;
+energy sharing, neural processing, cell functions, construction, mutation, death,
+and object garbage collection remain incomplete.
+
+## Cell energy sharing
+
+Converted scenes now enable `PhysicsSettings::enableCellEnergyFlow`. Each cell
+selects one connection using the full 64-bit timestep modulo sixty, then the
+connection count. Sharing crosses creature boundaries and excludes non-cell
+neighbors. Usable-energy sharing also includes static, under-construction, and
+being-activated cells, matching CUDA. Transfers run after positions advance and
+before aging, activation, source inflow, and graph deletion are committed.
+
+Usable-energy transfers are capped at two units per directed edge per timestep.
+The donor's color selects normal energy and minimum energy; minimum energy uses
+ordered parameter-layer blending at the donor's advanced position. The original
+balance is checked against that minimum, so an allowed transfer can leave the
+donor below it. The low-energy branch uses the donor's balance, as in the current
+CUDA implementation. Ready, unfinished constructors receive priority. The GPU
+derives completion from the current connection to the last offspring and its
+node, concatenation, and branch indices, so breaking or reconnecting that bond
+affects the following transfer. Genome-dependent limits are uploaded with the
+cell metadata; future construction/mutation processing must keep those limits
+current when it changes a genome.
+
+Raw-energy conduction requires both cells to be ready and the recipient to be a
+digestor below the strict one-hundred-unit threshold. The threshold is checked
+before transfer, so a recipient can finish above it. Color conductivity limits,
+the factor of three, conversion-weighted target energies for two digestors, and
+the two-pure-conductors fallback follow CUDA's formulas. This stage implements
+conduction; digestor conversion of raw energy into usable energy remains pending.
+
+Device-coherent two-object locks protect both energy pools. A completion buffer
+and repeated dispatches ensure every selected directed edge finishes without
+spinning while holding a conflicting lock. Only the remaining-work count reaches
+the CPU. This serializes contending updates; CUDA's float atomics can produce a
+different valid distribution. The cohort comparison therefore checks conservation,
+finite/nonnegative balances, per-cell debit caps, and decreasing distribution
+variance rather than identical intermediate balances. Cell-state, geometry, and
+topology checks still apply to that cohort.
+
+Thirteen GPU checks cover usable-energy caps/equalization, original-balance
+minimum checks, constructor priority/readiness/completion, static/unready cells,
+cross-creature sharing, non-cell exclusion, full-clock connection selection, raw
+conductivity and cutoff rules, conversion weights, ordered layers, changed priority
+after bond removal, multi-threadgroup contention, and invalid/disabled inputs.
+Two scene checks cover parameter conversion, digestor metadata readback and atomic
+rejection, and constructor completion across genome/offspring configurations.
+Nine deterministic CUDA scenes and one 1,025-cell contention cohort extend the
+corpus to 150 scenes. Six additional comparator tests reject matching captures
+with lost energy, negative balances, excessive transfers, or failure to equalize.
+
+All 150 CUDA/Metal scenes pass. After clean rebuilds for the shared cell/layer
+layout changes, the combined macOS run passes twenty-seven CTest entries in
+24.83 seconds, covering 627 C++ checks and forty-five Python tests. The standalone
+Metal build passes sixteen executables in 14.21 seconds. Both runs enable Metal
+API and GPU shader validation. The updated NVIDIA migration reference targets
+pass in 52.29 seconds; CUDA engine implementation files remain unchanged. These
+results cover energy sharing and conduction;
+the complete cell processors, construction, mutation, cell removal, application
+backend, and GUI remain migration work.
+
+## Neural signals and digestor conversion
+
+Converted scenes now enable neural processing, cell-event updates, and digestor
+conversion. These stages follow CUDA's six-timestep cell-function schedule, after
+aging/state updates and before friction. Direct physics inputs can independently
+select `enableNeuralSignals`, `enableCellEvents`, and `enableDigestorConversion`.
+`forceCellFunctionExecution` overrides the schedule for future preview integration;
+it does not implement the application's complete preview behavior.
+
+Neural networks retain signed eight-bit weights with scale thirty-two, twelve
+output rows, sixteen inputs, six connection weights, biases, and per-row activation
+functions. Inputs combine weighted neighboring cell signals, four private memory
+values, and energy/attack/age/speed telemetry. Non-cell and under-construction
+neighbors are excluded. A proposal dispatch reads the old activities, and a second
+dispatch applies every result, preserving simultaneous signal propagation.
+Under-construction cells retain their activity and clear their highlight; other
+states, static cells, and cells with a pending activation countdown still compute
+signals, matching CUDA's neural eligibility rule.
+
+The memory gate opens only when accumulated input zero is strictly above `0.1`.
+That gate input is excluded from memory-output dot products. A closed gate retains
+existing memory, including values outside the normal output clamp. Tanh, binary
+step, identity, absolute value, Gaussian, and modulo activations follow CUDA's
+formulas and clamp calculated outputs to `[-2, 2]`. The binary step uses `1e-4`.
+Energy telemetry observes sharing before digestor conversion, age observes the
+current aging update, speed precedes friction, and attack telemetry precedes event
+expiration. Highlight intensity uses the signal-zero deviation plus attack state.
+
+Event counters decrement on cell-function ticks. Attacked event positions advance
+by six timesteps of the object's velocity and wrap periodically, including their
+last active tick. The runtime supports cell and free-cell events; the existing
+`FreeCellDesc` does not expose event fields, so free-cell event checkpoint support
+remains part of complete persistence integration. Cell event metadata, networks,
+signals, and memory upload/readback are supported, with atomic rejection of invalid
+snapshots. Networks and activity survive GPU object growth, and newborn free-cell
+activity/event buffers are cleared.
+
+Digestors convert the smaller of available raw energy and
+`(1 - conductivity) * maxRawEnergyConversion[color] * 6`, preserving total energy.
+They run when the current state is neither under construction nor being activated
+and activation time is zero. This includes eligible static and dying cells. Their
+conversion follows neural processing and event updates, so its usable-energy gain
+first appears in subsequent neural telemetry. Raw conduction still runs every
+timestep before these stages. Other cell processors remain unimplemented.
+
+Fourteen GPU checks cover signal staging/cadence, weighted quantized matrices,
+every activation function, strict memory gates, telemetry/highlight ordering,
+state eligibility, event expiration and periodic motion, digestor timing/rates,
+growth/batching, multiple threadgroups, forced/disabled execution, connection-table
+bounds, and atomic input rejection. Three scene checks cover neural/event upload,
+readback and serialization, invalid dimensions/snapshots, and converted digestor
+parameters with telemetry ordering. Sixteen CUDA scenes add neural and digestor
+coverage, including a 1,025-cell neural cohort.
+
+The reference protocol now captures signals, memory, highlights, events, and
+conversion settings. An independent float32 timestep model checks isolated digestor
+rates, activation timing, and available-energy limits in both captures. Nine new
+Python checks reject wrong neural activity/events, invalid dimensions or numeric
+values, altered conversion settings, and matching-but-incorrect conversion timing.
+The generated golden is stored as compact JSON, reducing it from 111 MB to 40 MB
+without changing its data; capture provenance hashes match the fixture sources.
+
+All 166 CUDA/Metal scenes pass. The combined macOS run passes twenty-eight CTest
+entries in 32.19 seconds, covering 644 C++ checks and fifty-four Python tests.
+The clean standalone Metal build passes seventeen executables in 15.80 seconds.
+Both runs enable Metal API and GPU shader validation. The updated NVIDIA migration
+reference targets pass in 57.63 seconds; CUDA engine implementation files remain
+unchanged. These checks establish the implemented neural, event-update, and digestor
+rules, rather than complete simulation equivalence. The application-facing backend,
+other cell processors, construction/mutation, removal/garbage collection, full
+persistence, and GUI/rendering remain migration work.
+
+## Signal generators and memory cells
+
+Converted scenes enable `enableSignalCellFunctions`. Generators run after neural
+signals/events and before digestor conversion; memory cells run after digestors.
+Both use the six-timestep cell-function schedule and require activation time zero
+and a state other than under construction or being activated. Eligible static
+and dying cells also execute, following CUDA's operation collection rule.
+
+Generators implement square and sawtooth output, signed time offsets combined
+with unsigned pulse counters, additive/replacement modes, and output clamping.
+Square waves use integer half periods. Nonpositive periods leave the generator
+unchanged while preceding neural processing still takes place. After a valid
+output, the unsigned pulse counter adds six and subtracts the period at most once;
+this intentionally preserves CUDA's behavior for periods smaller than six and
+counter overflow. Generator output uses channel zero, and its update follows the
+neural highlight calculation.
+
+Memory cells maintain up to thirty-two eight-channel entries in addition to their
+private neural memory outputs. All four modes are implemented:
+
+- Integrators initialize one entry from the current signal, then update every
+  stored channel with the configured weighted average and expose selected channels.
+- Delays reset their ring on a size change, write all channels, and expose the
+  oldest selected channels only after warmup. A zero delay leaves state unchanged.
+- Recorders support writable/read-only triggering, immediate recording/playback,
+  strict positive/negative action thresholds, masked playback, counter correction,
+  and transitions back to idle after a recording or playback finishes.
+- Storage cells round and clamp the index derived from the absolute action value.
+  Read-only mode always reads; otherwise its sign selects reading or writing.
+  Writes store every channel, and reads expose the channel mask.
+
+Each object carries a small indexed signal-cell header, and only memory cells
+reserve entry blocks in a separate GPU pool. Upload validates storage bounds,
+disjoint blocks, modes, channel counts, and finite values before replacing live
+state. Object growth preserves headers and the existing pool; newborn free cells
+receive empty signal-cell metadata. Readback restores pulse counters, stored
+entries, delay indices/initialization, and recorder state/counters. Generator and
+all memory modes roundtrip through existing object serialization.
+
+CUDA can leave unwritten delay slots uninitialized during warmup. The import
+adapter normalizes non-finite values only in those unused slots, preserving finite
+values and initialized history. Non-finite initialized history is rejected.
+Reference captures compare every provided initial entry, all written slots during
+warmup, and complete history once initialized. Unwritten slots are represented as
+`null`; the comparator rejects a `null` that would hide an initialized slot. This
+avoids assigning meaning to arbitrary heap contents while preserving checks on
+every defined value and all process counters.
+
+Thirteen GPU checks cover waveform/counter boundaries, additive clamping,
+readiness and neural ordering, all memory modes, masks, empty/disabled storage,
+counter correction, batching/growth, a 1,025-cell memory pool, and atomic rejection
+of invalid/overlapping storage. Four scene checks cover configuration/process-state
+readback, serialization, malformed snapshots, and safe import of partial delay
+history. Seventeen new CUDA cases cover all modes, initialized/cold state, a
+generator-delay network, and a mixed 1,025-cell signal cohort. Five new Python
+checks validate generator counters/settings, stored entries, metadata presence,
+dimensions/numeric values, and the handling of unwritten delay slots.
+
+All 183 CUDA/Metal scenes pass. The final combined macOS run passes twenty-nine
+CTest entries in 25.41 seconds, covering 661 C++ checks and fifty-nine Python tests.
+The clean standalone Metal build passes eighteen executables in 23.95 seconds.
+Both runs enable Metal API and GPU shader validation. The updated NVIDIA migration
+reference targets pass in 61.50 seconds; CUDA engine implementation files remain
+unchanged. At that checkpoint, remaining cell behavior included depots, sensors, attackers, injectors,
+muscles, defenders, reconnectors, detonators, communicators, and void cells, along
+with construction/mutation/removal and the application-facing integration gates.
+
+## Depot storage and communication
+
+Converted scenes now enable `enableDepots` and `enableCommunication`. Both follow
+the six-timestep cell-function schedule. Depots execute after generators and before
+digestors; communication executes after memory cells. A depot or sender must have
+activation time zero and a state other than under construction or being activated.
+Eligible static/dying cells still execute. Receivers can accept messages while
+unready, under construction, or waiting for activation, matching CUDA.
+
+Depots use the absolute channel-zero trigger threshold, including equality at
+`0.1`. Positive action stores usable energy above the color's normal energy, up
+to two units per function execution. Storage respects the smaller of the configured
+limit and the global five-hundred-unit cap. Negative action releases up to two
+stored units. CUDA's overfull correction is preserved: shrinking a limit can
+return more than two units from storage in one execution. Raw energy is unchanged,
+and raw/usable/stored energy is conserved across the reference cases. Neural
+telemetry and energy sharing retain their earlier positions in the timestep.
+
+Communication copies eight public signal channels while retaining the receiver's
+private neural memory and earlier highlight calculation. Senders require an active
+channel-zero signal and initialized front angle. Receivers require an initialized
+front, a different creature, an allowed sender color, and a matching lineage rule.
+Lineage comparison uses the creature's lineage ID; signed description values retain
+their full bit pattern in the GPU representation.
+
+Reference direction comes from the first connection, with north as the unconnected
+default and east as the fallback for a coincident connection. The front angle and
+encoded channel-one angle determine the source direction. One-way senders transmit
+only outside the configured one-hundred-degree facing cone. Channel three uses
+the existing reciprocal distance encoding: nonpositive signals mean an infinitely
+distant source. Finite messages translate the source direction to the receiver
+and encode the original source distance plus sender-to-receiver distance. A message
+replaces an infinite or at-least-as-distant current signal; a closer existing
+finite signal is retained.
+
+The search preserves CUDA's timing and integer geometry. Receiver grid buckets are
+snapshotted before physics; sender scan centers and direction/distance calculations
+use positions after movement. Circular integer bucket membership, zero range,
+periodic wrapping, and overlapping receivers are covered. Metal rebuilds the
+current spatial grid and assigns one thread to each receiver, which queries nearby
+senders against its saved bucket. This avoids competing writes to a receiver.
+Equal-priority senders can win in a different order from CUDA; the tie comparison
+accepts either complete sender payload while checking its route geometry and
+rejecting torn or fabricated channel combinations.
+
+The indexed signal-cell header now carries depot and communication data, and
+creature metadata carries lineage IDs. Object growth preserves these fields.
+Scene conversion/readback supports stored depot energy and signed lineage values,
+validates communicator settings, and rejects invalid snapshots atomically. Depot
+state and communicator configuration roundtrip through object serialization.
+
+Fifteen GPU checks cover payload/distance translation, filters/lineage, exact
+triggers, unready receivers, one-way cones, route priority, periodic/zero ranges,
+moving bucket membership, connection/front references, a 1,025-receiver stress
+case, scheduling/highlights, depot conservation/caps/recovery, activation/colors,
+growth, and invalid uploads. Three scene checks cover storage and serialization,
+signed lineage filters, and atomic rejection. Twenty new CUDA cases cover these
+behaviors, including a receiver cohort and nondeterministic sender ties. Eight
+new comparator tests verify stored-energy conservation, metadata/lineage, and
+tie-payload validity.
+
+All 203 CUDA/Metal scenes pass. The combined macOS run passes thirty CTest entries
+in 32.65 seconds, covering 679 C++ checks and sixty-seven Python tests. The clean
+standalone Metal build passes nineteen executables in 18.96 seconds. Both runs
+enable Metal API and GPU shader validation. The updated NVIDIA migration reference
+targets pass in 67.01 seconds; CUDA engine implementation files remain unchanged.
+Remaining cell-function areas are sensors, attackers, injectors, muscles, defenders,
+reconnectors, detonators, and void cells. Construction/mutation/removal, complete
+backend/persistence integration, rendering, and distribution remain migration gates.
+
+## Sensor spatial grids
+
+The initial sensor-grid checkpoint added GPU primitives for CUDA's eight-unit
+density slots and hierarchical solid occupancy. At that checkpoint, they were
+compiled into the shader library but not dispatched by `MetalPhysics::step`.
+The detection integration added afterward is recorded below.
+
+Solid occupancy uses eight-by-eight tiles, a thirty-two-unit coarse block level,
+and periodic copies of positions near the lower boundaries. Rectangle queries
+read paired thirty-two-bit tile words and preserve the original inclusive area
+and wrapping rules. Blocks adjacent to a solid are marked, and the last row and
+column of blocks remain conservatively occupied, matching CUDA's boundary rule.
+Atomic word updates preserve overlapping writes without requiring sixty-four-bit
+GPU atomics.
+
+Density accumulation preserves CUDA's truncation and linear-index rules, including
+nonmultiples of eight and relocation positions outside the world. Energy uses a
+float compare/exchange sum. Free-cell color and total counts accumulate in separate
+atomic counters, then reconstruct CUDA's two packed sixty-four-bit sums before
+extracting byte counts. This retains byte overflow and carries into adjacent colors
+and the total byte; independently saturating or truncating each color would give
+different results. Separate fill kernels allow solid occupancy and density to be
+captured at their respective physics stages when runtime integration is added.
+
+Eight GPU checks compare the shader queries with a CPU model using the original
+packed additions and brute-force occupancy. They cover all 1,024 color masks,
+concurrent writes from 65,539 entities, counter carries, populated/empty frame resets,
+separate snapshot stages, tile/block boundaries, periodic areas, truncated density
+coordinates, and worlds ranging from one unit to 257 by 193 units. The isolated
+shader test and the complete engine shader library both compile successfully.
+
+Clean builds pass all thirty-one combined macOS CTest entries in 34.96 seconds and
+all twenty standalone Metal executables in 29.12 seconds, with Metal API and GPU
+shader validation enabled. The existing 203 CUDA/Metal comparisons remain passing;
+this checkpoint adds no sensor detection reference cases and does not establish
+sensor equivalence. Next work is the four detection modes, occlusion and own-bond
+blocking, relocation, attacker tags, scene state, and CUDA reference comparisons.
+
+## Sensor detection and runtime integration
+
+Converted scenes now enable `enableSensors`; direct `PhysicsSettings` use keeps it
+opt-in. Sensors execute on the six-timestep cell-function schedule, after generators
+and before depots. Execution requires activation time zero, a state other than
+under construction or being activated, and an initialized front angle. Automatic
+triggering and the absolute manual threshold of `0.1` follow CUDA, including static
+and dying cells that otherwise qualify.
+
+All four detection modes are implemented. Energy and free-cell sensors query the
+eight-unit density slots, including color masks and packed-count carries. Creature
+sensors filter by identity, color, reported creature cell count, and lineage. Their
+seventeen-by-seventeen near scan takes precedence over the sixty-four randomized
+rays. Rays advance in eight-unit steps; solid sensing instead follows occupancy
+blocks/tiles and refines hits against a solid's three-quarter-unit neighborhood.
+Initial scans preserve own-creature connection blocking and solid occlusion.
+
+A separate object grid and solid occupancy snapshot retain pre-physics buckets.
+The object list preserves CUDA's capped insertion and traversal rules instead of
+using the prototype's unbounded physics lists. Density fills run after fluid
+displacements and before energy/object movement. Newly emitted radiation contributes
+to the density snapshot. Communication can subsequently rebuild its own current
+grid without changing sensor inputs. Cell-function output geometry reads live
+positions and connection references, as in the original processor.
+
+Match reduction uses the original packed distance/density/angle/creature ordering.
+Quantization, the signed-angle decoding offset, relative front/reference direction,
+and reciprocal distance signal encoding are retained. Success writes public
+channels zero through three; other public channels and private memory remain
+unchanged. Failure clears channel zero and the relocation cache, retaining the
+other channels. Solid success retains an existing cache without creating a new
+one, matching the original behavior.
+
+Negative channel zero with a cached match selects relocation. Its sixty-four
+columns search the original sixty-four-by-sixty-four area, taking the first match
+in each column before reducing. Creature relocation uses the cached low sixteen
+ID bits rather than the normal color/size/lineage filters. The final quantized
+distance uses inclusive range checks and solid occlusion. This intentionally
+differs from the strict lower bound in the initial near-creature scan.
+
+Creature detection emits up to four sparse attacker-tag records: the matched
+creature and the three nearest additional distinct matching creatures. Records
+carry the detecting creature's low ID bits and color mask and reset each sensor
+execution, including skipped/unready sensors. They preserve the membership and
+color-union information needed by attackers; the attacker processor and an indexed
+consumer of these records remain to be implemented. Tags are temporary GPU state,
+not serialized creature description fields.
+
+Sensor configuration and cached matches have validated upload/readback planes.
+Scene conversion preserves native sixteen-bit settings, creature cell counts,
+lineage, and process state; invalid readback leaves the scene unchanged. Object
+growth preserves existing sensor buffers and clears newborn free-cell metadata.
+The derived sensor index list currently changes on upload; construction and genome
+mutation must refresh it when those processors are ported. Per-object random streams
+remain reproducible across step batches. Their draws are independent of CUDA's
+shared random generator, so randomized hits need geometric/statistical comparison
+rather than point-for-point trajectory matching.
+
+Sixteen GPU checks cover all modes, triggers/readiness, filters, near/far scans,
+own-bond and solid blocking, relocation's cached-ID and column-order rules, channel
+and cache behavior, periodic/old buckets, radiation and moving density sources,
+four-target tags, scheduling/batching, invalid uploads, sixty-five concurrent sensor
+groups, and object growth. Three scene checks cover all modes and serialization,
+creature counts and GPU cache readback, and atomic rejection. Four comparator tests
+exercise sensor settings, cached identity/position, missing metadata, and periodic
+tolerance. All seventy-one comparator tests pass.
+
+Fourteen new deterministic CUDA cases cover near-creature matches, color/size/lineage
+filters, manual triggers, range limits, periodic geometry, empty energy/solid/free
+scans, cached-creature relocation, and old-bucket timing. All 217 CUDA/Metal scenes
+pass. The largest absolute sensor-case difference is `3.814697265625e-6`.
+
+Clean builds pass all thirty-two combined macOS CTest entries in 39.42 seconds and
+all twenty-one standalone Metal executables in 25.61 seconds, with Metal API and
+GPU shader validation enabled. The updated NVIDIA reference targets pass in 70.03
+seconds. SHA-256 checks of all 184 original engine C++/CUDA source files match the
+original revision in both remote snapshots. This is a reference-target regression,
+not a new run of the complete legacy engine suite.
+
+At that checkpoint, remaining sensor validation included randomized successful
+energy/free-cell/solid and far-creature captures, occlusion/relocation under combined
+fluid motion, and CUDA attacker-tag integration. Attackers, injectors, muscles, defenders,
+reconnectors, detonators, void cells, construction/mutation/removal, production
+backend/persistence integration, rendering, and distribution remain migration work.
+
+## Randomized sensor hits and wall occlusion
+
+Seven new CUDA/Metal cohorts exercise successful randomized hits for all four
+sensor modes and solid-wall occlusion for energy, free cells, and creatures. Each
+contains 128 sensors in isolated sixty-four-unit regions of a 1,024-by-512 world.
+Targets occupy a complete eight-by-eight region beyond the near-creature scan;
+energy sensors instead see a stationary 128-unit particle in that density slot.
+Free-cell targets use one allowed color. Occluded cohorts place a continuous solid
+wall across every path to the target region. Particle splitting, transformation,
+radiation, fluid forces, and death are disabled or have zero strength in these
+fixtures so the target geometry remains fixed.
+
+The comparator independently validates the fixture layout and each backend's
+results. Successful cohorts require every sensor to find a target, report the
+expected density/mass, retain unrelated channels, and publish quantized angle and
+distance values. Energy/free-cell/creature rays must reach the populated target
+slot. Cached positions must reconstruct from their reported rays, and cached
+creature bits must identify the target creature. Solid distances are checked
+against analytical ray/circle intersections with the original three-quarter-unit
+hit radius, including the first surface along the reported ray. Occluded cohorts
+require all 128 sensors to report no hit and no cached match.
+
+Random streams differ across backends. For these seven named cohorts, the
+comparator checks randomized successful angle/distance/cache outputs geometrically
+and compares their distributions instead of requiring identical draws. Other state
+and initial conditions retain the existing comparisons; deterministic sensor cases
+still compare every output channel and cache position directly. Each capture also
+requires at least sixty-four distinct angle bins to reject a repeating short random
+sequence.
+
+Two-sample Kolmogorov-Smirnov checks compare distances and angles after restoring
+their published quantization bins. This prevents reciprocal/normalized-signal
+decoding roundoff from creating artificial distribution differences. Reports retain
+sample counts, distinct angles, means, KS statistics, and the threshold. With 128
+hits per backend, the configured threshold is `0.2781564`. The eight CUDA/Metal
+statistics range from `0.0703125` to `0.1484375`.
+Both captures satisfy every geometric and occlusion check. This establishes the
+tested distribution agreement, not identical GPU random sequences.
+
+Thirteen additional comparator tests cover independent valid draws, matching but
+incorrect rays/caches/masses/identities, incorrect solid surfaces, biased
+distributions, missing targets, unrelated neural state, occlusion, quantization,
+decoding roundoff, repeating angles, and preservation of strict comparison outside
+the named cohorts. All eighty-four comparator tests pass.
+
+The expanded, provenance-checked corpus contains 224 passing CUDA/Metal scenes.
+All thirty-two combined macOS CTest entries pass in 35.85 seconds with Metal API and
+GPU shader validation enabled. The three updated NVIDIA reference targets pass in
+90.38 seconds, including a fresh capture, comparison, and comparator unit tests.
+The original engine implementation is unchanged. This remains a reference-target
+regression rather than a new run of the complete legacy engine suite.
+
+At that checkpoint, next work was the attacker processor and its consumption of sensor tags. Combined
+fluid-motion/occlusion/relocation scenarios, construction-driven sensor creation,
+and complete GPU random-state save/load remain integration validation work.
+
+## Attacker transfers, defenses, and costs
+
+Converted scenes now enable attackers; direct `PhysicsSettings` keep the processor
+opt-in. It executes after sensors and before depots on the six-timestep function
+schedule. Attackers must be nonstatic, ready for cell functions, manually triggered
+by channel zero, and below the strict two-unit raw-energy threshold. The layered
+usable-energy minimum and attack cost determine affordability. Channel two reports
+success; channel zero remains the trigger. Shared channel constants are checked
+against the original interface at compile time.
+
+Sensor tags now have a GPU index grouped by target creature. Atomic counts,
+hierarchical prefix sums, and scatter retain every live tag without a dense
+creature-pair table. Attackers query only their target's records. Repeated records
+for a detecting creature retain the union of allowed colors, including the original
+low-sixteen-bit detector identity semantics. Indexing resets on each function
+execution; tests cover 257 concurrent sensors targeting one creature, multi-level
+scans, clearing stale tags, and repeated detector masks.
+
+Attacks query the pre-physics capped object grid and test live positions, detached
+flags, static targets, and blocking connection segments. The original unwrapped
+distance rule is preserved even when grid buckets wrap. Free-cell attacks apply
+the color mask and layered food-chain matrix. Creature attacks require a current
+sensor tag, exclude the same creature and direct offspring, and apply passive
+defenders, lineage protection, and layered size protection. Defender strength uses
+the attacker's color. The victim and connected anti-attacker defenders count even
+when those defenders are unready or static, matching the source processor.
+
+Only usable energy, stored depot energy, and constructor reserved energy can be
+stolen from creature cells. Withdrawal drains depot storage, constructor reserves,
+then usable energy; raw energy remains untouched. Free-cell withdrawal retains
+CUDA's strict rollback when the requested amount equals the entire pool, while
+creature-pool withdrawal accepts equality within its epsilon. Compare/exchange float
+atomics preserve concurrent accounting and rollback behavior. Incoming events select
+a complete attacker position in a separate pass, avoiding competing partial event
+writes. Successful attackers publish their own attacking event and retain their
+earlier event-position metadata.
+
+Eligible attempts pay their cost even without a successful target. Cost radiation
+uses the original velocity perturbation, position formula, active-source routing,
+and external-energy backflow cap behavior. The usable-energy debit reverts when
+the original pool is below one. A separate late-emission stream allocates cost
+particle IDs after ordinary radiation, splitting, and source inflow, and before
+object transformation. Capacity growth and compaction include that stream. ID
+exhaustion restores cost debits and backflow credits while preserving existing
+particles. Per-object cost random streams remain reproducible across step batches.
+
+GPU layouts now carry creature ancestry, constructor reserves, attacker/defender
+configuration, and the additional layer parameters. Scene conversion/readback
+preserves them and validates reserved energy and modes before changing the scene.
+Layer conversion keeps attacker/victim matrix orientation. Object growth preserves
+the new state. Per-object transfer/cost results are exposed for later statistics
+integration; complete production statistics remain pending.
+
+Eighteen attacker GPU checks cover transfers, gates, targets and masks, sensor-tag
+requirements, protections, defenders, pool priority, connection blocking, cost
+affordability and layer blending, backflow/source routing, mixed birth-ID ordering,
+concurrent conservation, scheduling/batching, allocation rollback, and invalid
+uploads. Three scene checks cover configuration/ancestry/reserve serialization,
+GPU energy/event readback, and matrix/layer settings. The two new sensor-index
+checks also pass. A comparator test rejects altered attacker/defender settings,
+reserves, ancestry, and creature counts; all eighty-five comparator tests pass.
+
+Fifteen deterministic CUDA cases validate free/creature transfers, exact-withdrawal
+differences, color/static/radius/raw-energy gates, sensor tagging, offspring and
+lineage protection, size/food-chain factors, depot/constructor priority, passive
+defenders, and unaffordable costs. All 239 CUDA/Metal scenes pass. Capture metadata
+now includes attacker/defender settings, constructor reserves, ancestry, and
+creature cell counts across the complete corpus.
+
+Clean builds pass all thirty-three combined macOS CTest entries in 47.65 seconds
+and all twenty-two standalone Metal executables in 29.71 seconds with Metal API and
+GPU shader validation enabled. The three updated NVIDIA reference targets pass
+in 95.20 seconds. Original CUDA engine implementation files are unchanged; this
+does not replace a complete legacy engine regression run.
+
+The following checkpoint validates successful randomized cost emissions and
+concurrent attacks against CUDA. Combined moving-grid/budget scenarios remain.
+Injectors, anti-injector defenses, muscles, reconnectors, detonators, void cells,
+construction/mutation/removal, complete backend/persistence integration, rendering,
+and distribution remain migration work.
+
+## Randomized attack costs and concurrent attacks
+
+Nine additional cases bring the reference corpus to 248 scenes. Seven cost
+cohorts each contain 512 isolated attackers, disable ordinary radiation, source
+inflow, splitting, and transformation, and execute one cell-function timestep.
+They cover stationary and moving emitters, fixed-angle source routing, partial
+and full backflow, and whole-credit rejection at the external-energy cap.
+Every actor must pay exactly five usable-energy units and report no target.
+The validator reconstructs each unrouted emitter from the particle's birth
+position and velocity, checks its color, rejects duplicate emissions, verifies
+consecutive birth IDs, and accounts for every debit and backflow credit.
+Source-routed particles must originate at the declared point, point east, and
+have speeds in the original range. Unrouted velocity components must lie in the
+original Cartesian perturbation square. Five-standard-error moment/covariance
+checks and two-sample Kolmogorov-Smirnov checks at a per-axis threshold of
+`1e-4` compare independent CUDA/Metal draws without requiring matching random
+streams. Capped full backflow leaves 256 particles; unlimited full backflow
+leaves none, and its full cost must enter the external-energy pool.
+
+Two contention cases each put 257 attackers against one 10,000-unit free-cell
+or creature victim. Each attacker must gain energy, publish a consistent success
+signal, and report its attacking event. The creature victim must report an
+attacked event identifying a participating attacker. The remaining victim energy
+must fall between the all-stale-read and fully sequential subtraction bounds;
+transferred raw energy plus victim energy must conserve the initial pool within
+`0.15` units, allowing accumulated float32 subtraction rounding. Different GPU
+execution orders legitimately transfer different totals. Only these pools,
+attacker success values, and the victim event owner bypass direct per-object
+comparison; geometry, other channels, cell state, and settings remain compared.
+
+All 248 scenes pass against the original NVIDIA CUDA engine. The 92 comparator
+tests include independent synthetic draws and atomic orders, plus matching
+corruptions of both captures: incorrect cost debits, birth geometry, particle
+counts/IDs/colors/energy, source direction/speed, backflow credits, distributions,
+concurrent conservation/signals/events, and impossible victim energy bounds.
+Attacker settings are now serialized into every capture and checked before the
+specialized oracle accepts a scene.
+
+The combined macOS build passes all 33 CTest entries in 41.02 seconds with Metal
+API and shader validation enabled. This checkpoint changes reference fixtures
+and validation, with no GPU engine layout or shader changes. The previous clean
+standalone Metal result remains 22 passing executables; it was not rerun for
+this fixture-only checkpoint. Original CUDA engine sources in both remote
+snapshots match all 184 recorded implementation-file hashes. The three updated
+CUDA reference targets pass in 103.50 seconds. These targets do not replace a
+complete legacy engine regression run.
+
+## Injector metadata and clone readback foundation
+
+The shared GPU state now preserves the metadata required by CUDA's injector
+clone operation: genome identity, generation, mutation state, accumulated mutation
+counts, next construction ID, and genome resistance to injection. Constructor
+state includes the gene index and current offspring counter alongside its last
+constructed-cell ID and reserved energy. Injector gene selection is carried in
+the signal-cell plane. Layout checks on both host and Metal cover the expanded
+80-byte cell, 72-byte creature, and 104-byte signal-cell records.
+
+Scene readback can append new creature records that share an existing genome,
+then move a constructor cell into the new creature. It preserves unrelated
+constructor settings and reads back the gene, offspring count, last-child ID,
+and reserved energy. New records require unique entity IDs, a known shared genome,
+and acyclic ancestry rooted in an existing creature. Repeated readback preserves
+identity without duplicating creatures or genomes. Ancestry validation caches
+resolved paths. Existing creature genome references remain unchanged, and genome
+resistance flags must match the CPU genome description. Invalid metadata leaves
+the caller's description unchanged. GPU uploads use the same scalar/state
+validation before replacing live buffers. Automatic entity ID allocation now also
+reserves genome IDs supplied in creature records.
+
+Seven scene tests cover complete metadata preservation through GPU dispatch,
+prepared clone readback and constructor resets, shared-genome ancestry chains,
+64-bit identities, JSON serialization of the resulting creature, invalid clone
+records, transactional upload/readback failures, and automatic ID reservation.
+The clone payloads are prepared by the tests: this checkpoint does not execute
+an injector kernel or allocate new creatures during a GPU timestep.
+
+Clean builds pass all 33 combined macOS CTest entries in 41.14 seconds and all
+22 standalone Metal executables in 25.12 seconds, with Metal API and shader
+validation enabled. All 248 CUDA/Metal reference scenes and 92 comparator tests
+still pass. CUDA implementation files and the reference fixtures are unchanged
+in this checkpoint, so the prior NVIDIA reference result remains applicable;
+no new NVIDIA run was performed.
+
+Injector execution still requires growing creature storage during timesteps,
+refreshing creature-indexed sensor storage, selecting and protecting targets,
+cloning on the GPU, resetting constructor state, and accounting for injection
+costs and IDs alongside other births. These operations must then be checked
+against CUDA, including concurrent injections and resistant genomes. The full
+application/backend, rendering, persistence, and distribution gates remain open.
+
+## Injector runtime and growing creature storage
+
+Converted scenes now enable injectors; direct `PhysicsSettings` retain an opt-in
+switch. On the six-timestep cell-function schedule, injectors run before sensors
+and attackers, matching CUDA's launch order. A successful injection allocates a
+new creature that shares the source genome, increments generation, resets mutation
+state, inherits lineage and accumulated mutation metadata, and identifies the
+source creature as its ancestor. The constructor moves into that creature, selects
+the injector's gene, clears its last constructed-cell ID, and starts its offspring
+counter at one. Other constructor progress/configuration and energy reserves stay
+intact. An out-of-range gene still permits injection but clears constructor gene
+availability instead of retaining node counts from the previous genome.
+
+Scene buffers now include a shared gene-node-count table. Creature records carry
+ranges into it, and clones retain those ranges. Callers enabling injectors must
+supply that table through the final `setParticles` argument when their creature
+records reference genes. The reference application passes the converter's table.
+The shared creature record is now 80 bytes; cell and signal records remain 80 and
+104 bytes. Host and Metal layout checks cover these records and the new injector
+arguments/results.
+
+The processor queries the capped pre-physics object grid, tests current unwrapped
+positions and detached flags, and checks blocking connections. Targets must be
+nonstatic constructor cells of another creature with a nonresistant genome.
+Injectors require manual activation and normal cell-function readiness; CUDA's
+static-injector and dying-cell eligibility is retained. Only connected
+anti-injector defenders increase cost: the target's own defender function does
+not count. Passive static or unready connected defenders still count, and the
+multiplier uses the injector's color. Global per-color radius/cost/defense settings
+and layered minimum usable energy determine eligibility.
+
+Parallel proposal, prefix-scan allocation, and commit passes retain each successful
+injector's clone and cost, while a per-target atomic owner selects one complete
+constructor update under contention. Growing creature storage preserves prior
+records and extends creature-indexed sensor buffers. A synchronization publishes
+the new count before sensors and detection-index dispatches, so those stages use
+the new identities in the same timestep. The synchronization and retained unused
+creature records require later performance profiling and garbage collection.
+
+Only successful injections pay a cost. Debit rollback below one unit, randomized
+radiation velocity, source routing, whole-credit backflow caps, and recycled costs
+follow the existing radiation rules. Among the implemented birth stages, IDs follow
+ordinary radiation, splitting, source inflow, injector clone/cost births, attacker
+cost births, then particle conversion. A clone immediately precedes its cost
+particle when that particle survives backflow. Allocation exhaustion rolls back
+injection costs and backflow credits and leaves the target's identity unchanged.
+The final available 64-bit ID remains usable for a zero-cost clone.
+
+Fifteen injector GPU checks cover target/readiness restrictions, static/dying
+eligibility, passive defense costs, connection blocking, radiation and sources,
+backflow and minimum-energy layers, low-pool debit rollback, scheduling/batching,
+growing buffers, 257 concurrent injectors, invalid genes, inherited resistance,
+ID exhaustion, and interaction with particle conversion and attacker costs.
+The final interaction check requires sensors to tag the newly cloned creature
+and attackers to honor its direct-offspring protection in that same timestep.
+Two additional scene tests verify settings conversion and actual GPU injection
+readback, including the constructor state and retained genome contents.
+
+The combined macOS suite passes all 34 CTest entries in 61.22 seconds; the clean
+standalone build passes all 23 executables in 27.92 seconds. Both use Metal API
+and shader validation. The subsequently added sensor/offspring interaction check
+also passes in targeted runs of both builds, bringing the injector executable
+to fifteen passing checks. All 248 existing CUDA/Metal scenes and 92 comparator
+tests remain green. Those scenes do not yet validate injector behavior against
+NVIDIA. Dedicated CUDA injector cases, randomized-cost/contention comparisons,
+and mixed construction/injection cases remain required. No NVIDIA run was made
+for this runtime checkpoint. Full construction/mutation/removal, production backend
+integration, rendering, persistence, and distribution remain migration work.
+
+## Deterministic injector CUDA references
+
+Twenty additional scenes bring the CUDA/Metal corpus to 268 passing comparisons.
+They verify clone identity and shared-genome references, generation and mutation
+metadata, lineage mutation totals, next construction ID, and inherited injection
+resistance. Constructor gene selection, offspring count, last-child reset, reserved
+energy, and the injector success channel are compared directly. Injection captures
+include the additional creature and constructor metadata; previously defined cases
+retain their earlier snapshot fields. Per-color injector radius, cost, and defense
+strength are serialized into the function settings across the complete corpus.
+
+The cases cover constructor availability, static and resistant targets, same-creature
+exclusion, manual-trigger threshold, activation countdown, under-construction
+injectors, static injectors, unready targets, independence from attacker raw-energy
+gates, affordability, layered minimum energy, and valid/out-of-range genes. Cost
+cases route all emitted energy into backflow to isolate deterministic accounting.
+They confirm that connected passive anti-injector defenders use the injector's
+color and that the target's own defender function does not count. Moving-target
+and periodic-boundary cases verify the original capped old grid while measuring
+current positions without periodic wrapping. The combined injector/sensor/attacker case verifies that the new
+creature is sensed during the same timestep and receives direct-offspring protection.
+
+The comparator requires complete injection metadata and compares the constructor
+and injector records without numerical exemptions. Three new test groups reject
+altered settings, clone metadata, and constructor process state, including shared
+omissions from both captures. All 95 comparator tests pass. Original CUDA engine
+implementation files match all 184 recorded hashes in both remote snapshots;
+only the headless harness and shared fixtures are used to obtain the baseline.
+
+The updated combined macOS suite passes all 34 CTest entries in 44.29 seconds
+with Metal API and shader validation enabled. This checkpoint changes fixtures,
+capture fields, and validation, with no GPU engine layout or shader changes. The
+previous clean standalone result remains 23 passing executables, including the
+subsequent targeted fifteen-check injector run; it was not rerun for this fixture
+checkpoint. The three updated NVIDIA reference targets pass in 109.12 seconds. These
+reference targets do not replace a complete legacy engine regression run.
+
+Successful unrecycled/partially recycled randomized cost radiation, competing
+injectors, repeated injections, active-only creature/genome readback, and mixed
+construction/injection remain validation and integration work. The current
+single-target cases keep a second original-creature body so that both original
+creatures remain represented in the scene. They do not establish garbage-collection
+or orphan-record equivalence. Complete legacy engine regressions and the remaining
+application/backend, rendering, persistence, and distribution gates remain open.
+
+## Live scene export and repeated injections
+
+`MetalSceneConverter::getLiveScene` now produces the scene view exported by CUDA's
+data-access kernels: current objects and energy particles, the creatures referenced
+by current cells, and the genomes referenced by those creatures. Static, unready,
+and dying cells still retain their metadata while they remain in the object list.
+An ancestor ID does not retain an otherwise unreferenced creature or genome.
+Shared genomes appear once. Duplicate metadata and missing reachable records are
+rejected, and the caller's input is unchanged.
+
+The full readback cache retains earlier heap records for validating later GPU
+updates. Keep that cache when calling `updateScene` again; export a separate copy:
+
+```cpp
+MetalSceneConverter::updateScene(cachedDescription,
+    physics.getParticles(), physics.getConnectionStorage(), physics.getParticleProperties(),
+    physics.getObjectEnergies(), physics.getEnergyParticles(), physics.getEnergyIds(),
+    physics.getCellStates(), physics.getCreatureStates(), physics.getNeuralStates(),
+    physics.getSignalCells(), physics.getSignalEntries(), physics.getSensorCells());
+auto exportedDescription = MetalSceneConverter::getLiveScene(cachedDescription);
+```
+
+The reference application uses the live view for snapshots. This separates the
+externally visible scene from allocation history; it does not reclaim GPU heap
+space or implement garbage collection. Four scene tests cover shared genomes,
+unreferenced records, static/unready/dying cells, dead ancestors, missing or
+duplicate metadata, idempotent export, and repeated GPU injections. The repeated
+readback test retains five heap creature records while exporting only the two
+current owners and their shared genome.
+
+Six new deterministic CUDA cases bring the corpus to 274 passing comparisons.
+A single-target case drops the old creature and genome after injection. Repeated
+cases sample timesteps zero, one, seven, and thirteen, checking the latest owner,
+constructor resets, and allocation IDs across multiple function executions. Other
+cases check inherited resistance stopping later injections, repeated invalid genes,
+full-backflow cost accumulation, and insufficient energy stopping the third attempt.
+
+All twenty-six injector scenes now capture live genome IDs, resistance flags,
+front angles, and per-gene node counts. The comparator requires exactly the
+creatures and genomes reachable from current cells, then compares their fields.
+It rejects extra orphan records, missing reachable records, disagreement between
+creature and genome resistance, changed genome contents, and missing capture
+metadata. All 96 comparator tests pass.
+
+The combined macOS suite passes all 34 CTest entries in 44.30 seconds with Metal
+API and shader validation enabled. GPU layouts and shaders are unchanged in this
+checkpoint, so the previous clean 23-executable standalone result remains the
+applicable GPU-only result; it was not rerun for this CPU export/fixture change.
+All 184 recorded CUDA implementation-file hashes still match both remote snapshots.
+The three updated NVIDIA reference targets pass in 110.76 seconds.
+These reference checks do not replace a complete legacy CUDA engine regression run.
+
+Randomized unrecycled/partial-backflow injector costs and competing injectors still
+need CUDA comparisons. Complete construction/mutation/removal, GPU heap collection,
+production backend integration, full persistence, rendering, and distribution
+remain required for the complete migration.
+
+## Concurrent injector ownership and backflow
+
+Three new contention profiles bring the corpus to 277 passing CUDA/Metal scenes.
+Two use 257 ready injectors from one creature competing for a single constructor,
+with either no cost or a five-unit cost recycled fully into external energy.
+A third uses 128 injectors whose shared genome resists injection. The first
+function execution may admit any nonempty successful subset before the resistant
+clone becomes visible; subsequent attempts must all fail. Snapshots at zero, one,
+and seven verify two function executions and unchanged ownership after resistance.
+
+The independent oracle validates the complete isolated cohort, source genome,
+initial metadata, trigger/readiness state, positions, and configured full-backflow
+budget. Unresisted profiles require every injector to succeed on both executions.
+Each successful actor pays its own cost exactly once per execution, unsuccessful
+actors retain energy, and the external pool must receive exactly the total debit.
+Target energy and constructor reserves remain unchanged. Total object, reserved,
+and external energy must be conserved. No radiation particles may survive these
+full-backflow profiles.
+
+The winning live clone ID must lie in the current allocation window inferred
+from successful attempts. Clone ancestry, shared genome, generation, mutation
+state, lineage, construction counter, and other inherited metadata must match the
+source. Constructor progress resets to one offspring and no last-child ID; the
+selected gene must belong to a successful injector. A later resisted attempt must
+preserve the previous winning ID and gene. Both captures still require exactly
+the live creature/genome records, without orphan metadata.
+
+CUDA and Metal can choose different final IDs and genes under a valid execution
+order. After validating each raw capture, the comparator maps its one current
+clone to a common comparison ID. Only the selected constructor gene, per-actor
+success/usable-energy results, and external pool use the independent oracle in
+place of direct equality. Geometry, other channels, events, settings, and inherited
+metadata remain compared. The report retains raw winning IDs, selected genes,
+success counts, expected clone allocations, external energy, and conservation
+errors. Source capture objects are never modified by normalization.
+
+Seven new comparator tests accept different valid winners and successful subsets,
+including sparse subsets and different valid total debits, then reject invalid allocation
+IDs, wrong clone metadata, genes belonging only to unsuccessful actors, missing
+attempts, fractional success signals, incorrect debits/credits, invalid events or
+geometry, and resumed or owner-changing resisted attempts. The special handling
+is restricted to three named nondeterministic profiles. All 103 comparator tests
+pass. In the recorded CUDA/Metal captures, both unresisted profiles succeed 257
+times per execution; the resistant profile succeeds 128 times initially and zero
+times later. Final winners and constructor genes differ while conservation errors
+are zero on both GPUs.
+
+The combined macOS suite passes all 34 CTest entries in 46.27 seconds with Metal
+API and shader validation enabled. This checkpoint changes fixtures and comparison
+logic, with no engine layout or shader changes. The previous clean standalone
+result remains 23 passing executables and was not rerun for this validation change.
+Both remote snapshots match all 184 recorded original CUDA implementation-file
+hashes. The three updated NVIDIA reference targets pass in 115.04 seconds.
+These reference checks do not replace a complete legacy CUDA engine regression run.
+
+Randomized unrecycled and partially recycled injector-cost emissions, heterogeneous
+competing genomes, and mixed construction/injection still require validation.
+GPU collection, the remaining processors, and full backend/application, persistence,
+rendering, performance, and distribution work remain open migration gates.
+
+## Randomized injector costs, routing, and joint allocation
+
+Seven new profiles bring the corpus to 284 passing CUDA/Metal comparisons. Each
+uses 512 independent source/constructor pairs on a regular grid and executes one
+function timestep. Profiles cover stationary and moving emitters, a fixed-angle
+point source, partial/full backflow, and whole-credit rejection at the pool cap.
+Ordinary radiation, source inflow, particle splitting, and conversion are disabled.
+Each source must create one valid clone, report success, and pay exactly five
+usable-energy units. Each target must retain its usable/reserved energy while
+selecting the source's gene and resetting constructor progress.
+
+The oracle verifies all 512 source-specific clone relationships and shared-genome
+references before normalizing allocation IDs. Clones and surviving cost particles
+must jointly fill one consecutive birth-ID range without duplicates or gaps.
+For unrouted particles, birth geometry identifies the emitter, and its clone ID
+must precede its particle ID. Routed particles must admit a one-to-one match to
+earlier same-color clone allocations. CUDA may interleave these allocations across
+threads, so particle IDs need not immediately follow their own clone IDs globally.
+The comparison view maps each validated clone to its logical target; raw input
+captures remain unchanged. Other genotype, constructor, neural, geometry, and
+energy fields continue to be compared directly.
+
+Attacker and injector cost validation now share the radiation-particle physics
+oracle, following their separate biological/debit/allocation checks. Unrouted
+particles must reconstruct a unique emitter through the original birth-position
+formula, preserve its color, and remain in the Cartesian velocity perturbation
+square. Routed particles must start at the point source, point east, and retain
+the configured uniform speed range. Moment/covariance checks and two-sample
+Kolmogorov-Smirnov tests compare independent random draws. Particle energy/counts,
+accepted/rejected backflow credits, external pool values, constructor reserves,
+and the complete energy ledger must agree. Full recycling leaves no particles;
+its capped profile leaves exactly 256. Partial recycling leaves 512 particles,
+with capped acceptance reducing exactly 256 of them.
+
+Seven additional comparator tests exercise all profiles with independent draws,
+reversed allocation orders, and reordered snapshots. Matching corruptions of both
+captures must still fail: wrong clone lineage/genome, constructor reset, debit or
+success; duplicate/gapped or causally reversed birth IDs; incorrect particle
+geometry, color, or energy; duplicate emitters; invalid source routing/backflow;
+and biased velocity samples. Profile-specific rules cannot be applied to arbitrary
+or deterministic cases. All 110 comparator tests pass. In the actual captures,
+all seven profiles conserve total energy exactly and their velocity distributions
+pass on both GPUs.
+
+The combined macOS suite passes all 34 CTest entries in 51.98 seconds with Metal
+API and shader validation enabled. This checkpoint changes fixtures and Python
+validation, with no GPU engine layout or shader changes. The previous clean
+standalone result remains 23 passing executables and was not rerun for this
+validation-only checkpoint. Both remote snapshots match all 184 recorded original
+CUDA implementation-file hashes. The three updated NVIDIA reference targets pass
+in 142.20 seconds. These reference checks do not replace a complete
+legacy CUDA engine regression run.
+
+Remaining work includes the other cell processors, heterogeneous/mixed injector
+scenarios, construction/reproduction/mutation/removal and GPU collection, full
+backend/application and persistence integration, rendering, performance, CI, and
+macOS distribution. The complete migration remains active.
+
+## Muscle state and original bend geometry
+
+The first muscle stage adds a separate 40-byte per-object state plane for all six
+modes: automatic/manual bending, angle bending, automatic/manual crawling, and
+direct movement. Upload, GPU readback, and scene conversion preserve each mode's
+configuration, optional initial angle/distance, direction or last delta, crawling
+distance, and rendering movement vector. Invalid counts, modes, direction flags,
+and nonfinite state are rejected before replacing live buffers. Scene readback is
+transactional and rejects changes to a muscle's mode or fixed configuration.
+Object-capacity growth preserves existing state; new energy-derived free cells
+receive an unset muscle reference and cleared process data.
+
+Head-direction propagation now matches CUDA's original-angle lookup. A neighboring
+automatic/manual bending muscle can replace the current pivot angle with its saved
+initial angle. The following connection receives the complementary correction,
+keeping the original angular span unchanged. Angle bending, crawling, direct
+movement, and uninitialized references continue to use current bond angles. The
+Metal lookup checks cell type and reciprocal topology before reading a neighboring
+muscle's reference, avoiding undefined union reads or missing-bond indexing.
+
+Nine new reference scenes bring the corpus to 293 passing CUDA/Metal comparisons.
+One scene preserves all six modes with both initialized and unset references,
+static/inactive cells, nondefault configuration, and nonzero process/rendering
+state. Eight scenes check original and complementary angular spans for automatic,
+manual, angle, and uninitialized bending. Muscle execution is deliberately held
+inactive in these fixtures: they validate state transport and head geometry, not
+movement or radiation costs. All eight first-step CUDA head angles also match
+independent analytic expectations.
+
+Two additional GPU test groups cover the head-angle rules and transactional upload
+validation with energy-to-object capacity growth. The biology executable now passes
+14 groups. Scene tests exercise complete mode/state round trips, process-state
+updates, and rejection without partial scene mutation. Four additional Python
+validator tests cover all six state schemas, floating-point tolerances, every
+configuration/process field, missing state, and matching corruptions of both
+captures. All 114 comparator tests pass.
+
+Clean builds pass all 23 standalone Metal test executables in 33.31 seconds and all
+34 combined macOS targets. After refreshing the reference corpus, the combined
+suite passes again in 53.42 seconds with Metal API and shader validation enabled.
+Both remote snapshots match all 184 recorded original CUDA implementation-file
+hashes. The golden capture records verified fixture/capture source hashes and the
+actual NVIDIA capture date. The three updated NVIDIA reference CTest targets pass
+in 145.21 seconds; this does not replace a complete legacy CUDA engine regression.
+
+The six movement kernels, six-step scheduling, muscle energy costs, source routing,
+backflow, shared birth allocation, and construction/void restoration still need
+implementation and execution comparisons. No production muscle execution path is
+enabled by this preparatory stage. The following stage implements movement and
+costs. The complete migration remains active.
+
+## Muscle movement, executed costs, and shared allocation
+
+All six muscle modes now execute in Metal: automatic/manual bending, angle
+bending, automatic/manual crawling, and direct movement. They run after depots and
+before digestor conversion, every six timesteps or on forced function execution.
+Eligibility matches the existing cell-function collector: unfinished/activating
+cells and activation delays are excluded, dying cells remain eligible, and static
+muscles return without clearing rendering state. Eligible nonstatic muscles clear
+their movement vector even when an unset front angle prevents movement.
+
+Bending preserves the ordered pivot-angle sum, applies left-side/target-angle
+rules, initializes and retains reference angles, and clamps movement to the
+configured angular interval. Triangular bending connections are rejected. Angle
+bending changes the muscle's front angle without applying an impulse. Crawling
+changes both reciprocal rest distances, retains its initial/actual distance,
+reverses automatic motion at limits, and skips unmatched reciprocal bonds. Direct
+movement uses the first bond's direction, or the upward reference for an isolated
+cell, rotated by front and target angles.
+
+Impulse behavior follows the current CUDA implementation, including its chain
+helper reporting length two even when it traverses farther. Bending/crawling
+acceleration is divided between the muscle and its first neighbor, with each
+component clamped to 0.3; this includes a static neighbor. Direct movement modifies
+only its own velocity and has no muscle-specific component clamp. Shared velocity,
+bond-angle, and rest-distance updates use scalar float atomics. Per-object results
+expose the actual aggregate velocity change for future statistics integration;
+the production lineage-statistics path remains pending.
+
+Costs scale with absolute activation and the fraction of the requested bend or
+crawl that was executed. A blocked manual/angle muscle pays nothing; an automatic
+muscle can reverse at the boundary and execute a full move instead. Movement has
+no minimum-energy affordability gate. Cost radiation debits up to the available
+usable energy and reverts the debit when the original pool was below one, while
+retaining the movement. Proposals use the existing radiation velocity, source
+routing, backflow, and whole-credit cap behavior. Surviving cost particles are
+allocated after injector/attacker births and before free-cell conversions. Energy
+capacity, compaction, object growth, next-ID accounting, and debit/backflow rollback
+on exhausted IDs include the new stream. Converted simulation settings enable
+muscles and preserve all four per-color cost/acceleration parameter arrays.
+
+Twenty-eight new CUDA reference cases bring the corpus to 321 passing comparisons.
+Each mode has ten independent joint profiles covering positive/negative/zero and
+clamped activation, target angles, left-side orientation, static/delayed/unoriented
+cells, per-color acceleration, and periodic geometry. Separate cases shift the
+execution phase. Six cost cases cover full, partial, and below-one usable pools;
+five limit cases cover full/partial movement, blocked movement, and automatic
+reversal; three cases reject triangular bending. Snapshots compare motion,
+reciprocal distances, ordered angles, front/reference angles, process/rendering
+state, energy, and timing. Two shared-pivot regression scenes preserve an existing
+muscle's saved angle while a neighboring muscle initializes from its current pivot
+angle. Initialization inherits only from the same pivot connection; it does not
+apply the adjacent-angle correction used by head propagation. Independent checks
+verify these distinct references, captured cost/debit totals, and the different
+limit/reversal costs.
+
+The new standalone muscle executable passes thirteen test groups, including shared
+injector/muscle and attacker/muscle/transformation ID ordering, source routing,
+backflow caps, static-neighbor impulses, invalid topology/settings, and exhausted-ID
+rollback. Clean builds and the final checks pass all 24 standalone Metal test executables in
+29.58 seconds and all 35 combined macOS targets in 62.15 seconds with Metal API and shader
+validation enabled. The comparator's 114 tests pass. Both remote snapshots still
+match all 184 recorded original CUDA implementation-file hashes. The refreshed
+golden capture retains verified fixture and capture-source hashes. All three
+updated NVIDIA reference targets pass in 152.22 seconds. These checks do not
+replace a full legacy CUDA engine regression run.
+
+Construction-time restoration of bent reference angles remains tied to the
+unported constructor; void restoration is implemented in the following stage. Dense/concurrent muscles, more mixed-function scenes, and
+longer physically active creatures remain part of the broader equivalence and
+performance gates. Full application integration and the complete migration remain
+unfinished.
+
+## Void processing and stable object removal
+
+Void cells now execute at the normal six-timestep function cadence, after
+communication. They divide usable/raw energy and any constructor reserve among
+connected non-void cells, regardless of creature, state, or static status. Other
+voids, free cells, and solids do not receive the donation. With no eligible
+recipient, the energy stays on the void for its later death emission. Ready,
+activation-delay, and construction-state filtering matches the shared collector.
+Static voids still execute and donate, but survive the decay stage.
+
+Connected bending muscles restore their saved initial angles around their actual
+first-connection pivot. Restoration handles automatic, manual, and angle bending,
+including a void that is itself the pivot. The correction is limited to the
+following connection's available angle, retaining the 0.0001-degree space used by
+CUDA; the cached reference is then cleared. Crawling references are preserved.
+Restoration is grouped by pivot so one GPU thread owns its angle updates. Dense
+contention equivalence with CUDA's bounded lock retries remains a stress-test gate.
+
+Nonstatic cells in the instant-dying state are removed every timestep, including
+outside function slots. Death emissions include usable/raw energy, constructor
+reserves, and depot storage. Their position and velocity come from the object
+after friction/rigidity, with the shared source-routing and external-energy
+backflow rules and no muscle/attacker velocity perturbation. Death-particle IDs
+follow the earlier radiation/split/inflow and cell-function cost streams, before
+same-frame energy-to-free-cell conversions. Exhausted allocation batches retain
+the objects and their creature counts and undo their backflow credits. Error
+reporting follows graph/compaction completion so successful earlier operations do
+not leave mismatched object and connection arrays.
+
+Survivors are compacted on the GPU using stable prefix offsets. State-plane word
+scatters retain identities, physics properties, creature references, neural
+networks/activity, signal and memory-entry ranges, sensor/muscle state, diagnostics,
+and per-object random streams. Connections drop dead endpoints, carry angular
+space to the next surviving bond, and remap indices. Incoming adjacency is rebuilt.
+Per-function counts and the sensor index list are regenerated; dynamic inner
+friction uses the surviving graph even when fusion is disabled. Current sensor-tag
+and rigidity inspection caches are invalidated after a topology change, while
+persistent sensor state remains available for the next query. Same-frame newborn
+free cells are retained, and reserved object capacity can be reused afterward.
+Only small aggregate counts are read back to decide and finish compaction.
+
+Scene readback continues to reject missing objects by default. Its explicit
+removal option accepts missing nonstatic objects transactionally and still rejects
+removal of static objects. Removing the last cell updates cached creature counts
+to zero even when all per-object planes are empty. Cached genome/creature history
+remains available for later updates; live export drops unreachable metadata and
+retains emitted energy. This is object compaction, not a complete creature/genome
+or memory-entry heap collector.
+
+Twenty-four new CUDA cases bring the verified corpus to 345 scenes. They cover
+redistribution, constructor reserves, isolated/zero-energy voids, static and
+unfinished/delayed cells, exact execution timing, mixed neighbor types, no eligible
+receiver, moving/frictional death, accepted/rejected backflow, depot/reserve death
+energy, all bending restoration modes and clamps, crawling-reference preservation,
+and removal of a muscle's pivot. The independent validator checks exact removal
+frontiers, death-particle IDs/counts, unrouted birth geometry and motion, complete
+energy ledgers, live creature counts, and surviving bond endpoints. These cases
+retain strict numerical comparisons. Unknown case names cannot acquire removal
+exceptions. Six new validator test groups reject matching corruptions of both
+captures; all 120 Python tests pass.
+
+The standalone void executable passes eleven groups, including several GPU
+workgroups, exhausted IDs, empty-object worlds, source routing, mixed live
+functions after leading-row removal, dynamic friction, and same-frame conversion.
+Two scene tests verify explicit removal and empty-cache/live-export behavior.
+Both remote snapshots still match all 184 recorded original CUDA implementation
+file hashes, and the refreshed golden capture verifies its fixture/capture source
+hashes. Clean builds and the final checks pass all 36 combined macOS CTest targets
+in 85.98 seconds, all 25 standalone Metal targets in 33.62 seconds, and the
+three updated NVIDIA reference targets in 165.98 seconds. Mac GPU checks use
+Metal API and shader validation. These NVIDIA reference checks do not replace a
+complete legacy CUDA engine regression run.
+
+At this checkpoint, general dying-cell probability, minimum-energy/age destruction,
+full heap collection, construction/reproduction, and mixed/dense death-routing
+stress remained unfinished. The next section records the subsequent decay work. The full application migration remains active.
+
+## General cell and free-cell decay
+
+General decay now runs every timestep. Nonstatic cells already in the dying state
+sample their color's layered death probability; preview mode forces their removal.
+A low usable-energy pool or an age strictly above a positive age limit marks a
+cell as dying after that check. Newly marked cells therefore survive until a later
+timestep. Raw energy does not protect a cell below its usable-energy minimum.
+Cells leaving the construction state also clear their absorption eligibility flag.
+
+Free cells instead sample the same layered probability when their raw energy is
+strictly below the minimum. Their age limit causes immediate removal regardless of
+probability. Nonpositive age limits disable age destruction, and preview mode does
+not force free-cell removal. Static cells and free cells bypass destruction. The
+shared removal path retains stable object compaction, live creature counts, death
+energy, source routing, backflow, and joint birth-ID allocation; free-cell deletion
+does not dereference a cell's creature index.
+
+Minimum-energy and probability overrides blend independently in layer order using
+opacity, fadeout, shape, periodic geometry, and current layer positions. Settings
+conversion carries both arrays, their independent enable flags, and both per-color
+age limits. Host and shader layer layouts were expanded together and both Mac
+build trees were rebuilt cleanly. Probability inputs must be finite and in [0, 1].
+Per-object random streams survive deletion and stable compaction. Probability
+sampling uses an inclusive 31-bit draw, matching the inclusive endpoint convention
+of the Linux CUDA baseline; it does not reproduce CUDA's shared random-array order.
+
+Twenty-two deterministic CUDA cases bring the corpus to 367 scenes. They cover
+low/equal energy, existing/new dying states, zero/unit probability, strict cell and
+free-cell age timing, disabled age limits, static objects, independent layer
+threshold/probability switches, overlapping layer order, rectangular and periodic
+coverage, and layer motion. All compare successfully against a fresh original
+CUDA capture. Decay configuration is captured alongside the existing function
+settings. Independent checks validate expected removal frontiers, age advancement,
+dying-state transitions, live creature counts, death-particle identities and
+geometry, and complete energy conservation. Five additional comparator tests reject
+shared timing/state/age/emission errors, missing or invalid settings, and unknown
+case names. All 125 Python tests pass.
+
+The standalone decay executable passes ten groups under Metal API and shader
+validation, including preview behavior, construction-to-dying absorption,
+512-object probabilistic survival and batch reproducibility, partial-opacity layers,
+and invalid probabilities. A scene-conversion test verifies independent overrides
+and per-color limits. All 26 standalone Metal CTest targets pass in 35.75 seconds; all 37 combined
+macOS targets pass in 80.95 seconds, including a fresh Metal capture/comparison.
+The updated NVIDIA migration snapshot passes its three reference CTest targets in
+164.56 seconds, including all 125 comparator tests. Both remote snapshots retain
+all 184 original engine file hashes. The golden capture records verified hashes
+of its current fixture and CUDA capture sources. These reference checks do not
+replace a complete legacy CUDA engine regression run.
+
+At this checkpoint, cross-CUDA randomized survival, mixed concurrent
+death/birth/source contention, and dense removal stress remained validation gates.
+The next section records the randomized survival checks. The complete production
+backend and application are still unfinished.
+
+## Randomized cell and free-cell decay
+
+Eight new shared CUDA/Metal cohorts exercise 1,024 objects each at steps 0, 1, 2,
+and 5. Cells start dying; free cells start below their energy threshold. Both types
+cover uniform probability, all ten color probabilities from zero through one,
+a half-opacity probability layer, and complete external-energy recycling. Objects
+have no bonds or motion so each death has a unique, known emission location.
+All eight cohorts compare successfully against a fresh original CUDA capture,
+bringing the corpus to 375 scenes.
+
+An independent validator checks every survivor against its original state plus
+the expected age and update clock, including survivors present in only one
+backend. It verifies monotonic removal, exact initial identities/geometry/settings,
+unchanged neural state, live creature metadata/counts, and a complete energy ledger.
+Unrecycled deaths have exactly one stationary 100-energy photon at the original
+object's position and color. Birth IDs form a contiguous range and each previously
+emitted photon's identity persists. Fully recycled deaths emit no photons and
+credit exactly 100 energy per removed object to the external pool.
+
+Each color's cumulative and conditional survival is checked against its binomial
+law using five standard deviations plus a one-count continuity allowance. The
+effective probability includes the inclusive 31-bit integer draw and float32
+rounding, found by an integer boundary search. A configured zero probability
+therefore retains the 1-in-2^31 chance of a zero-valued draw; unit probability
+removes every eligible object.
+Cross-backend survivor-count differences use the corresponding combined sampling
+variance. Removed object identities and random photon-to-birth ordering may differ;
+those differences cannot bypass the independent state, identity, and energy checks.
+Numerical tolerances for the other reference cases remain unchanged. Only the
+eight exact cohort names receive this statistical comparison.
+
+Nine additional comparator test groups cover independent valid populations,
+state corruption on unshared survivors, missing/duplicate/moved/miscolored death
+emissions, identity changes, incorrect recycling, biased survival, probability
+endpoints, malformed configuration, and unknown case names. All 134 comparator
+tests pass. A fresh Metal capture and the three reference CTest targets pass in
+45.24 seconds. After the inclusive-probability refinement, the comparison and
+comparator tests pass again in 20.86 seconds against that same fresh capture.
+The NVIDIA migration snapshot passes a fresh capture and its three reference
+CTest targets in 182.92 seconds. After the same probability-model refinement,
+its comparison and all 134 Python tests pass again in 83.66 seconds against that
+fresh capture. Both remote snapshots retain all 184 original engine file hashes;
+the golden capture verifies its fixture and CUDA capture source hashes. These
+reference checks do not replace the complete legacy CUDA engine regression suite.
+Both original CUDA and Metal captures compare successfully across all 375 scenes.
+
+This expands cross-backend decay validation; mixed death/birth/source contention,
+dense removal, full heap collection, and the remaining simulation
+processors still require work. The full application migration remains active.
+
+## Initial detonator processor
+
+Detonators now collect operations at the six-timestep function cadence. Ready
+cells require normal cell readiness and an absolute activation signal of at least
+0.1. Already activated detonators continue counting down despite construction
+state, activation delay, dying state, or static status. Nonnegative countdowns
+advance once per function cycle; reaching -1 explodes immediately, resets the
+countdown to zero, marks the detonator exploded, and starts a 30-cycle event.
+Values below -1 remain unchanged. Exploded cells propagate the first eight shock
+rings while that event remains active.
+
+The initial blast affects nonstatic matter within the source color's radius,
+excluding the source and objects with a different detached flag. Its impulse is
+the corrected displacement divided by squared distance, scaled by twice the
+radius, with the original near-zero guard. The initial query preserves CUDA's
+unwrapped-distance gate. Shock rings instead use corrected periodic distances,
+exclude their inner boundary, and include the outer boundary. They accelerate
+radial motion up to 1.2 * sqrt(radius / distance), preserving tangential velocity
+and already faster outward motion. Explicit precise length calls keep exact
+radius endpoints from being dropped by geometric-function rounding.
+
+A separate object grid is captured before SPH corrections and position updates.
+Detonator queries use those original bins but read current object positions,
+retain the ten-record-per-grid-cell limit, and reproduce the CUDA ring traversal.
+This grid is allocated only when detonators were uploaded. Ephemeral actions and
+grid entries grow with object capacity; persistent state/countdown fields travel
+with the signal-cell plane through stable compaction. Both host/shader layouts
+were expanded together and both Mac trees rebuilt cleanly. Scene conversion and
+transactional readback retain countdowns, including signed integer boundaries,
+and reject invalid state values. Per-color radii and chain probabilities are
+validated and copied from simulation settings.
+
+Chain hits activate nonstatic, nonexploded detonators and reset their countdown to
+one, including unfinished or delayed targets. Chain probability uses the original
+strict comparison against an inclusive 31-bit draw. A persistent per-emitter stream
+seeds independent per-target/visit PCG draws. Velocity additions and concurrent
+chain writes use device atomics. At this initial checkpoint, state updates finished before the effects pass.
+The next section records the scheduling correction and isolated concurrent CUDA
+checks. Larger overlapping shock and mixed-scene stress remain validation gates.
+
+Twelve standalone groups pass under Metal API and shader validation. They cover
+thresholds, cadence, readiness bypass, all matter types, static/detached filtering,
+radius/near-zero boundaries, periodic differences, shock flow/tangential motion,
+chain activation, dense-grid limits, pre-motion bins with live positions, state
+preservation through leading-row removal and newborn buffer growth, invalid
+settings, signed countdown boundaries, and 256 isolated probabilistic pairs with
+batched execution. All 27 standalone Metal CTest targets pass in 49.80 seconds.
+Two scene tests cover settings conversion and transactional state readback.
+
+Eighteen new original-CUDA scenes bring the verified corpus to 393. They compare
+strictly across the new processor's state, countdown, event, and physical motion,
+including detonation after void removal. The independent validator requires exact
+detonator identities and valid settings/state schemas and checks fixed activation,
+countdown, and event-expiration frontiers. Four negative test groups reject shared
+frontier errors, missing/invalid metadata, and malformed settings; all 138 Python
+tests pass. All 38 combined Mac CTest targets pass in 86.91 seconds, including
+a fresh Metal capture/comparison. The NVIDIA migration capture passes in
+105.52 seconds and its 138 comparator tests in 62.04 seconds. The transferred
+verification bundle initially contained the preceding 375-scene golden file;
+after replacing it with the verified 393-scene capture, its reference comparison
+passes in 22.95 seconds without rerunning the already completed capture. The
+remote golden hash matches the local file. Both remote snapshots retain all 184
+original engine file hashes, and the golden capture verifies its fixture/capture
+sources. These checks do not replace the complete legacy CUDA engine test suite.
+The complete production facade and application remain unfinished.
+
+## Detonator chain scheduling and overlapping blasts
+
+The global countdown/effects separation has been removed. Each 64-thread Metal
+workgroup now updates its own detonator, publishes the action, and immediately
+processes its effects, matching CUDA's workgroup-level ordering. Device atomics
+coordinate countdown/state access with concurrent chain writes, and a workgroup
+barrier publishes the action and device writes before the query lanes run.
+Eligibility is still collected before event-counter updates, so a previously
+unfinished ready target cannot start processing merely because a concurrent blast
+activates it. The persistent-stream batching test now uses such targets to keep
+random-state persistence independent of legal ready-cell scheduling variation.
+
+Four new exact-name CUDA cases bring the corpus to 397 scenes. Three use 512
+isolated pairs with uniform probability, all ten source-color probabilities, or
+alternating static targets. Captures at steps 0, 1, 7, and 13 expose both legal
+ready-target outcomes: a countdown of zero when the target updates after the hit,
+or one when its update precedes the hit. An independent CPU oracle validates
+every pair's resulting countdown, explosion/event time, age/update clocks, neural
+state, unchanged energy pools, and position/velocity trajectory using float32
+integration. Choice frequencies follow the strict-comparison probability of the
+inclusive 31-bit draw, including rounding and the exact impossibility of a hit at
+zero probability. Five-sigma checks cover each source color and the total count;
+CUDA/Metal timing fractions are reported, not assumed to have the same scheduling
+distribution. Normalization occurs only after the complete per-pair state passes
+these checks. The other reference cases retain their existing comparisons.
+
+The fourth case uses 256 isolated clusters of four simultaneous corner blasts
+around a free cell. CUDA's non-atomic velocity writes can lose contributions,
+producing residual velocity even though the four impulses sum to zero. The
+reference validator accepts only bounded per-component partial sums in this
+one-frame fixture and still checks every other physical and metadata field.
+Metal uses atomic additions and a separate standalone test requires every impulse
+to accumulate, giving zero net velocity in all 128 test clusters. This is a
+recorded concurrency difference; these fixtures do not establish dense, long-lived
+mixed-simulation equivalence.
+
+Both reference executables now accept an optional case-name prefix. Empty matches
+fail before replacing the output file. This permits focused CUDA/Metal captures
+without changing the default complete CTest corpus. The full unfiltered captures
+also compare successfully across all 397 scenes.
+
+Ten new comparator test groups check independent legal schedules and random
+choices, impossible countdowns, incorrect event timing, per-pair motion/neural/age
+corruption, biased and zero-probability chains, static target activation,
+out-of-bounds overlap impulses, unrelated state/energy changes, and unknown names.
+All 148 Python tests pass. All 27 standalone Metal targets pass in 35.90 seconds,
+including thirteen detonator groups under Metal API and shader validation. All
+38 combined macOS targets pass in 92.07 seconds, including a fresh complete Metal
+capture/comparison. The golden file is written and verified before its transfer
+archive is created. The NVIDIA migration snapshot passes its three reference
+targets in 218.97 seconds, including the fresh full capture, comparison, and all
+148 Python tests. Both remote snapshots retain all 184 original engine file
+hashes. The transferred golden hash matches the local file and its recorded
+fixture/capture source hashes. These checks do not replace the complete legacy
+CUDA engine regression suite.
+The following section begins the reconnector port. The full production facade,
+application, and remaining migration gates are still unfinished.
+
+## Initial reconnector processor
+
+The Metal reconnector now runs at the cell-function cadence after muscles and
+before detonators. Positive signals at or above the manual threshold select the
+closest eligible solid, free cell, or foreign-creature cell. Filters preserve
+color masks, live creature size limits, lineage restrictions, existing and two-hop
+connections, and crossing bonds from the source's own creature or non-cell matter.
+As in CUDA, crossing checks use the source color's attacker radius. Search uses
+pre-motion grid bins, current positions, the unwrapped range gate, and the
+per-cell ten-record traversal limit. Detonators and reconnectors now share the
+snapshot grid instead of allocating duplicate grids.
+
+Capacity is checked after selecting the closest eligible target; a full target
+does not cause a farther fallback. A queued operation sets success channel 2,
+even if the later geometric insertion fails. Negative activation schedules both
+directions of external/non-cell bonds for deletion and preserves same-creature
+cell bonds, independently of the positive-mode filters. Static and dying sources
+remain eligible when their ordinary readiness conditions hold; unfinished,
+activation-delayed, and untriggered sources retain their previous success signal.
+
+Additions commit after friction/rigidity and before deletion compaction. The pair
+transaction is shared with fusion: it locks both endpoints, builds local copies,
+inserts cyclic reference angles at both ends, and publishes neither endpoint if
+either insertion fails. Deletion flags travel with inserted connection slots.
+Incoming adjacency and live connection counts are rebuilt after changes. Each
+object reserves six connection slots when reconnectors are enabled, including
+when fusion and instant removal are disabled.
+
+Three additional signal words retain color masks and minimum/maximum creature
+sizes; lineage uses the existing restriction field. The 124-byte host/shader
+layout was updated together and both Mac trees rebuilt cleanly. Conversion
+preserves all three description modes and validates immutable configuration on
+transactional readback. Object compaction and newborn buffer growth retain the
+new words, query grids, and target capacity. Invalid modes, color/lineage values,
+and query radii are rejected without replacing the previous scene.
+
+Fourteen standalone groups pass under Metal API and shader validation, covering
+mode/closest-target selection, color and capacity ordering, size/lineage filters,
+manual threshold and readiness, reciprocal deletion, two-hop exclusion, crossing
+radius behavior, reference angles and queued success, whole-pair rollback,
+pre-motion/periodic range, leading-row removal, newborn growth, repeated graph
+expansion, 128 independent pairs across workgroups, and invalid inputs. Two scene
+tests check conversion and immutable transactional readback.
+
+All 28 standalone Metal targets pass in 45.33 seconds and all 39 combined Mac
+targets pass in 99.10 seconds. The fresh Metal capture still passes the existing
+397-scene CUDA comparison, and all 148 comparator tests pass. This is regression
+coverage for the shared changes, not dedicated CUDA coverage of the new reconnector
+behavior. That checkpoint preceded the dedicated CUDA validation described below.
+The complete application migration remains active.
+
+## Dedicated reconnector CUDA validation
+
+Forty-four shared deterministic scenes pass direct comparison between the original
+CUDA engine on NVIDIA hardware and Metal on the Mac, with Metal API and shader
+validation enabled. They cover all three target modes; own-creature exclusion;
+color, size, and lineage restrictions; positive/negative trigger thresholds;
+static, dying, unfinished, and delayed sources; exact range and color radii;
+execution cadence; full source and closest-target capacity; mixed bond removal;
+two-hop exclusion; existing bonds; cyclic angle insertion; whole-pair rollback;
+crossing blockers and the attacker-radius lookup; unwrapped periodic range;
+pre-motion grid membership; repeated graph growth; and leading void removal.
+
+The comparator checks immutable mode/filter metadata and independently checks the
+fixed scenes' object identities, exact reciprocal graph changes, six-connection
+capacity, rest distances, cyclic angle sums, success-channel timing, creature cell
+counts, and total energy. It checks both recordings before accepting their match,
+including cases where a queued operation reports success but geometric insertion
+rolls back. The void-removal exception is restricted to the named fixture and also
+passes the existing removal/emission identity and energy oracle. These scenes use
+the normal numerical tolerances without trajectory or topology normalization.
+
+Six new negative-test groups reject shared missing/one-sided/extra bonds, wrong
+rest distances and angles, wrong success/cadence, malformed configurations and
+settings, energy loss, and incorrect live creature counts. Unknown names do not
+inherit removal exceptions. Three gzip tests check lossless loading and graceful
+failure on malformed or truncated archives. All 157 comparator tests pass.
+
+The fresh 441-scene raw CUDA/Metal comparison passes before updating the baseline.
+The baseline retains the original revision and records matching fixture and capture
+source hashes. The three Mac CTest reference targets pass in 59.00 seconds with
+Metal API and shader validation enabled. The compressed source fixture is about
+4 MB, compared with about 104 MB of decoded JSON. Both remote snapshots retain
+all 184 original CUDA engine file hashes; no engine sources were changed for
+reference validation.
+
+The portable CUDA snapshot also passes all three CTest reference targets in
+236.87 seconds on the selected NVIDIA GPU, including the 441-scene baseline
+comparison and all 157 comparator tests. The saved compressed baseline has the
+same SHA-256 digest locally and remotely. This completes dedicated validation of
+the initial reconnector implementation; concurrent and mixed-scene stress,
+construction/reproduction, the application backend, and the other migration gates
+remain open.
+
+## Constructor preparation and energy inflow
+
+The first constructor phase is available through the explicit prototype setting
+`enableConstructorPreparation`. It runs after neural processing and generators and
+before injectors. It prepares readiness and construction-energy requests; it does
+not yet create cells, mutate genomes, or clone offspring. The production settings
+converter copies constructor inflow parameters but leaves this phase disabled
+until the complete construction path is integrated.
+
+The 104-byte cell-state plane now retains the automatic trigger interval,
+construction angle, energy mode, separation, readiness, and request flags.
+The 96-byte creature-state plane retains a stable 64-bit claimant ID and a coherent
+GPU lock for first-offspring inflow. Injector-created creatures reset their claim,
+as the CUDA factory does. Existing object growth and compaction preserve the new
+state through their generic plane copies; constructor retry storage grows with the
+object population.
+
+Flat gene/node budget records retain child constructor references, branch and
+concatenation counts, and energy modes. Import computes the original root-first
+transitive cell counts, including cycle frontiers, unreachable genes, the million
+cell cap, infinite concatenations, and signed concatenation clamping. Readiness
+uses the live connected last-child identity and current creature gene table, so
+invalid/finished genes and completed branches do not request construction.
+Automatic triggers retain the creature-ID phase and preview exception. Manual
+activation uses the absolute 0.1 threshold; static and dying sources remain
+eligible, while unfinished, activating, and activation-delayed cells do not.
+
+The GPU checks available energy as reserved energy plus the usable surplus above
+normal cell energy. Transitive provision includes the next node's child supply.
+First-offspring claims occur before threshold checks, matching the original
+ordering even when the claimant cannot request energy. Lock contention retries
+unfinished work without dropping requesters. Ten per-color request counts return
+to the host, where the shared binary64 budget grants the original proportional
+allocation and rounds each grant to float. A GPU pass adds grants to the earmarked
+reserves. The unlimited-budget sentinel is preserved. This small host budget
+calculation is an interim synchronization point to profile and optimize as the
+complete constructor path is integrated.
+
+Eleven standalone groups cover readiness/reserves, source filtering and thresholds,
+automatic scheduling, finished branches and genes, transitive provision, finite and
+unlimited budgets across 512 requesters, 128 competing first-offspring claims,
+pre-threshold claims, compaction, newborn buffer growth, and transactional rejection.
+Four scene tests cover constructor configuration/readback, root/cycle traversal,
+supply caps and signed/infinite counts, and settings conversion. Dedicated CUDA
+fixtures for constructor preparation and the cell creation/reproduction path are
+still required; these tests do not establish a completed constructor port.
+
+Both Mac trees were rebuilt cleanly after the shared layouts changed. All 29
+standalone Metal targets pass in 41.76 seconds, and all 40 combined Mac targets
+pass in 99.00 seconds under Metal API and shader validation. The fresh Metal
+capture still passes all 441 existing CUDA reference scenes and the 157 comparator
+tests. That is regression coverage for the shared changes, not dedicated CUDA
+validation of the new constructor preparation behavior.
+
+## Dedicated constructor preparation CUDA validation
+
+Thirty-four shared deterministic scenes pass direct comparison between the original
+CUDA engine and Metal. They cover positive/negative manual activation, sub-threshold signals, automatic
+creature-ID phases, static/dying/unfinished/activating/delayed sources, earmarked
+reserves below normal usable energy, inflow thresholds, zero rates/pools, unlimited
+budgets, first versus later offspring, non-root constructors, missing/finished
+genes, empty genomes, zero branches and separation, continued branches and
+concatenations, disconnected last children, transitive child reserves, the supply
+cap, and infinite concatenations. Two 512-constructor scenes cover ten-color
+proportional allocation with finite and unlimited budgets.
+
+These fixtures remain underfunded at every construction attempt, so CUDA does not
+create cells or mutate the host genome. They validate the preparation/inflow phase
+without substituting behavior for the still-missing cell creation path. Only the
+named constructor fixtures enable preparation in the Metal capture harness. The
+application settings converter still leaves the partial constructor path disabled.
+
+The comparator checks exact-name profiles, immutable constructor configuration and
+process metadata, source gene/node tables, fixed entity populations and geometry,
+ordinary energy pools, unchanged underfunded signals and genomes, live creature
+counts, every earmarked grant, and the shared external-energy debit. Its independent
+allocation ledger retains per-grant float rounding and the unlimited sentinel.
+Eight new test groups reject shared grant errors even with conserved energy,
+color-swapped grants in a 512-cell cohort, wrong budget debits/signals/ordinary
+energy/geometry, malformed metadata/settings/genomes, unexpected births, genome
+changes, and wrong cell counts. All 165 comparator tests pass.
+
+The fresh complete CUDA/Metal comparison passes all 475 scenes before updating the
+compressed baseline. The baseline records matching fixture/capture source hashes
+and the original engine revision. Both remote snapshots retain all 184 original
+CUDA engine file hashes. No tolerance changes, topology exceptions, or outcome
+normalization were added for constructor preparation. The three Mac CTest
+reference targets pass in 61.77 seconds with Metal API and shader validation
+enabled, covering the full 475-scene comparison and all 165 comparator tests.
+The portable CUDA snapshot passes all three reference targets in 247.94 seconds,
+including its full 475-scene baseline comparison and the same 165 comparator tests.
+The compressed baseline SHA-256 matches locally and remotely. The original CUDA
+engine files remain unchanged in both snapshots. This closes dedicated validation
+of the underfunded preparation/inflow path; full construction/reproduction and
+concurrent or mixed-scene stress remain open.
+
+## Genome node templates for cell creation
+
+The cell factory now has flat gene settings and newborn node templates in Metal
+buffers. Each 32-byte gene record retains stiffness, connection distance, shape,
+homogeneous typing, and its genome group. Each 704-byte node record retains the
+quantized neural network, cell-function settings, sensor and muscle configuration,
+constructor state, color, reference angle, first/last/restart flags, and shape
+connection requirements. Import uses the shared shape generator, including absolute
+node references after a restart. All eight shape kinds are represented.
+
+The genome converter covers all fourteen cell types and all six muscle modes.
+Homogeneous genes take their cell type and type-specific properties from the first
+node while retaining each node's own color, neural network, and constructor.
+Newborn defaults reset generator pulses, sensor matches, depot contents, muscle
+references/motion, memory process counters, and constructor progress. Creature
+sensor size restrictions use the original birth-time 16-bit clamp. Other encoded
+word widths retain the corresponding CUDA casts.
+
+Live cells and templates share the same cell-function and neural encoders. Immutable
+genome memory entries have a separate buffer from live-cell memory. Both use their
+own validated ranges. Upload checks contiguous, non-overlapping genome groups,
+creature ranges, node and constructor-cache associations, newborn defaults,
+shape references, and finite neural/configuration values before publishing buffers.
+Rejected uploads preserve the active scene. Readback exposes the uploaded template
+records for later genome editing and mutation integration.
+
+The former padding word in the unchanged 104-byte cell-state layout now retains the
+cell's own gene index, separately from its constructor's selected gene. Conversion,
+GPU updates, and scene readback preserve it; compaction and growth already copy the
+entire state plane. Host and runtime shader assertions check the new template sizes
+and offsets. Both Mac trees were rebuilt cleanly.
+
+Eleven genome test groups cover the fourteen types, sensor clamping and word casts,
+six muscle modes, homogeneous typing, restart geometry, all shape kinds and empty
+genes, multiple genome groups, separate live/template memory, invalid upload and
+input rejection, and phenotype gene-index roundtrip. This completes template
+encoding and GPU storage. All 41 combined Mac CTest targets pass in 122.40 seconds,
+and all 29 standalone Metal targets pass in 42.20 seconds with Metal API and shader
+validation enabled. The fresh capture passes the existing 475-scene CUDA baseline
+and all 165 comparator tests. At that checkpoint the constructor birth pass, dynamic cell creation,
+offspring/genome allocation, and mutation remained to be integrated.
+
+## Same-creature cell construction
+
+`MetalPhysics::step` now dispatches the constructor birth and initialization passes
+when `enableSameCreatureConstruction` is explicitly enabled. The setting also
+activates preparation. Upload requires complete validated genome templates and
+rejects root-gene and separating constructors; those require offspring creation,
+which remains unimplemented. Unsupported constructors activated later also report
+an error. The production settings converter does not enable this partial feature.
+
+The GPU creates cells from their node templates, initializes their neural and
+function state, withdraws constructor reserve before usable energy, transfers
+transitive loans, and inherits free provision under the CUDA rules. It places new
+branches, continues and rewires existing branches, preserves concatenation and
+construction indices, and activates cells at segment ends. Constructor success
+uses channel 4, checked against the shared `Channels::ConstructorSuccess` constant.
+
+Preparation returns bounded object and memory counts. The host grows the GPU
+planes before dispatch, preserves existing memory, and reserves all required
+six-slot connection rows. Newborns join the population after the current cell
+function dispatches, so they receive friction and removal processing in the birth
+timestep while their cell functions wait. Their sensor indices, function counts,
+random streams, and auxiliary state are initialized. Source emission keeps the
+frame's original ID base while constructors advance the later allocation range.
+The result is one entity-ID sequence across energy emissions and cell births.
+Scene readback reconstructs new cells from their shared genome and applies live
+GPU state, including homogeneous types and per-node neural networks.
+
+The first birth kernel processes constructors serially on the GPU. Small counter
+readbacks and capacity allocation are still host controlled. Parallel allocation,
+large-scene profiling, and complete constructor geometry and conflict coverage
+remain migration work; this implementation does not establish production scale.
+
+Construction comparisons exposed a separate energy-flow difference: pair locking
+serialized adjacent transfers, whereas CUDA reads transfer amounts before atomic
+updates. Metal now computes proposals from a stable pre-transfer state and applies
+usable and raw transfers with atomic additions and balance checks. This removes
+the former retry loop. A dedicated three-cell test checks both energy planes and
+prevents an incoming transfer from being forwarded in that same pass.
+
+Thirteen constructor test groups cover creation and readback, continued chains,
+concatenations and branches, delayed inflow, transitive reserve and free provision,
+separate live memory, birth-timestep friction, actor auxiliary planes, ID
+exhaustion, rejected uploads, source-emission ID ordering, and a batch of 130
+constructors growing all object planes, and preservation of nonpivot muscle bend
+references while resetting their front angles. The standalone energy-flow executable now
+contains fourteen test groups.
+
+Fourteen new shared CUDA/Metal cases cover single and continued births, branches,
+concatenations, color-dependent energy, earmarked reserve, starvation, delayed
+inflow, nested constructors, free provision, memory, homogeneous genes, restart
+nodes, and friction. Captures include newborn genotype and complete neural data.
+The comparator checks all newborn trajectories and topology at the existing
+numerical tolerances. Independent fixed profiles check population schedules,
+genealogy, neural templates, reciprocal bonds, and energy conservation. Nine new
+comparator tests reject matching errors in both backends as well as mismatches.
+
+A fresh complete capture from the unchanged NVIDIA engine passes all 489 scenes
+against Metal before baseline replacement. All 184 original engine files in both
+remote snapshots match their recorded source hashes. Two independent CUDA runs
+also agree on all fourteen new cases. That checkpoint
+recorded capture date 2026-11-24 and compressed-baseline SHA256
+`f6db635af91229e05aa4e598d84e075c1f4f963ed8680f68e8b8c809dcd57826`.
+All 174 comparator tests pass. All 42 combined Mac CTest targets pass in 107.28
+seconds, and all 29 standalone Metal targets pass in 40.48 seconds with Metal API
+and shader validation enabled. The updated migration snapshot on the NVIDIA host
+passes capture, the full 489-scene baseline comparison, and all 174 comparator
+tests: three CTest targets in 247.62 seconds. These reference tests do not replace
+the remaining full engine and application migration gates.
+
+## Construction geometry, local physics, and native replay
+
+Twelve additional shared cases cover all eight shape kinds through 24 nodes, a
+full constructor connection row, a crossing bond, a nonpivot bending muscle, and
+failed initial pair insertion. Fifteen Metal constructor test groups pass,
+including extra bonds, angle sums, and reciprocity across all eight shapes.
+
+Failed initial pair insertion follows the CUDA structural-deletion path. The
+newborn receives an ID and construction ID, then is deleted without adding a
+creature cell. Its energy is emitted through the existing removal pipeline, which
+handles source routing and backflow. The constructor keeps the attempted child ID
+and success signal, while the original graph is preserved. Four test variants
+cover paid/free provision and enabled/disabled full backflow.
+
+The rollback reference emits three energy particles over three attempts. Its first
+two stationary particles merge before the final snapshot; either original particle
+can survive. The comparator validates both permitted IDs and exact 100/200 energy
+amounts before normalizing that survivor ID. Positions, velocities, constructor
+IDs, and other metadata remain strict. Seven comparator tests reject invalid
+survivors, changed amounts, positions, construction counters, and bonds, and verify
+that normalization preserves its input.
+
+Long growing triangle and tube trajectories showed cumulative cross-backend
+coordinate differences despite correct topology. Four native-snapshot replays
+restart both backends from identical CUDA states at steps 97 and 145, disable
+constructors, and reset the simulation clock. All four match through 24 physics
+steps within 7.7e-6. These diagnostic replays use the existing portable content
+serializer and preserve positions, velocities, bonds, and other cell metadata.
+They do not establish complete production save/load support or random-state
+persistence.
+
+The reference applications accept a snapshot directory after the case prefix, or
+`--physics-replay` followed by one saved content file. Replay requires a prefix
+selecting exactly one fixture and uses that fixture's parameters. For example:
+
+```sh
+./alien-cuda-reference capture.json constructor_geometry_shape_4 snapshots
+./alien-metal-reference replay.json constructor_geometry_shape_4 \
+    --physics-replay snapshots/constructor_geometry_shape_4-97.content
+```
+
+Every generated-shape case now records all 242 states from step 0 through 241.
+An independent Python model computes linear and angular spring forces, both
+Verlet force evaluations, positions, velocities, and newborn placement and
+velocity at each step. Position residuals must stay within two float32 ULPs;
+velocity residuals must stay within `max(1e-5, 16 float32 ULPs)`. The model also
+checks the fixed force profile, clock, and birth cadence. Analytic pair-force and
+angular force/torque tests validate the model. Further tests reject shared errors
+in velocity, final position, bond distances, birth velocity, and systematic
+transport, even when both captures contain the same error.
+
+All eight shape cases use this local-physics comparison consistently. Initial
+coordinates and all per-step topology, metadata, population, and energy checks
+remain direct comparisons. Reports explicitly record cumulative cross-backend
+position and velocity separation in `trajectorySeparation`; passing this method
+does not assert identical long-term coordinates. The current tube trace reaches
+approximately 0.013 position and velocity separation. All other case families
+retain their existing comparison methods and numerical tolerances.
+
+A fresh capture from the unchanged original CUDA engine passes all 501 reference
+checks against Metal before baseline replacement. The compressed baseline SHA256
+is `5160e9f88f24c9d64b49c01146060b588ad55a5f00e608edc3c30ac8eb94fbb2`,
+with capture date 2026-11-24. Provenance includes the fixture sources, CUDA capture
+source, native snapshot helper, and capture target configuration. All 184 original
+CUDA engine files remain unchanged in both remote snapshots. All 42 combined Mac
+CTest targets pass in 111.72 seconds with Metal API and shader validation enabled,
+including the full 501-case comparison and all 197 comparator tests.
+
+The NVIDIA migration snapshot also completes a fresh capture. After the added
+negative test exposed the missing fixed-distance oracle check, the updated
+comparison and all 197 unit tests pass against that capture. The validator-only
+rerun excludes automatic fixture setup so it reuses the already completed GPU
+capture. Both the initial run and the successful validation rerun are retained in
+the build artifacts.
+
+## Unchanged-genome offspring creation and separation
+
+The opt-in `PhysicsSettings::enableOffspringConstruction` path now supports root
+constructors and separating non-root constructors. It creates a new GPU creature
+before placement, preserves its ancestry, generation, lineage, genome reference,
+mutation counters, and construction counter, and resets its inflow claim and
+sensor detections. Empty offspring remain cached when placement is blocked.
+Connected branches reuse their existing offspring, while a detached completed
+branch starts a new creature on its next construction cycle.
+
+First nodes receive the head-cell flag. Completed offspring advance the source's
+offspring counter, release the cached creature, and switch free construction to
+the normal cell-only energy mode. Separation removes the source bond while
+preserving the remaining cyclic connection angles. The kernel adjusts required
+angles for additional shape bonds; separating complex shapes still needs
+dedicated CUDA coverage.
+Preview completion also moves the seed by the original preview displacement.
+New creature and cell IDs share the existing allocation sequence, including
+source emissions, and exhausted IDs fail before charging an uncreated cell.
+
+The persistent constructor cache is part of `CellStateData`, now 112 bytes;
+`GenomeNodeTemplate` is now 712 bytes. Object growth and compaction carry that
+cache along with the existing cell state. Injection clears it, and uploads reject
+out-of-range or unrelated cached creatures. Both Mac build trees were cleaned
+and rebuilt for these shared-layout changes. Creature storage reserves room for
+constructor clones as well as injector clones before the cell-function phase.
+
+Twenty-five GPU constructor tests pass with Metal API and shader validation.
+They include root ancestry and completion, separating branches, connected branch
+reuse, blocked empty-creature reuse, 130 simultaneous root allocations, ID
+exhaustion, cache validation, source-index compaction, and preview movement.
+All 29 standalone Metal CTest targets pass in 54.17 seconds. All 42 combined Mac
+CTest targets pass in 130.30
+seconds, including the complete reference comparison and 212 comparator tests.
+The final constructor-only rerun passes in 4.37 seconds after adding the compaction
+check and verifying that the offspring flag enables its prerequisite processors.
+
+Eight new shared reference scenes cover root construction, branches,
+concatenations, repeated separation, single-cell separation, separating non-root
+genes, blocked placement, and free-energy completion. An unchanged original CUDA
+capture and Metal capture pass all 509 checks. All eight offspring scenes use
+direct trajectory, topology, ID, neural-template, energy, and creature-metadata
+comparison with the existing numerical tolerances. Their independent validator
+also checks fixed birth schedules, clone ancestry, population, energy ledgers,
+head flags, construction indices, branch edges, separation, and completion.
+Fifteen additional comparator tests verify the profiles and reject shared errors
+that would otherwise pass a backend-agreement check. The earlier long-shape local-physics comparison
+method and its reported accumulated trajectory differences are unchanged.
+
+The verified compressed CUDA baseline has SHA256
+`33ec7c23a554976a0f9e8aaaccfdabe4eba700db5d8db66eb5b876560ea8bf5c`,
+with capture date 2026-11-24 and matching fixture/capture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots.
+The NVIDIA migration snapshot also passes a fresh 509-case capture, baseline
+comparison, and all 212 comparator tests in one complete three-target CTest run
+lasting 297.61 seconds. The capture takes 138.04 seconds, comparison 42.14 seconds,
+and comparator tests 117.42 seconds. The resulting log and JUnit report are retained
+as `build-agent-tools/migration-offspring-tests.log` and `.xml`.
+
+At this checkpoint the path requires a parent marked `BIOLOGY_MUTATED`, meaning its genome
+mutation stage has already completed. A ready root or separating constructor on
+a `BIOLOGY_NOT_MUTATED` parent fails explicitly before cloning or spending birth
+energy. Newly cloned offspring correctly start as `BIOLOGY_NOT_MUTATED`; their
+own reproduction therefore requires the still-unimplemented genome allocation
+and mutation stage. Construction remains disabled in production settings.
+Cloning and construction currently execute serially on the GPU, and full-scene
+performance, creature/genome garbage collection, and complete persistence remain
+migration gates. The following checkpoint adds genome allocation and the first
+mutation operators.
+
+## Genome allocation and neural mutation
+
+`PhysicsSettings::enableGenomeMutation` enables genome allocation and its
+constructor prerequisites. The GPU clones a not-yet-mutated parent's genome
+before offspring creation, assigning the genome its own entity ID. The parent
+switches to that new genome; offspring inherit it. Genes, constructor budgets,
+node templates, and memory templates occupy separate allocations, with their
+indices rebased on the GPU. Simultaneous constructors on one creature request
+only one genome copy. Creatures sharing the old genome retain their old reference.
+An intermediate mutation state completes without another copy, matching CUDA.
+
+`GenomeStateData` retains all 48 genome mutation settings and the genome's
+ancestry ID, flags, front angle, and allocation ranges. The shared layouts are
+192 bytes for mutation settings, 248 bytes for genome state, and 56 bytes for the
+allocation arguments. Both Mac build trees were cleaned and rebuilt after these
+layout additions. Scene readback reconstructs new genome descriptions from their
+verified ancestry, preserves authored names and inactive settings, and reads
+mutated neural data from the actual GPU node and live-cell network buffers.
+Invalid ancestry, colliding IDs, and invalid neural values fail transactionally.
+
+The initial mutation families cover both configured neuron rates and both
+connection rates. Neuron mutations use per-neuron selection, Gaussian weight and
+bias changes, signed weights quantized at 1/32, clamps to [-2, 2], and activation
+selection across all six functions. Connection changes use per-connection
+selection and clamps to [-1, 1]. Mutation accounting uses the proposed deltas,
+including changes hidden by clamping or quantization, then divides by the total
+node count. Crossing the configured lineage threshold allocates a new lineage
+ID and resets the lineage mutation accumulator. Lineage IDs use their own counter
+and retain unsigned wrap behavior. Seeded mutation streams survive step batching.
+
+All eleven new CUDA/Metal reference scenes pass. Six directly compare genome-copy
+identity, copied memory, separation, shared genomes, overdue lineages, and an
+intermediate mutation state. Two additional scenes cover construction against an
+offspring whose genome differs from its parent's, including different templates,
+node counts, connection distances, memory storage, and constructor energy reserves.
+Three 256-node cohorts compare neural mutations
+statistically. The Gaussian checks use 46,080 off-diagonal weights and 3,072 biases;
+connection checks use 1,280 interior weights and the upper-clamp population;
+activation checks use 3,072 enum samples after both mutation rates. Independent
+checks validate authored settings, initial networks, Gaussian moments and CDFs,
+quantization, clamping, activation histograms, mutation counters, inherited
+metadata, constructor progress, newborn networks, energy ledgers, and topology.
+Only validated stochastic neural fields and their counters are normalized for
+the final trajectory/identity comparison. Reports retain the original statistics
+and cross-backend CDF errors. CDF limits depend on the sample counts using a
+per-group error target of 1e-6; the two-sample check also retains a 0.02 floor.
+Initial states and unrelated fields remain strict.
+
+The unchanged original CUDA engine and Metal pass all 520 reference checks before
+baseline replacement. The verified compressed CUDA baseline SHA256 is
+`a6263b457c6eba9f14df89f492caf66b4de5f53bd1062cb04f8ce5e31829f05e`,
+with capture date 2026-11-24 and matching fixture/capture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots. Twenty-two
+new comparator tests verify these profiles and reject shared allocation, neural,
+quantization, distribution, counter, lineage, inheritance, and metadata errors.
+
+The divergent-genome scenes exposed an important distinction in construction:
+the finished check follows the cached offspring's genome, the early energy gate
+estimates against the host genome, and cell creation uses the offspring genome.
+The GPU now preserves all three rules. Memory-capacity requests use the actual
+offspring node, and a construction-time energy shortage can request an external
+grant before the grant phase. Cached offspring may retain a different valid
+genome from their parent's. A shared GPU index helper keeps preparation and
+creation consistent through concatenation and branch boundaries.
+
+All 44 GPU constructor checks pass, including large-noise clamping with unclipped
+mutation accounting, per-neuron row selection, second-rate execution, unsigned
+lineage wrap, transactional readback, divergent templates, and replacement of a
+stale offspring cache with a memory-bearing creature. All 42 combined Mac CTest
+targets pass in 139.71 seconds with Metal API and shader validation enabled,
+including the full 520-case comparison and all 234 comparator tests. All 29
+standalone Metal targets pass in 52.32 seconds.
+The NVIDIA migration snapshot also passes all three reference CTest targets in
+313.81 seconds: a fresh capture in 141.11 seconds, comparison in 42.65 seconds,
+and all 234 comparator tests in 130.04 seconds. This run includes the final
+sample-count confidence limits and both divergent-genome regressions. Its log and
+JUnit report are retained as `build-agent-tools/migration-divergent-genome-tests.log`
+and `.xml`.
+
+At that checkpoint, meta mutations, cell properties, geometry, cell types and
+modes, customization, voids, constructors, and structural gene/node operators
+failed explicitly when requested. Their operators and complete
+genotype representation, collection/compaction, mixed-scene stress, statistics,
+and persistence still need to be integrated. Cloning and mutation currently run
+serially on the GPU; sustained performance is a remaining gate. Production
+constructor settings remain disabled until the complete engine path is verified.
+
+## Geometry and customization mutations
+
+The opt-in GPU genome mutation path now implements both geometry rates and
+whole-genome customization. Geometry mutates shapes, eligible restart flags, and
+stiffness. Shape selection excludes the current enum, restart selection excludes
+the first node, and stiffness uses Gaussian changes clamped to [0.05, 1]. The
+connection distance remains unchanged, matching CUDA. Accounting uses proposed
+changes before clamps and divides the total by the genome's node count.
+
+The Metal shader embeds the existing `Data/ShapeGenerator.h` implementation.
+CMake removes its C++ includes, supplies the eight shape constants, and adds Metal
+thread address-space qualifiers to local references. Changes to the shared header
+trigger reconfiguration. Regeneration updates each affected node's construction
+angle, connection count, and first/last/restart flags. All eight enum values are
+checked against the C++ definitions at compile time.
+
+Customization chooses one used color uniformly, then one permitted target other
+than itself, and replaces every occurrence throughout the genome. The full 10 by
+10 transition matrix is transferred to Metal. Blocked self transitions and rows
+for unused colors leave the genome unchanged. The mutation adds one to the raw
+accounting total regardless of how many nodes change. Newborns use the changed
+color and stiffness while construction energy continues to use the source color.
+Readback returns changed geometry, restart flags, and colors transactionally.
+
+All 49 GPU constructor checks pass. New cases verify shape regeneration across
+768 nodes and all eight shapes, second-rate stiffness clamping, forced global
+color replacement, blocked transitions, and selection from mixed used colors.
+Nine additional reference scenes bring the corpus to 529. Geometry cohorts cover
+512 or 256 genes, including enum exclusion, two-rate collisions, single-node
+restart eligibility, ordinary Gaussian stiffness, and large-noise clamping.
+A customization cohort validates 512 independently copied genomes, source/target
+frequencies, birth inheritance, counters, ancestry, and the shared ID allocation
+range. Deterministic scenes cover forced, blocked, and unused-color transitions.
+
+Both backends pass all 529 comparisons before baseline replacement. Initial
+profiles and unrelated fields remain strict. Stochastic shapes, restart flags,
+stiffness, and colors are normalized only after independent distribution,
+accounting, and inheritance checks. Newborn activation must follow the actual
+mutated restart flags before its derived random state is normalized. Reports keep
+the original transition tables, sample counts, Gaussian CDF errors, proposed
+mutation totals, and cross-backend stiffness CDF errors. Twenty-six new negative
+comparator tests reject missing noise, biased shape/color choices, invalid
+restarts, clipped accounting, partial or disallowed replacement, changed geometry,
+incorrect activation, energy costs, ancestry, and colliding IDs.
+
+The verified compressed CUDA baseline SHA256 is
+`253329083890522f81960df1156d7dbfff73d3527fdd5f0dc90ffe24a9d2dc25`,
+with capture date 2026-11-24 and matching capture/fixture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots.
+
+The initial multi-gene captures exposed a separate cleanup gap: CUDA removes
+unreachable genes before construction, while Metal retained them at this
+checkpoint. The mutation scenes use constructor chains that make every sampled
+gene reachable. The following pruning checkpoint addresses constructor
+reachability; genotype pool collection remains open. Meta mutations, cell
+properties, cell types and modes, voids, constructor mutations, and structural
+operators still fail explicitly when requested. Production constructor settings
+remain disabled until the complete engine path is verified.
+
+All 42 combined Mac CTest targets pass in 150.08 seconds with Metal API and shader
+validation enabled. This includes a fresh 529-scene capture and comparison, all
+260 comparator unit tests, and all 49 constructor checks. All 29 standalone Metal
+targets also pass in 43.24 seconds. The combined log and JUnit report are retained
+as `build-agent-tools/genome-morph-final-tests.log` and `.xml`.
+The NVIDIA migration snapshot passes all three reference targets in 363.65
+seconds: fresh capture in 142.53 seconds, comparison in 47.58 seconds, and all 260
+comparator tests in 173.53 seconds. Its log and JUnit report are retained as
+`build-agent-tools/migration-genome-morph-tests.log` and `.xml`. Both NVIDIA
+snapshots still match all 184 original CUDA engine source hashes after the run.
+
+## Unreachable-gene pruning
+
+The opt-in mutation path now removes genes that cannot be reached from gene zero
+through node constructor references. This runs after mutation accounting and
+before cell creation, matching CUDA's stage ordering. A GPU work queue visits each
+reachable gene once; injectors do not contribute reachability. Constructor edges
+on void nodes still count. Root cycles remain reachable, while disconnected
+cycles are removed. This reachability operation does not repair cycles that avoid
+the root; that separate graph operation remains pending.
+
+Survivors retain their original order. The GPU compacts their gene ranges, node
+counts, constructor budgets, node templates, and memory entries into the clone's
+allocation. Constructor targets are remapped, injector payloads are remapped or
+fall back to gene zero, and creature gene counts follow the result. Subsequent
+clones allocate directly after the compacted tables. Original genomes shared by
+passive creatures stay unchanged. Mutation accounting still uses the pre-cleanup
+node count and proposed mutation changes.
+
+Each retained gene carries its index in its immediate ancestor genome. Readback
+uses that map to retain the correct gene names, node settings, memory contents,
+and neural templates before applying GPU changes. It validates stable ordering,
+the root, bounds, and reference mappings transactionally, rejecting malformed
+ancestry before updating the scene. The shared gene struct remains 32 bytes; both
+Mac build trees were cleaned and rebuilt after replacing its reserved field with
+the ancestor index.
+
+All 54 constructor checks pass. Five new checks cover reachability and payload
+repair, constructors on void nodes, removal of unused memory entries across two
+concurrent clone allocations, accounting across both retained and removed nodes,
+and transactional rejection of invalid gene ancestry.
+The all-shapes mutation test now explicitly requires all eight sampled genes and
+links them through constructors so pruning cannot silently reduce its coverage.
+Older copy tests now require the correct removal of their unreferenced second
+gene and its memory allocation.
+
+Six new deterministic CUDA/Metal reference scenes validate disconnected cycles,
+injector-only references, retained memory contents, an unmodified shared source
+genome, constructors on void nodes, and fully reachable graphs. The captures record
+raw constructor targets, injector payloads, node cell types, and authored memory
+entries. Independent checks bind the initial four-gene profiles, compute the
+constructor closure, require the exact stable filtered genome and remapped
+references, and check birth identity, inheritance, neural templates, counters, and
+energy. Sixteen negative tests reject shared incorrect pruning, reference repair,
+memory selection, source-genome edits, accounting, birth templates, and costs.
+Nothing in these deterministic cases is normalized.
+
+The original CUDA engine and Metal pass all 535 reference comparisons before
+baseline replacement. The compressed baseline SHA256 is
+`20627bd5986fe0e6324a2b5b70acbac535ee924817c28210066d74296634bd2a`,
+with capture date 2026-11-24 and matching capture/fixture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots.
+
+Constructor reachability pruning is implemented for the supported representation.
+Full genome garbage collection remained unfinished at this checkpoint. The next
+section implements voiding disconnected nodes, removing non-root cycles, enforcing
+the separation limit, and recomputing transitive construction budgets. Dead genome
+allocation reclamation and sustained pool compaction remain
+open, as do the remaining mutation families and full application integration.
+
+All 42 combined Mac CTest targets pass in 164.82 seconds with Metal API and shader
+validation enabled, including a fresh 535-scene comparison and all 276 comparator
+tests. The constructor target passed 53 checks in this run; after adding the
+accounting-order regression, all 54 constructor checks pass separately in 6.512
+seconds. All 29 standalone Metal targets pass in 50.28 seconds after the queue
+change. Logs and JUnit reports are retained under
+`build-agent-tools/genome-pruning-final-tests.*` and
+`build-agent-tools/genome-pruning-final-standalone-tests.*`, with the final
+constructor run in `build-agent-tools/genome-pruning-final-constructor-tests.log`.
+
+The NVIDIA migration snapshot passes all three reference targets in 367.89
+seconds: a fresh capture in 145.53 seconds, comparison in 47.84 seconds, and all
+276 comparator tests in 174.51 seconds. Its log and JUnit report are retained as
+`build-agent-tools/migration-genome-pruning-tests.log` and `.xml`. All 184 original
+CUDA engine source hashes still match in both NVIDIA snapshots after the run.
+
+## Ordered genome graph cleanup
+
+The Metal mutation path now runs all five CUDA gene-graph stages in their original
+order, before cell creation: voiding nodes disconnected from a gene's last node,
+removing cycles that avoid the root, pruning genes unreachable from the root,
+limiting distinct separation targets, and rebuilding transitive construction
+budgets. This extends the supported constructor path; full simulation integration
+and allocation reclamation remain separate gates.
+
+The node graph uses union-find with predecessor bonds and additional bonds from
+the shared shape generator. Void endpoints do not carry connections. Disconnected
+nodes become void and lose their constructors; a gene whose first node is void
+is removed. If every gene is removed, the first one remains. Homogeneous cell-type
+genes and genes with fewer than two nodes retain CUDA's special handling. This
+stage can replace gene zero with a later surviving gene. Compaction preserves
+ancestor indices, remaps references, and reclaims memory-template entries of nodes
+that become void even when the gene itself survives.
+
+A depth-first search over the non-root subgraph disables back-edge constructors
+while preserving root cycles and forward/cross edges. Another depth-first search
+from the root retains separation for the first two distinct target genes in
+construction order. Repeated references to an accepted target stay enabled;
+later distinct targets lose separation while retaining their constructors. The
+host checks the separation limit against the shared Data constant at compile time.
+GPU constructor caches follow the changed flags and branch limits.
+
+Construction budgets are rebuilt after these repairs. They include node counts,
+transitive or direct supply, branch multiplicity, the infinite-concatenation
+special case, and the one-million-cell cap. Readback accepts disabled constructors,
+reduced separation, void conversion, and root replacement while preserving
+unrelated authored data. It rejects introduced constructors and unsupported type
+changes. All changes remain transactional.
+
+Root replacement exposed a capacity bug: constructor preparation could reserve
+live memory entries against the original plain root before cleanup selected a
+memory root. A new GPU capacity pass now counts the next birth templates after
+mutation and cleanup. Preparation and this pass share the offspring/template
+selection helper, including stale-cache replacement rules. The original energy
+precheck and actual birth calculation keep CUDA's separate semantics.
+
+All 61 constructor checks pass, including seven new checks for disconnected
+triangle components, discarded memory, replacement by a memory root, the one-gene
+fallback, homogeneous raw types, non-root cycle repair, depth-first separation,
+and recomputed energy reserves. Both Mac build trees were cleaned and rebuilt
+for the shared constant change. The final standalone suite passes all 29 targets
+in 45.41 seconds.
+
+Ten new deterministic reference scenes bring the corpus to 545. They validate
+all of the above graph stages plus capped supply and infinite concatenations.
+The new comparator binds fixed initial graphs, shapes, cell types, neural
+networks, and memory contents, then requires the exact expected cleanup result,
+newborn template, activation state, ancestry, accounting, and energy reserves.
+No fields in these deterministic scenes are normalized. Twenty new negative
+tests reject incorrect components, missing repairs, wrong root templates,
+changed memory, separation order, stale budgets, missing caps, incorrect infinite
+concatenations, and shared incorrect initial graphs. All 545 fresh original-CUDA
+and Metal comparisons pass before baseline replacement.
+
+The verified compressed baseline SHA256 is
+`2df46c25fccf80e9e4b297de7111fba14fea5b18ccc4648a51f344973d2a43a5`,
+with capture date 2026-11-24 and matching capture/fixture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots.
+
+Remaining genome work includes the unsupported mutation families, complete
+genotype editing, reclaiming dead genome allocations, sustained pool compaction,
+and stress across mixed construction, mutation, death, and save/load workloads.
+These graph stages alone do not establish full engine equivalence.
+
+All 42 combined Mac CTest targets pass in 148.74 seconds with Metal API and shader
+validation enabled, including all 61 constructor checks, a fresh 545-scene capture
+and comparison, and all 296 comparator tests. The logs and JUnit reports are
+retained as `build-agent-tools/genome-graph-final-tests.*` and
+`build-agent-tools/genome-graph-final-standalone-tests.*`.
+
+The NVIDIA migration snapshot passes all three reference targets in 374.27
+seconds: a fresh capture in 148.83 seconds, comparison in 49.66 seconds, and all
+296 comparator tests in 175.77 seconds. The log and JUnit report are retained as
+`build-agent-tools/migration-genome-graph-tests.log` and `.xml`. Both NVIDIA
+snapshots still match all 184 original CUDA engine source hashes after the run.
+
+## Raw cell types and void mutations
+
+Genome templates now retain each node's authored cell type, parameters, and raw
+memory entries. Homogeneous typing is applied when a cell is created: the first
+node supplies type-specific data, while the selected node retains its own neural
+network, color, construction identity, and constructor. A shared template flag
+keeps memory-capacity checks consistent with this selection. Geometry regeneration
+preserves the flag, and upload/readback validate it against the gene settings.
+Both Mac build trees were cleaned and rebuilt for the shared flag change.
+
+The GPU now implements the void mutation operator after customization and before
+graph cleanup. It samples eligible interior nodes using the configured node
+probability. The first and last node are protected, including in one- and two-node
+genes. A selected non-void node becomes void; a selected void node chooses uniformly
+among all thirteen non-void types. Type attributes reset to the shared defaults.
+Constructors are removed when an actual non-homogeneous node becomes void, and
+are preserved when homogeneous typing makes that raw void unexpressed. Each
+selected node contributes one to accounting before cleanup and normalization by
+the original total node count. Lineage thresholds and offspring inheritance use
+that result.
+
+CMake extracts the required defaults from `Data/CellTypeConstants.h` for the Metal
+shader and tracks the header as a configure dependency. Restored types include
+sensor, generator, attacker, injector, muscle, defender, reconnector, detonator,
+digestor, memory, communicator, depot, and base defaults. CPU readback reconstructs
+the selected default descriptor from the Data definitions. Unsupported mutation
+families continue to fail explicitly.
+
+Memory packing now happens after mutations. Capacity planning includes eligible
+void nodes that might restore as memory. Existing node entries point to the
+immutable source pool until packing; new memory nodes request zero-filled storage.
+The GPU then packs the actual surviving raw memory types into the clone's pool
+before graph cleanup. This preserves old entries when an earlier node gains
+memory and a later node already owns storage. Removed memory nodes do not keep
+clone storage. Homogeneous memory births receive distinct live allocations, while
+unexpressed raw memory remains in the genome without changing a base-cell birth.
+
+All 68 constructor checks pass. Seven new checks cover expressed and unexpressed
+homogeneous memory, constructor preservation and clearing, protected boundaries,
+short genes, all thirteen restored default types, old-memory preservation after
+new allocations, and partial-probability preservation of unselected attributes.
+The restoration check inspects GPU attributes and memory blocks directly, alongside
+Data descriptor readback. All 29 standalone Metal targets pass in 64.92 seconds.
+
+Eight new reference scenes bring the corpus to 553. Six deterministic scenes
+cover void creation, homogeneous raw types, expressed/hidden memory births through
+two construction events, short genes, and lineage updates. Two 4,096-node cohorts
+check restoration and partial-probability selection. The comparator binds initial
+raw graphs, rates, geometry, neural networks, and boundary memory; validates
+selection counts, uniform restored-type frequencies, constructors, default
+payloads, inherited counters, birth types, and energy ledgers; then normalizes only
+validated stochastic raw types and their counters. Reports retain raw counts and
+mutation deltas. Frequency limits depend on sample count with a per-group error
+target of 1e-6. Twenty negative tests reject incorrect boundaries, constructors,
+raw/expressed types, defaults, distributions, accounting, and lineage behavior; a
+positive report check requires all 4,096 restoration samples.
+
+All 553 fresh original-CUDA and Metal reference comparisons pass before baseline
+replacement. The compressed baseline SHA256 is
+`229908e2b6f6b6eb87500d746691791c94825ba817d801dfd75a201d6ed299bf`,
+with capture date 2026-11-25 and matching capture/fixture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots.
+
+At this checkpoint, the remaining mutation families included meta mutations, cell
+properties, cell types and modes, constructors, and structural gene/node operators. Genome
+reclamation, pool compaction, full mixed-scene validation, production backend
+integration, persistence, GUI/rendering, performance, and packaging remain open.
+
+All 42 combined Mac CTest targets pass in 176.41 seconds with Metal API and shader
+validation enabled, including a fresh 553-scene capture and comparison, all 317
+comparator tests, and all 68 constructor checks. Logs and JUnit reports are
+retained as `build-agent-tools/genome-void-final-tests.*` and
+`build-agent-tools/genome-void-standalone-tests.*`.
+
+The NVIDIA migration snapshot passes all three reference targets in 436.30
+seconds: a fresh capture in 150.24 seconds, comparison in 55.27 seconds, and all
+317 comparator tests in 230.78 seconds. Its log and JUnit report are retained as
+`build-agent-tools/migration-genome-void-tests.log` and `.xml`. All 184 original
+CUDA engine source hashes still match in both NVIDIA snapshots after the run.
+
+## Cell-type mutations
+
+The GPU now implements CUDA's cell-type mutation family. Each gene independently
+samples whether to toggle homogeneous typing; this contributes its full node
+count to mutation accounting. Each non-void node independently samples selection
+and chooses uniformly among the other twelve non-void types. Authored void nodes
+retain their types. Selected type attributes reset to the shared defaults, while
+neural networks, colors, and constructors remain attached to their original nodes.
+The operator runs after geometry and before customization and void mutations.
+
+Homogeneous-type flags are updated across every node before construction and
+capacity planning. Memory capacity now includes non-memory nodes that may change
+to memory, as well as void restoration. The existing post-mutation packer preserves
+unselected memory contents and zero-fills new memory. Readback recognizes selected
+non-void type changes and rebuilds their default Data descriptors. Other
+unsupported mutation families still fail explicitly.
+
+All 73 constructor checks pass. Five new checks cover every non-void source type,
+exclusion of the current and void choices, homogeneous toggles, unchanged void
+nodes, partial selection with unselected parameter/memory preservation, typed
+births and memory allocation for 128 concurrent sources, and ordering with void
+mutation. The concurrent birth check observes all twelve types allowed from a base
+node. All 29 standalone Metal targets pass in 45.41 seconds.
+
+Five new CUDA/Metal scenes bring the corpus to 558. Two cohorts contain one void
+root and 512 examples of each of the thirteen non-void source types: 6,657
+one-node genes per genome. They test full and partial probabilities, conditional
+transition distributions, homogeneous toggles, reset payloads, constructors,
+mutation counts, and inheritance. Fixed void-root births keep the physical
+trajectory independent of the raw stochastic genotype changes. Two deterministic
+scenes verify that authored voids remain void and that homogeneous toggles alone
+can update lineages.
+
+A separate 128-source cohort compares actual typed newborns. The independent
+checker requires each birth to match its mutated genome, verifies default sensor,
+generator, attacker, injector, muscle, defender, reconnector, detonator, memory,
+communicator, and depot state, and validates energy, topology, ancestry, and the
+shared allocation range. It then canonicalizes validated stochastic IDs and type
+fields for comparison. For the two genotype cohorts, only validated homogeneous
+flags, raw types, and their inherited counters are normalized; all other genotype
+and physical fields remain strict. Reports retain source counts, per-source
+transition matrices, selected nodes, homogeneous toggles, and mutation deltas.
+All frequency limits use sample counts with a per-group error target of 1e-6.
+
+Twenty negative comparator tests reject wrong initial profiles, changed voids,
+invalid type choices, omitted toggles, missing mutations, lost constructors,
+non-default payloads, neural changes, wrong accounting or lineages, incorrect
+physical types/defaults, ID collisions, bad ancestry, biased conditional choices,
+and construction-cost changes. A positive report test requires all source classes
+and the full transition population. All 558 fresh original-CUDA and Metal
+comparisons pass before baseline replacement.
+
+The compressed baseline SHA256 is
+`612f98a1cba44a43c5f2db466de7cb2a71c19a67f14c3ad79782d1b7c6fe35a4`,
+with capture date 2026-11-25 and matching capture/fixture source hashes. All 184
+original CUDA engine files remain unchanged in both NVIDIA snapshots.
+
+Remaining mutation work includes meta mutations, cell properties, cell-type modes,
+constructor mutations, and structural operators. Genome reclamation, sustained
+pool compaction, complete mixed-scene physics validation, production backend and
+CLI integration, persistence, GUI/rendering, performance, CI, and packaging remain
+open.
+
+All 42 combined Mac CTest targets pass in 207.90 seconds with Metal API and shader
+validation enabled, including a fresh 558-scene capture and comparison, all 338
+comparator tests, and all 73 constructor checks. Logs and JUnit reports are
+retained as `build-agent-tools/genome-cell-type-final-tests.*` and
+`build-agent-tools/genome-cell-type-standalone-tests.*`.
+
+All three NVIDIA migration CTest targets also pass in 585.54 seconds: fresh CUDA
+capture (153.25 seconds), reference comparison (68.05 seconds), and the 338
+comparator tests (364.23 seconds). Logs and JUnit reports are retained as
+`build-agent-tools/migration-genome-cell-type-tests.*`. A final source-hash check
+confirms that all 184 original CUDA engine files remain unchanged in both remote
+snapshots.
+
+## Cell-type mode mutations
+
+The Metal mutation pipeline now selects a different mode for sensors, generators,
+attackers, muscles, defenders, reconnectors, memory cells, and communicators. It
+runs after geometry and before cell-type replacement, matching CUDA's operator
+order. Each selected eligible node contributes one mutation; base, depot,
+injector, detonator, digestor, and void nodes remain unaffected. Mode-specific
+attributes reset to the shared Data defaults, while shared settings, neural
+networks, constructors, colors, memory channel masks, and stored entries remain
+attached to their source nodes. The generated Metal defaults now include sensor
+density, crawling-muscle deviation, angle-muscle ratio, and memory-integrator
+weight constants directly from `CellTypeConstants.h`.
+
+Genome readback reconstructs changed mode variants without replacing their common
+attributes or memory contents. It rejects invalid modes and mode changes when
+the mutation is disabled. Other unsupported mutation families still fail
+explicitly. No GPU transfer layout changed in this step.
+
+Six new constructor checks cover all 25 source modes, full and partial selection,
+exclusion of the current mode, every allowed target mode, defaults in the actual
+GPU templates, preserved shared settings and memory, unaffected cell types,
+cell-type replacement ordering, and readback guards. A 120-source construction
+cohort additionally checks that actual newborns use their mutated modes and that
+all 16 memory newborns retain their stored values. The focused six-check run
+passes with Metal API and shader validation enabled. The constructor suite now
+contains 79 checks. All 29 standalone Metal CTest targets pass in 46.47 seconds.
+
+All 42 combined Mac CTest targets pass in 234.49 seconds, including the fresh
+558-scene capture/comparison and all 338 comparator tests. After the final
+formatting rebuild, all 79 constructor checks also pass in 8.134 seconds with
+Metal API and shader validation enabled. Logs, JUnit reports, and the comparison
+report are retained as `build-agent-tools/genome-mode-regression-tests.*`,
+`build-agent-tools/genome-mode-standalone-tests.*`,
+`build-agent-tools/genome-mode-constructor-tests.*`, and
+`build-agent-tools/genome-mode-regression-comparison.json`.
+
+At that checkpoint, the 558-scene corpus had no active cell-type mode mutation
+cases, so passing it established regression coverage but could not establish
+CUDA/Metal mode-mutation parity. The fresh CUDA validation is recorded below.
+Remaining implementation work still includes
+cell properties, meta mutations, constructor and structural mutations, genome
+reclamation, and production application integration.
+
+## Cell-type mode CUDA reference validation
+
+Five new shared CUDA/Metal scenes bring the corpus to 563. Full and partial
+cohorts each contain 512 examples of all 25 supported source modes: 12,800
+eligible one-node genes, plus five unaffected non-void types and an unchanged
+void root. Source profiles use non-default sensor ranges and flags, generator
+bounds and offsets, muscle parameters, filter settings, memory masks and stored
+signals, and sender/receiver parameters. Constructors link every gene into a
+reachable graph. Three deterministic scenes check the eight binary source modes,
+lineage changes from mode mutations alone, and entirely unaffected types.
+
+Both capture programs now record mode-specific and shared genotype attributes for
+these five scenes. The independent checker requires their exact authored source
+profiles, graph, neural networks, geometry, memory contents, and metadata. It
+checks exclusion of the current mode, resets to the fixed shared defaults,
+preservation of common attributes, per-source selection and conditional target
+frequencies, combined target frequencies, mutation accounting, lineage changes,
+and construction energy. Frequency bounds use sample counts with a per-group
+error target of 1e-6. Reports retain all 25 source-mode histograms and counts.
+
+Only validated stochastic mode tables and mutation counters are normalized. The
+unchanged void-root births, their topology and physical trajectory, and all other
+fields remain strict. These cases isolate genotype mutations; the separate
+120-source Metal check covers creation of actual newborns with changed modes and
+preserved memory.
+
+Twenty-three negative comparator tests reject shared errors in initial profiles,
+invalid or boolean modes, omitted mutations, changed common settings, non-default
+sensor/muscle/generator/memory payloads, lost stored memory or constructors,
+changed neural networks or homogeneous flags, incorrect counts or lineages,
+changed unselected data, skipped partial selection, and cyclic target choices
+whose aggregate marginals remain uniform. A positive test requires all 25 source
+classes and all 12,800 full-probability transitions. All 24 checks pass against the
+fresh Metal capture before baseline replacement.
+
+All 563 fresh original-CUDA/Metal comparisons pass. The CUDA full cohort changes
+all 12,800 eligible nodes and its partial cohort changes 6,454. The baseline is
+updated only after the full comparison and capture/fixture source-hash checks
+pass. Its compressed SHA256 is
+`f239b3f0da097f7eeadfbe0725beabc6624814dac632abdcbe3289c5c947cfe3`,
+with capture date 2026-11-25. All 184 original CUDA engine files still match in
+both NVIDIA snapshots.
+
+All 42 combined Mac CTest targets pass in 266.71 seconds with Metal API and shader
+validation enabled. This includes a fresh 563-scene capture and comparison, all
+362 comparator tests, and the 79 constructor checks. Logs and JUnit results are
+retained as `build-agent-tools/genome-mode-final-tests.*`; the fresh comparison
+report and capture provenance are retained as
+`build-agent-tools/genome-mode-full-comparison.json` and
+`build-agent-tools/genome-mode-cuda-capture-provenance.json`.
+
+The NVIDIA migration snapshot also passes all three reference targets in
+829.42 seconds: capture (157.68 seconds), comparison (95.82 seconds), and all
+362 comparator tests (575.92 seconds). Logs and JUnit results are retained as
+`build-agent-tools/migration-genome-mode-tests.*`. The final source-hash audit
+still matches all 184 original CUDA engine files in both remote snapshots.
+
+## Cell-property mutations
+
+The Metal pipeline now implements both cell-property mutation passes, after
+neural mutations and before geometry. It visits the attributes of each raw cell
+type and its current mode, preserving the type and mode themselves. Numeric
+changes use the CUDA operator's Gaussian scaling, rounding, clamping, and mutation
+accounting. Boolean changes, masked bit flips, and filter-lineage choices retain
+their separate probabilities and costs. Generator bounds are reordered after
+mutation. Memory entry counts, stored channels, delay/recorder/storage/integrator
+parameters, and channel masks are included.
+
+Each clone first copies its source memory into a private GPU workspace. Property
+mutations operate there, then the existing packed genome pool receives the final
+memory templates. This keeps parent genomes immutable and avoids overwriting
+retained entries when type or void mutations insert new memory before existing
+memory. Growth initializes new entries before perturbation; shrinking and later
+regrowth discard hidden old values, matching CUDA. Memory allocation remains a
+fixed 32-entry block per retained memory node.
+
+Typed readback now transfers mutated common and mode-specific attributes and
+stored signals from the GPU. It requires complete, finite memory storage. Raw
+sensor-genome creature-size filters preserve their 32-bit values; only newborn
+sensor state clamps these counts to 16 bits, matching `EntityFactory`.
+
+Eight new checks pass with Metal API and shader validation. They cover all
+supported source modes, per-field enum accounting, numeric attributes, partial
+selection with an independently reconstructed mutation cost, memory growth and
+clipping, unchanged shared parents, new/retained memory packing under type
+mutations, two mutation passes, no-op rates, wide sensor filters at birth, and
+missing/nonfinite memory readback. The constructor suite now contains 87 checks.
+
+All 42 combined Mac CTest targets pass in 281.53 seconds, including the fresh
+563-scene capture/comparison, all 362 comparator tests, and all 87 constructor
+checks. All 29 standalone Metal targets also pass in 44.88 seconds. Both runs
+enable Metal API and shader validation. Logs and JUnit reports are retained as
+`build-agent-tools/genome-properties-final-tests.*` and
+`build-agent-tools/genome-properties-standalone-tests.*`.
+
+At that checkpoint, the 563-scene baseline had no active cell-property mutation
+rates, so it established regression coverage. The dedicated CUDA checks are
+recorded below. Meta, constructor and structural
+mutations, genome reclamation, production backend/CLI integration, persistence,
+GUI/rendering, performance, CI, and packaging remain open.
+
+## Cell-property CUDA reference validation
+
+Nine new shared scenes bring the corpus to 572. Four cohorts cover full and
+partial node selection, independent per-bit probabilities, and both enum mutation
+passes across all 30 non-void source profiles. They check boolean toggles, masked
+bits, filter-lineage transitions, untouched numeric attributes and stored memory,
+and exact per-field mutation costs. Two-pass flags and masks must return to their
+initial values while retaining both costs; lineage filters follow the two-step
+transition distribution. Per-bit marginals and binomial flip counts are both
+checked, so correlated bit flips cannot pass by preserving only their averages.
+
+The numeric cohort covers 7,680 authored nodes plus an unchanged void root,
+including 10,240 scalar Gaussian draws and 1,024 memory nodes. Conditional CDF
+intervals account for clipping, integer rounding, sequential sensor bounds,
+ordered generator limits, variable recorder bounds, and zero-width ranges.
+Separate 2,048-node depot cohorts validate partial selection, the second mutation
+pass, source partitions, and exact costs reconstructed from unclipped changes.
+Two 2,048-node memory cohorts cover four modes, growth, shrinking, new-entry
+perturbations, channel clipping, and the 32-entry limit at sigma 2 and 64.
+
+Numeric cost checks subtract the independently observed stored-signal changes
+and bound the remaining cost using folded-Gaussian and rounded-size moments.
+Chernoff bounds use a one-sided error target of 1e-6. Attribute and frequency
+checks use sample counts with a per-group error target of 1e-6. Reports retain
+conditional sample counts, distribution distances, scalar draws, memory counts,
+selection partitions, signal costs, and latent-cost bounds.
+
+Only validated attribute tables, stored-memory/injector payloads, and mutation
+counters are normalized. Cell types, modes, neural networks, constructors,
+geometry, and all other genotype data remain fixed. An unchanged void root keeps
+physical births and their trajectories strict while isolating the stochastic
+property changes. Typed newborn and immutable-parent behavior remain covered by
+the Metal constructor checks.
+
+Twenty-seven negative comparator checks reject shared source/rate corruption,
+missing or malformed payloads, type/mode/network/constructor changes, omitted
+toggles and passes, out-of-mask bits, correlated flips with correct marginals,
+wrong per-mask and numeric costs, omitted numeric fields, changed flags,
+unordered bounds, inconsistent injector references, invalid memory capacities
+or channels, unperturbed growth, and read-only changes during numeric mutation.
+A positive report check requires the full numeric population and cost model.
+All 28 checks pass against the fresh Metal recording before baseline replacement.
+
+All 572 fresh original-CUDA/Metal comparisons pass. The full enum cohort costs
+3,328 mutations and the double cohort 6,656 before division by node count. CUDA's
+partial numeric cohort selects 1,016 of 2,048 depots; the second-pass cohort
+selects all 2,048. The verified baseline SHA256 is
+`9be969cac7240f6b4ff98a91a20c426d9f65cf5b5bbd682ed8f1663ad0f1afbb`,
+with capture date 2026-11-25 and matching capture/fixture source hashes. Both
+NVIDIA snapshots still match all 184 original CUDA engine files.
+
+All 42 combined Mac CTest targets pass in 338.07 seconds with Metal API and shader
+validation enabled, including a fresh 572-scene capture/comparison, all 390
+comparator tests, and all 87 constructor checks. Logs and JUnit results are
+retained as `build-agent-tools/genome-property-final-tests.*`. Fresh comparison
+reports and capture provenance are retained as
+`build-agent-tools/genome-property-full-comparison.json` and
+`build-agent-tools/genome-property-cuda-capture-provenance.json`.
+
+The NVIDIA property-mutation checkpoint also passes all three reference targets
+in 1,041.73 seconds: capture (162.39 seconds), comparison (140.03 seconds), and
+all 390 comparator tests (739.30 seconds). Logs and JUnit results are retained as
+`build-agent-tools/migration-genome-property-tests.*`. The original-source hash
+check passed for all 184 engine files in both snapshots before the application
+boundary refactor below.
+
+## Production worker boundary and CLI sources
+
+The production `SimulationFacadeImpl` now owns an injected `SimulationWorker`
+interface instead of embedding the CUDA worker. Its 78 worker operations use
+shared C++ types. The common facade and interface headers compile on macOS without
+CUDA headers, and rendering transfer has a backend-neutral worker entry point.
+The existing public facade API remains compatible with current callers.
+
+`EngineFacade` builds the common lifecycle and forwarding implementation. CUDA's
+`EngineImpl` supplies the default worker factory and its existing worker implements
+the interface with checked overrides. Application composition still registers the
+same facade class. Missing workers are rejected, and the background worker is
+joined before its resources are destroyed.
+
+Three new facade checks cover null injection, worker start/shutdown/lifetime,
+data and rectangle forwarding, timestep control, original/current settings,
+TPS restrictions, real time, and statistics history. All 43 combined Mac CTest
+targets pass in 358.05 seconds, including these checks, the 572-scene comparison,
+all 390 comparator tests, and the 87 constructor checks.
+
+The CUDA build of the engine, reference program, and facade checks also succeeds.
+The full CUDA engine suite reports 2,294 passing tests and two skipped tests in
+85.058 seconds, with two additional disabled tests. All three facade checks pass
+there too. The pristine baseline still matches all 184 original engine sources;
+the migration snapshot matches the expected four CPU worker/facade changes while
+the other 180 audited sources remain unchanged. Boundary source/build files are
+also checked against the local worktree. No CUDA kernel or GPU layout changes are
+part of this refactor.
+
+The production CLI source set is now an `AlienCliCommon` object library that links
+shared application components independently of the selected engine. Console UI,
+the persistence worker, and all CLI sources compile on macOS. The headless CUDA
+build links these same objects into `alien-cli`; its help entry point passes.
+This validates source portability and the retained CUDA composition. A concrete
+Metal worker and the Mac CLI executable are still required; no Mac CLI runtime
+is claimed by this checkpoint.
+
+Logs, JUnit reports, and source checks are retained as
+`build-agent-tools/backend-boundary-*`, `build-agent-tools/cli-common-*`, and
+`build-agent-tools/migration-genome-property-tests.*`.
+
+## Native Metal worker and production CLI
+
+`EngineMetalWorker` now supplies the shared facade's default worker factory on
+macOS. It implements simulation creation, scene replacement and readback, clearing,
+stepping, current settings and timestep readback, statistics, TPS restrictions,
+background execution, pause, exception propagation, and shutdown. Scene replacement
+validates and uploads a candidate before replacing the active engine. Rendering interop and device UUID mapping, editing, and most test-only kernel
+operations are still explicit unsupported errors. Live parameter updates and
+preview execution are implemented in the following checkpoints.
+
+The worker enables the implemented construction and mutation paths. An active
+mutation family that has not been ported rejects execution rather than silently
+copying an unchanged genome. Each synchronous step executes Metal kernels; the
+worker does not supply a separate CPU simulation.
+
+Metal now optionally accumulates lineage birth, mutation, attack-energy, and muscle
+activity events. Mutation totals use the lineage after mutation; only constructor
+clones count as created creatures. Attack and muscle events are collected before
+cell removal and compaction, so removing an actor does not erase its accumulated
+events. This host-side collection is enabled by the worker and disabled by default
+for existing engine references. The shared GPU layouts are unchanged.
+
+Object and lineage statistics use the production energy accounting, including
+constructor reserves and depot storage. Shared genomes are counted once, live
+creatures are counted once, and the representative cell comes from a creature with
+the highest generation. The production history sampling and compression algorithm
+now lives in backend-independent `StatisticsHistoryService`. The CUDA singleton
+inherits this implementation; Metal workers own independent instances.
+
+The production `alien-cli` now links and runs with Metal. Integration checks load
+and save native simulation files, exercise zero and nonzero step counts, preserve
+genome metadata, update moving source/layer positions, retain statistics history,
+and compare a resumed deterministic scene with an uninterrupted run. Missing input
+and unsupported debug profiling are tested as failures. The fixture uses inactive
+mutation/radiation/death probabilities; it does not establish stochastic resume
+equivalence or complete simulation persistence.
+
+GPU random-state and creature-confirmation persistence, exact continuation of
+cumulative counters across new sessions, full-scene engine coverage, and GUI
+integration remain open. The current worker also reads scene data back on each
+step to assemble statistics; large-scene throughput still needs profiling and
+optimization. This checkpoint does not make the complete Mac application ready.
+
+All 46 combined Mac CTest targets pass in 373.04 seconds with Metal API and shader
+validation enabled, including a fresh 572-scene reference comparison, the 390
+comparator tests, and the 87 constructor checks. After tightening rectangular
+export to preserve dropped-connection angles and periodic selection behavior,
+four focused targets pass in 2.22 seconds, including all nine Metal worker tests,
+the CLI help/integration checks, and the shared interface checks. The worker tests
+also verify cumulative muscle activity on the frame where its actor is removed.
+
+A clean CUDA rebuild and regression run passes 2,294 engine tests, with two
+skipped and two disabled tests, in 85.993 seconds. All five interface tests, three
+facade checks, 180 persistence tests (one disabled), and the CUDA CLI help entry
+point pass. The pristine snapshot still matches all 184 original engine files.
+The migration snapshot has exactly six expected CPU worker/facade/history-service
+changes; all other 178 audited engine files and every CUDA kernel remain unchanged.
+All 21 audited boundary/build files match the local sources.
+
+Evidence is retained in `build-agent-tools/metal-worker-macos-tests.log`,
+`metal-worker-macos-comparison.json`, `metal-worker-final-targeted-tests.*`,
+`metal-worker-cuda-*-tests.*`, and `metal-worker-source-verification.log`.
+
+## Live Metal parameter updates
+
+`MetalPhysics::updateSettings` validates a new configuration and allocates any
+additional scratch buffers before committing it. Configuration is separate from
+live simulation state: updates retain particles, connections, genomes, entity ID
+allocation, random streams, current timestep, and accumulated event totals. An
+invalid update leaves the previous configuration and scene active. World size,
+random seed, and the backend's fixed execution switches cannot change through
+this API. The worker's ordinary simulation-parameter controls do not change those
+switches.
+
+The Metal worker now applies runtime parameter changes without rebuilding the
+engine or compiling its shaders again. The current Metal converter's parameter
+coverage applies; unported physics and layer-dependent behavior remain open.
+Updates support moving layer/source positions, source additions/removals and
+inflow, the external pool, and enabling backflow, rigidity, and energy-to-cell
+conversion after scene upload. Scratch storage grows without replacing random
+state or live entity buffers. Packed-connection scenes also rebuild their
+friction schedule when inner friction is enabled. Energy reservation now handles
+conversion becoming active with an existing energy population.
+
+`SimulationParameterChanges` shares parameter merging between CUDA and Metal.
+`AllExceptChangingPositions` preserves each currently moving coordinate while
+accepting edits to stationary coordinates. Source preservation now uses source
+counts rather than layer counts, correcting the previous behavior when they
+differ. Invalid layer/source counts are rejected before array access.
+
+Eight dedicated Metal configuration checks cover physical responses, invalid
+changes, random-stream continuity against an uninterrupted radiation/splitting
+run, backflow conservation, conversion of an existing 512-particle population,
+rigidity of 64 connected pairs, packed inner friction, and moving source/layer
+growth and removal. Ten worker checks include live changes through the production
+facade, unchanged scene metadata, source-position merging with no layers, and
+rejection without state loss. The shared interface suite includes three new
+parameter-merging cases. The first four targeted test executables pass with Metal
+API and shader validation enabled.
+
+All 47 combined Mac CTest targets pass in 365.84 seconds, including the fresh
+572-scene comparison, all 390 comparator tests, and all 87 constructor checks.
+After the GCC-compatible initialization adjustment in the shared test, its eight
+interface checks pass again on Mac. The final four focused targets pass in 2.65
+seconds, including the ten worker and eight configuration checks; the mutation
+check also updates settings after reproduction and retains its event totals.
+
+The NVIDIA regression passes all 2,294 engine tests in 86.613 seconds, with two
+skipped and two disabled tests. Its eight interface checks, three facade checks,
+and CLI help entry point pass. Source verification confirms the pristine snapshot
+still matches all 184 original engine files. The migration snapshot has seven
+expected CPU changes and 177 unchanged audited engine sources; every CUDA kernel
+is unchanged. All 25 audited boundary files match the local sources.
+
+Reports and logs are retained as `build-agent-tools/live-settings-macos-tests.*`,
+`live-settings-macos-comparison.json`, `live-settings-final-targeted-tests.*`,
+`live-settings-macos-interface-tests.*`, `live-settings-cuda-*-tests.*`, and
+`live-settings-source-verification.log`.
+
+## Independent Metal preview simulations
+
+The production facade's preview API now has a separate Metal engine, scene,
+clock, and error state. Setting or stepping a preview leaves the main simulation's
+content, settings, clock, statistics, and execution state alone. Main-simulation
+clearing also leaves the preview intact; closing the session releases both.
+
+`PreviewSimulationSettings` supplies the same preview world, friction, velocity
+limit, radiation settings, and launch defaults to both backends. Metal follows
+CUDA's preview dispatch choices: both modes run the existing physics, cell-state,
+construction, and preview decay paths; detailed mode additionally runs cell energy
+flow, neural signals, generators, muscles, and void cells. Memory, sensor,
+attacker, injector, depot, communicator, reconnector, and detonator processing is
+not part of CUDA's preview dispatch. The ordinary Metal simulation remains on its
+full dispatch path. The shared GPU layouts are unchanged.
+
+Mode changes retain live preview state. The preview API supports fixed-step and
+time-budget execution, explicit clock changes, data replacement, and the forced
+cell-function preview test hook. Time-budget calls execute at least once,
+including zero or negative budgets, matching CUDA. Invalid replacement data leaves
+the old preview active. A failed Metal preview blocks subsequent preview stepping
+and readback until replacement, while the main simulation remains usable.
+
+GUI preview seeds previously carried zero cells in their creature metadata despite
+containing a seed cell. Fresh seeds now declare one cell, and complete seed
+collections recompute member counts for both fresh and cached phenotypes.
+
+The shared `PreviewSimulationTests` cover the actual GUI seed builder and phenotype
+extraction, mode switching, independent state, clock/replacement behavior, timed
+runs, and corrected member counts. All six common checks pass on NVIDIA hardware,
+including a post-preview timestep of the running main simulation with its own
+velocity limit. Metal also passes a seventh check for failure isolation and
+recovery. These are
+behavioral checks, not an exhaustive CUDA/Metal preview snapshot comparison.
+Complex genomes, unported mutation families, stochastic replay, and large previews
+remain part of the outstanding engine validation.
+
+All 48 combined Mac CTest targets pass in 361.79 seconds with Metal API and shader
+validation enabled. This includes a fresh 572-scene comparison, all 390 comparator
+tests, and all 87 constructor checks. After extending the shared background-run
+check, the five final focused targets pass in 3.43 seconds, including seven Metal
+preview checks, ten worker checks, eight configuration checks, Data tests, and the
+CLI integration path. The final six shared preview checks also pass on NVIDIA.
+
+The NVIDIA regression also passes 2,294 engine tests in 84.040 seconds, with two
+skipped and two disabled tests, plus 248 Data tests, eight interface checks, three
+facade checks, and CLI help. The pristine snapshot still matches all 184 original
+engine files. The migration snapshot has eight expected CPU changes and 176
+unchanged audited engine files; every CUDA kernel is unchanged. All 31 audited
+boundary/build files match the final local sources.
+
+Logs, JUnit results, and comparison evidence are retained as
+`build-agent-tools/preview-macos-tests.*`, `preview-macos-comparison.json`,
+`preview-final-macos-targeted-tests.*`, `preview-cuda-*-tests.*`, and
+`preview-source-verification.log`.
+
+## macOS desktop build and geometry-stage adaptation
+
+The experimental `alien` desktop executable now builds with the Metal worker and
+the existing Vulkan renderer. The desktop manifest feature supplies GLFW, ImPlot,
+glslang, and the Vulkan loader on macOS. The GUI's unsupported C++ range adapters
+have been replaced with the shared enumerate adapter and equivalent pixel loops.
+Window-icon setup skips Cocoa, whose GLFW backend does not implement it.
+
+The local Apple M5 Pro probe reports Vulkan 1.3, dynamic rendering,
+synchronization2, and large points, but no geometry shader support. Vulkan instance
+creation now enables portability enumeration when advertised by the loader;
+device creation enables the portability subset when advertised by the driver.
+Device selection checks the rendering/synchronization features actually required
+by the renderer instead of requiring a native geometry stage.
+
+`GeometryShaderExpansion` adapts the eight existing raster geometry shaders into
+instanced vertex shaders. It fetches the original packed vertices and optional
+indices through storage buffers, evaluates the original vertex/geometry
+calculations, and expands emitted strips into triangles. Strip boundaries,
+winding, first-vertex flat interpolation, conditional emission, and per-instance
+inputs are retained. Unused output triangles are degenerate; unsupported geometry
+layouts/builtins fail explicitly. Devices with geometry shader support retain the
+native path. The adaptation currently repeats the original calculations per
+expanded output vertex; large-scene performance remains unmeasured.
+
+The desktop can be configured and built using the agent preset:
+
+```sh
+cmake --preset macos-desktop-agent
+cmake --build --preset macos-desktop-agent -j 8
+```
+
+A working Vulkan driver is also required at runtime. This workspace uses the
+official MoltenVK 1.4.2 macOS release, whose archive SHA-256 is
+`f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e`.
+That driver remains an agent-local dependency; it has not yet been bundled into a
+distributable application. When it is not installed in the loader's usual search
+paths, set `VK_DRIVER_FILES` to its `MoltenVK_icd.json`. The vcpkg loader's library
+directory may also need to be supplied through `DYLD_LIBRARY_PATH`.
+
+`RenderingTests` exercises all eight adapted effects through real Vulkan draws and
+image readback. Checks include indexed/nonindexed equivalence, independent
+instances, conditional connection arrows, circular/rectangular locations,
+integer-state texture-atlas row selection, textured detonations, interpolation,
+flat values, winding, strip restarts, and unused triangles. It also builds the
+complete raster graph and cell-label atlas. Native-versus-expanded comparisons
+are enabled when the test device supports geometry shaders; those comparisons
+have not yet run on NVIDIA hardware. The Mac tests use MoltenVK with Metal API
+and shader validation enabled.
+
+All 49 combined Mac CTest targets pass in 362.16 seconds, including all nine
+renderer checks, a fresh 572-scene CUDA/Metal comparison, the 390 comparator
+tests, and the 87 constructor checks. The complete desktop executable also builds.
+These results do not establish full CUDA/Metal engine equivalence or an
+interactive desktop simulation.
+
+The initial desktop startup reached Vulkan device/swapchain creation, service and
+facade initialization, and the main loop. Loading its startup simulation then
+failed at `MetalSimulationWorker::tryCopyBuffersToRenderer`. The geometry transfer
+and synchronization implementation below addresses that backend boundary. Full
+desktop interaction and remaining editor operations still need integration.
+
+Build and runtime evidence is retained in
+`build-agent-tools/macos-geometry-full-build.log`,
+`build-agent-tools/macos-geometry-full-tests.*`,
+`build-agent-tools/macos-geometry-tests.*`,
+`build-agent-tools/macos-vulkan-capabilities.log`, and the isolated
+`build-agent-tools/macos-gui-smoke/` startup logs.
+
+## Live Metal geometry transfer and rendering
+
+The Metal worker now transfers live simulation geometry into the renderer's
+ordinary host-upload buffers. `SimulationGeometryExtractor` implements the CUDA
+extraction rules for objects, fluid/energy particles, connection and polygon
+indices, selected-object outlines and connection arrows, layer/source overlays,
+attack/detonation events, and shadow-grid contributions. It preserves periodic
+coordinates, culling margins, four-pass solid-outline smoothing, deterministic
+lighting heights, coloring modes, energy-derived brightness, and activity fade.
+Render-state tracking initializes new cells during simulation readback and removes
+dead cells without resetting existing cells' activity. Physics still executes on
+Metal; geometry extraction currently uses host readback and has not been profiled
+for large scenes.
+
+Render synchronization now holds background stepping while enabled and advances
+the configured number of timesteps after a successful frame transfer. A zero
+ratio supports the recorder's manual stepping mode; negative ratios are rejected.
+Paused transfers do not advance time. TPS restrictions and switching back to
+background stepping are covered by shared CUDA/Metal checks.
+
+Import/readback now accepts existing genome IDs that share a numeric value with
+objects, creatures, or energy particles, matching the description format's
+separate ID namespaces. New entity allocation still starts above the maximum
+imported ID. New-genome readback collision checks and invalid/missing genome
+reference validation remain active.
+
+All 27 original geometry tests pass unchanged against the Metal worker. Seven
+shared transfer checks also pass on Metal and NVIDIA. They compare exported data
+against the native CUDA extractor, including all coloring modes, periodic views,
+solid-outline smoothing, layers/sources/events, and shadow grids, and verify
+render-driven stepping and activity continuity. The renderer's ten GPU checks
+include a live Metal scene through the complete raster/postprocessing graph,
+images before and after five real timesteps, and a zoomed cell-label overlay.
+The exported PNGs are available under `build-agent-tools/metal-rendered-scenes/`.
+
+The full 51-target Mac regression passes 50 targets in 355.12 seconds, including
+the fresh 572-scene comparison and 390 comparator checks. Its one failure was an
+older assertion that rejected a valid cross-namespace genome ID. That assertion
+now tests a missing genome reference instead; all 87 constructor checks pass,
+and CTest's failed-target rerun passes. The final focused transfer and renderer
+checks also pass. The NVIDIA regression passes 2,294 engine tests (two skipped,
+two disabled), 248 Data checks, eight interface checks, three facade checks, six
+preview checks, and CLI help. Final source verification checks 184 original
+engine files, the same eight intended CPU changes, and 34 boundary/build files;
+every CUDA kernel remains unchanged.
+
+For a quick local test of the current build:
+
+```sh
+./tools/test_macos.sh
+```
+
+The launcher locates this workspace's Vulkan loader/MoltenVK installation, enables
+Metal validation, and runs six groups: CLI integration, original geometry tests,
+shared transfer checks, original selection/inspection checks, shared selection
+checks, and renderer checks. It also exports rendered images under
+`build-agent-macos/metal-rendered-scenes/`. The six-group launcher passed in
+9.38 seconds during the startup responsiveness checkpoint. To start the experimental desktop app instead:
+
+```sh
+./tools/test_macos.sh --gui
+```
+
+Read-only selection and inspection are implemented. Editing, dragging, and other
+unfinished worker operations may still fail explicitly. The GUI launcher is not a claim that desktop interaction is
+complete. This launcher uses the existing agent build; driver bundling, app-bundle
+packaging, signing, and distribution remain outstanding.
+
+Reports are retained as `build-agent-tools/geometry-transfer-macos-tests.*`,
+`geometry-transfer-final-retests.*`, `metal-geometry-tests.*`,
+`metal-geometry-transfer-tests.*`, `geometry-transfer-final-render-tests.*`,
+`geometry-transfer-cuda-*-tests.*`, `geometry-transfer-source-verification.log`,
+and `macos-user-test-launcher.log`.
+
+## Read-only selection and inspection
+
+The Metal worker now implements point and area selection, cluster expansion,
+selection statistics and bounds, selected-scene export, and one-hop inspection.
+Selection IDs survive physics readback and are removed when entities disappear;
+scene replacement and shutdown clear the selection. Renderer geometry includes
+selection outlines, colors, and connection weights. The GUI uses Command-click
+for additive selection when ImGui enables macOS behavior.
+
+Thirteen unchanged original selection/inspection tests and seven shared facade
+checks pass on Metal. The seven shared checks also pass on NVIDIA, including
+periodic bounds, zero IDs, metadata, inspection limits, and concurrent queries.
+An imported genome ID of zero is valid; an additional constructor check brings
+that suite to 88 passing tests. New allocation IDs remain distinct.
+
+The shared facade now rejects inspection requests above the 20-entity limit
+before dispatching to a backend. This fixes an existing CUDA crash caused by
+converting an empty transfer object. Four CPU facade checks pass on both hosts.
+The NVIDIA run also passes seven geometry-transfer, six preview, eight interface,
+248 data, and 2,294 engine tests, with two skipped and two disabled engine tests.
+The source audit verified 184 engine files, eight intended CPU changes, and all
+41 boundary files; CUDA kernels remain unchanged.
+
+A full macOS run passed all 53 registered targets in 366.18 seconds with Metal
+API/shader validation. The later inspection-limit guard passed focused facade
+and selection checks; the GUI Command-click change built successfully. These
+results do not establish support for editing or dragging.
+
+Reports: `build-agent-tools/selection-macos-tests.*`,
+`selection-final-facade-tests.*`, `selection-cuda-*-tests.*`, and
+`selection-source-verification.log`.
+
+## macOS startup responsiveness
+
+A user report from `./tools/test_macos.sh --gui` exposed oversized Retina UI and
+expensive paused-scene rendering. A sample of the Galactic Collision startup
+scene put 2,177 of 2,383 main-thread samples in geometry update work.
+
+The desktop now keeps layout, mouse positions, and viewport bounds in GLFW
+window coordinates. UI scale accounts for the window-to-framebuffer ratio;
+simulation rendering converts to framebuffer resolution separately. The actual
+window size initializes the viewport, and new Cocoa profiles default to windowed
+mode. Existing explicit display preferences are retained.
+
+The Metal worker reuses unchanged geometry for the same renderer buffers and
+view request. Physics updates, scene replacement, selection changes, parameter
+changes, timestep changes, and camera/shadow requests invalidate it. Rendering
+synchronization still advances the simulation after a transferred or reused
+frame. A new regression check verifies stable paused frames avoid uploads and
+that subsequent changes remain visible.
+
+The FPS controller sleeps until the next frame instead of spinning. Close
+requests are handled during loading and fade transitions as well as normal
+operation. Closing before a simulation is loaded skips saving an empty scene.
+
+All six groups in `tools/test_macos.sh` passed in 9.38 seconds after these engine
+and renderer changes. The desktop built successfully. In an isolated 1100 by
+760 point window with the same startup scene and 30 FPS limit, observed CPU use
+fell from about 94 percent to about 10 percent. A second sample spent 2,288 of
+2,431 main-thread samples sleeping in the frame limiter. Retina layout, the F1
+window shortcut, and clean shutdown were checked in the live desktop app.
+This is a paused-scene measurement, not a sustained simulation benchmark.
+
+The first launch can still spend time downloading the default cloud scene.
+Some other cloud scenes fail current Metal validation; general file compatibility
+and sustained large-scene performance remain migration gates. Imported object ID zero also exposed a random-stream identity issue, addressed
+in the following validation phase.
+
+Reports: `build-agent-tools/startup-fix-tests.log`, `startup-fix-build.log`,
+`startup-final-desktop-build.log`, and the before/after samples under
+`build-agent-tools/selection-gui-smoke/`. The isolated test app is a private
+harness, not distributable app packaging.
+
+## Imported object identity and random streams
+
+Metal scene uploads now pass an explicit vector of object IDs into the physics
+engine. The five removal, sensor, attacker, muscle, and injector stream
+initializers use these IDs directly, including zero. Previously they replaced
+zero with the one-based array position, so imported objects zero and one could
+share a stream. Explicit IDs also determine the uploaded object identities when
+energy descriptors still contain defaults. Count and duplicate validation happen
+before changing the live scene.
+
+Low-level physics callers that omit the new optional ID vector retain their
+existing initialization behavior. Production worker and preview uploads, the
+Metal reference runner, and the relevant full-scene test helpers use explicit
+IDs. This fixes initialization identity; it does not implement random-state
+serialization or exact stochastic continuation after a save/load cycle.
+
+Eight new GPU checks cover distinct zero/one-ID emission velocities for attackers,
+muscles, and injectors; removal across compaction; sensor scans after reordered
+uploads; invalid-upload atomicity; and compatibility of omitted IDs. Expected
+emission velocities and death draws are checked against the seeded PCG streams.
+A production-facade regression additionally verifies that importing IDs zero and
+one yields the expected distinct removal outcomes.
+
+The complete desktop build succeeded, and all 54 registered macOS targets passed
+in 357.19 seconds with Metal API and shader validation enabled. This includes
+11 worker checks, the new eight-check identity suite, 88 constructor checks,
+and a fresh CUDA-reference capture/comparison. CUDA sources were not changed in
+this phase. Reports are `build-agent-tools/object-identity-full-build.log` and
+`object-identity-macos-tests.{log,xml}`.
+
+## Legacy cloud snapshots and large-scene validation
+
+The public cloud snapshot with resource ID 150 contains 205,476 objects in a
+4,000 by 2,000 world. It exposed two stricter-than-CUDA import checks:
+
+- 1,657 cells contain nonfinite coordinates in unused visual-event positions.
+  The affected events are absent, expired, or attacking, so neither the CUDA nor
+  Metal event processor reads those coordinates. A shared Metal validator now
+  requires finite event coordinates only for an active attacked event. Neural
+  signals, neural memory, event kinds, counters, and highlight ranges remain
+  validated. Inactive coordinates are preserved through GPU readback and binary
+  serialization rather than rewritten.
+- 22 connection sectors exceed 360 degrees slightly after accumulated rounding.
+  Metal now preserves finite nonnegative sectors above one turn, matching CUDA
+  import behavior. Indices, distances, finite angles, duplicate connections, and
+  range validation remain enforced. The readback path applies the same rule.
+
+Three new scene checks exercise nonfinite unused-event round trips, atomic
+rejection of invalid active attack positions, and sector drift above one turn.
+Five focused target groups pass after these changes. The desktop and production
+CLI build successfully.
+
+The same input file was tested on the M5 Pro and the NVIDIA RTX 4500 Ada using
+GPU UUID `GPU-e5b45b3f-b263-45a2-cb86-a428df930559`. Its SHA-256 on both hosts is
+`99e92f561d2ba6a3e1627205f81caea6a6f37d53b0ed3f0ecbb46c09befe4c26`.
+CUDA loads and saves it at zero steps and after one step. Metal now loads it,
+executes four steps, and saves it. This proves those operations run; it does not
+establish physical equivalence of the complete scene.
+
+Large-scene performance remains incomplete. The first Metal step took 1,107 ms,
+versus 5 ms in the CUDA one-step run. A four-step Metal run took 2,201 ms. Sampling
+placed 565 of 716 simulation-call samples under host scene refresh, with repeated
+indexing and allocation prominent. Readback now computes one object destination
+mapping for all six state planes and indexes genome ancestry lookups. A single
+four-step check after that change took 1,954 ms; these short observations are not
+a controlled sustained-performance benchmark.
+
+A 20-step attempt stops explicitly at an active unported genome mutation family.
+Constructor mutation parameters, structural mutations, and meta-mutations still
+need implementation. Their execution is not silently disabled to make the scene
+continue. General editing and dragging also remain unsupported.
+
+Reports and private fixtures are under `build-agent-tools/cloud-scene-audit/`;
+focused checks are `cloud-scene-final-tests.{log,xml}` and builds are recorded in
+`cloud-scene-final-build.log` and `readback-optimization-build.log`.
+
+## Remaining migration gates
+
+1. Expand the CUDA/Metal engine reference corpus into representative full
+   scenes and performance baselines on supported NVIDIA hardware. The current
+   comparisons validate portions of the engine; they do not establish equivalence to a
+   complete CUDA timestep.
+2. Finish physics coverage for remaining layer-dependent parameters. Compare the implemented SPH, angular,
+   collision, friction, and bond-breaking behavior against CUDA, including dense-grid
+   and fixed-boundary cases.
+3. Expand constructor creation and unchanged-genome offspring into crowded and
+   conflicting mixed scenes. Complete the remaining genome mutation families,
+   genotype representation, pool compaction, and garbage collection.
+   Extend reconnectors into concurrent and mixed-scene validation.
+   Integrate neural signals, events, and state/head updates with those processors,
+   construction-time restoration of muscle angles and mixed cell/free-cell death stress.
+   Include creature confirmation and GPU random-state persistence in complete
+   simulation save/load support.
+4. Complete the application-facing GPU backend boundary beneath SimulationFacade.
+   The Metal worker now implements the production CLI lifecycle, data transfer,
+   stepping, statistics, live parameter updates, timestep/TPS control, and shutdown.
+   Preview execution has an independent Metal engine, and live geometry transfer
+   and render synchronization are implemented. Finish cross-API device identity,
+   editing, and the remaining engine test hooks; these currently fail explicitly.
+5. Validate complete simulation file loading/saving, editing, previews, statistics,
+   MCP operations, and persistence against the Metal engine.
+6. Finish GUI and renderer integration. The desktop builds, the Vulkan device and
+   swapchain initialize, and the raster geometry-stage adaptation passes GPU
+   checks. Live Metal geometry passes through the complete raster frame pipeline,
+   and extraction matches native CUDA in the shared checks. Finish editing, dragging, and full window interaction; compare native/expanded
+   rendering on NVIDIA hardware.
+   Finish remaining platform-specific application behavior and driver packaging.
+7. Run the engine test suite against both backends, compare physical invariants and
+   stochastic behavior, stress large scenes, profile sustained performance, add CI,
+   and build a distributable, signed macOS application.
+
+The full migration remains incomplete until all gates are verified. The prototype
+must not silently substitute spring-only physics for the production simulation.

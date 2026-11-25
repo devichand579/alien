@@ -56,7 +56,7 @@ namespace
     void setWindowIcon(GLFWwindow* window)
     {
         // Wayland has no window icon protocol and GLFW reports an error there, which the error callback turns into an exception.
-        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
+        if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND || glfwGetPlatform() == GLFW_PLATFORM_COCOA) {
             return;
         }
 
@@ -84,7 +84,8 @@ namespace
 void WindowController::init()
 {
     auto& settings = GlobalSettings::get();
-    _mode = settings.getValue("settings.display.mode", DesktopMode);
+    auto const defaultMode = glfwGetPlatform() == GLFW_PLATFORM_COCOA ? WindowedMode : DesktopMode;
+    _mode = settings.getValue("settings.display.mode", defaultMode);
     auto storedSize = IntVector2D{
         settings.getValue("settings.display.window width", _sizeInWindowedMode.x), settings.getValue("settings.display.window height", _sizeInWindowedMode.y)};
     if (storedSize.x >= MinWindowSize && storedSize.y >= MinWindowSize) {
@@ -131,6 +132,13 @@ void WindowController::init()
 
     float temp;
     glfwGetMonitorContentScale(glfwGetPrimaryMonitor(), &_osContentScaleFactor, &temp);  // Consider only horizontal content scale
+    glfwGetWindowSize(_windowData.window, &_startupSize.x, &_startupSize.y);
+    int framebufferWidth = 0;
+    glfwGetFramebufferSize(_windowData.window, &framebufferWidth, nullptr);
+    if (framebufferWidth > 0)
+    {
+        _osContentScaleFactor *= toFloat(_startupSize.x) / toFloat(framebufferWidth);
+    }
     if (_userDefinedContentScaleFactor <= 0.0f) {
         _userDefinedContentScaleFactor = _osContentScaleFactor;
     }

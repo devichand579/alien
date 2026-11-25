@@ -1,0 +1,419 @@
+#include <chrono>
+#include <limits>
+#include <thread>
+
+#include <gtest/gtest.h>
+
+#include <Engine/Impl/SimulationFacadeImpl.h>
+#include <Engine/Impl/Metal/MetalRandom.h>
+#include <Engine/Impl/Metal/MetalSceneConverter.h>
+#include <Engine/Impl/Metal/MetalStatisticsCollector.h>
+
+namespace
+{
+    SimulationParameters parameters()
+    {
+        SimulationParameters result;
+        result.friction.baseValue = 0;
+        result.innerFriction.value = 0;
+        result.pressureStrength.value = 0;
+        result.viscosityStrength.value = 0;
+        result.particleTransformationAllowed.value = false;
+        result.cellDeathProbability.baseValue = ColorVector<float>::uniform(0);
+        return result;
+    }
+
+    ContentDesc scene()
+    {
+        ContentDesc result;
+        result._objects = {
+            ObjectDesc().id(1).pos({10, 10}).vel({0.5f, 0.25f}).type(SolidDesc().energy(10)),
+            ObjectDesc().id(2).pos({30, 30}).type(FluidDesc().energy(20)),
+            ObjectDesc().id(3).pos({50, 50}).type(FreeCellDesc().energy(30))};
+        result.addCreature(
+            {ObjectDesc().id(4).pos({70, 70}).type(CellDesc().usableEnergy(100))},
+            CreatureDesc().lineageId(7).generation(5),
+            GenomeDesc().applyMetaMutations(false).genes({GeneDesc().nodes({NodeDesc().color(3)})}));
+        return result;
+    }
+
+    void upload(AlienMetal::MetalPhysics& physics, ContentDesc const& content)
+    {
+        auto buffers = AlienMetal::MetalSceneConverter::toBuffers(content);
+        physics.setParticles(
+            buffers.particles,
+            buffers.connections,
+            buffers.properties,
+            buffers.objectEnergies,
+            buffers.cellStates,
+            buffers.creatureStates,
+            buffers.neuralNetworks,
+            buffers.neuralStates,
+            buffers.signalCells,
+            buffers.signalEntries,
+            buffers.sensorCells,
+            buffers.geneNodeCounts,
+            buffers.muscleCells,
+            buffers.constructorGenes,
+            buffers.constructorNodes,
+            buffers.genomeGenes,
+            buffers.genomeNodes,
+            buffers.genomeEntries,
+            buffers.genomeStates,
+            buffers.objectIds);
+        physics.setEnergyParticles(buffers.energies, buffers.energyIds, buffers.nextEntityId);
+    }
+}
+
+TEST(MetalSimulationWorkerTests, loadsStepsAndExportsThroughProductionFacade)
+{
+    _SimulationFacadeImpl facade;
+    EXPECT_FALSE(facade.getGpuName().empty());
+    auto config = parameters();
+    config.numLayers = 1;
+    config.layerPosition.layerValues[0] = {20, 20};
+    config.layerVelocity.layerValues[0] = {0.5f, 0.25f};
+    config.numSources = 1;
+    config.sourcePosition.sourceValues[0] = {40, 40};
+    config.sourceVelocity.sourceValues[0] = {0.25f, 0.5f};
+    facade.newSimulation(100, {128, 128}, config);
+    auto input = scene();
+    facade.setSimulationData(input);
+    facade.calcTimesteps(12);
+    EXPECT_EQ(112, facade.getCurrentTimestep());
+    auto actual = facade.getSimulationData();
+    ASSERT_EQ(4, actual._objects.size());
+    EXPECT_NEAR(10 + 12 * config.timestepSize.value * 0.5f, actual._objects.at(0)._pos.x, 1e-4);
+    EXPECT_NEAR(10 + 12 * config.timestepSize.value * 0.25f, actual._objects.at(0)._pos.y, 1e-4);
+    EXPECT_EQ(input._genomes, actual._genomes);
+    auto statistics = facade.getStatisticsEntry();
+    EXPECT_EQ(1, statistics.objectStatistics.numSolidObjects);
+    EXPECT_EQ(1, statistics.objectStatistics.numFluidObjects);
+    EXPECT_EQ(1, statistics.objectStatistics.numFreeCellObjects);
+    EXPECT_EQ(1, statistics.objectStatistics.numCellObjects);
+    EXPECT_NEAR(160, statistics.objectStatistics.totalInternalEnergy, 1e-4);
+    ASSERT_EQ(1, statistics.lineageEntries.size());
+    EXPECT_EQ(7, statistics.lineageEntries.at(0).lineageId);
+    EXPECT_EQ(8, statistics.lineageEntries.at(0).colorBitset);
+    EXPECT_EQ(1, statistics.lineageEntries.at(0).numCreatures);
+    EXPECT_EQ(5, statistics.lineageEntries.at(0).sumCreatureGenerations);
+    auto updated = facade.getSimulationParameters();
+    EXPECT_NEAR(20 + 12 * config.timestepSize.value * 0.5f, updated.layerPosition.layerValues[0].x, 1e-4);
+    EXPECT_NEAR(40 + 12 * config.timestepSize.value * 0.5f, updated.sourcePosition.sourceValues[0].y, 1e-4);
+    EXPECT_FALSE(facade.getStatisticsHistory().getCopiedData().colors.empty());
+    facade.closeSimulation();
+    facade.newSimulation(0, {128, 128}, parameters());
+    EXPECT_EQ(0, facade.getCurrentTimestep());
+    EXPECT_TRUE(facade.getSimulationData().isEmpty());
+}
+
+TEST(MetalSimulationWorkerTests, invalidReplacementPreservesCurrentSimulation)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(10, {128, 128}, parameters());
+    auto input = scene();
+    facade.setSimulationData(input);
+    auto before = facade.getSimulationData();
+    auto invalid = input;
+    invalid._objects.at(1)._id = invalid._objects.at(0)._id;
+    EXPECT_THROW(facade.setSimulationData(invalid), std::invalid_argument);
+    EXPECT_EQ(before, facade.getSimulationData());
+    facade.calcTimesteps(1);
+    EXPECT_EQ(11, facade.getCurrentTimestep());
+}
+
+TEST(MetalSimulationWorkerTests, startsPausesAndJoinsBackgroundWorker)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    facade.setSimulationData(scene());
+    facade.setTpsRestriction(30);
+    facade.runSimulation();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (facade.getCurrentTimestep() == 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    facade.pauseSimulation();
+    auto stoppedAt = facade.getCurrentTimestep();
+    EXPECT_GT(stoppedAt, 0);
+    EXPECT_FALSE(facade.isSimulationRunning());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(stoppedAt, facade.getCurrentTimestep());
+    facade.closeSimulation();
+}
+
+TEST(MetalSimulationWorkerTests, rejectsUnsupportedOperationsAndTimestepOverflow)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    auto changed = facade.getSimulationParameters();
+    changed.friction.baseValue = 0.1f;
+    EXPECT_NO_THROW(facade.setSimulationParameters(changed));
+    EXPECT_FLOAT_EQ(0.1f, facade.getSimulationParameters().friction.baseValue);
+    EXPECT_TRUE(facade.getPreviewData().isEmpty());
+    EXPECT_THROW(facade.setDebugMode(true), std::runtime_error);
+    EXPECT_THROW(facade.setTpsRestriction(-1), std::invalid_argument);
+    facade.setCurrentTimestep(std::numeric_limits<uint64_t>::max());
+    EXPECT_THROW(facade.calcTimesteps(1), std::overflow_error);
+    EXPECT_EQ(std::numeric_limits<uint64_t>::max(), facade.getCurrentTimestep());
+    facade.setCurrentTimestep(7);
+    facade.calcTimesteps(2);
+    EXPECT_EQ(9, facade.getCurrentTimestep());
+}
+
+TEST(MetalSimulationWorkerTests, countsStoredAndReservedEnergyAndSharedGenomesOnce)
+{
+    auto content = scene();
+    auto& cell = content._objects.at(3).getCellRef();
+    cell._rawEnergy = 11;
+    cell._constructor = ConstructorDesc().reservedEnergy(13);
+    cell._cellType = DepotDesc().storedUsableEnergy(17);
+    auto creature = content._creatures.at(0);
+    creature._id += 1000;
+    creature._generation = 9;
+    content._creatures.push_back(creature);
+    content._objects.push_back(ObjectDesc().id(5).type(CellDesc().creatureId(creature._id).usableEnergy(19)));
+    content._genomes.at(0)._mutationRates._neuronMutations.at(0)._nodeProbability = 0.26f;
+    AlienMetal::LineageEventTotals events{7, 2, 3.5, 4.5, 5.5};
+    auto statistics = AlienMetal::MetalStatisticsCollector::collect(content, std::span(&events, 1));
+    EXPECT_DOUBLE_EQ(220, statistics.objectStatistics.totalInternalEnergy);
+    ASSERT_EQ(1, statistics.lineageEntries.size());
+    auto const& lineage = statistics.lineageEntries.at(0);
+    EXPECT_EQ(2, lineage.numCreatures);
+    EXPECT_EQ(1, lineage.numGenomes);
+    EXPECT_EQ(14, lineage.sumCreatureGenerations);
+    EXPECT_EQ(5, lineage.representativeCellId);
+    EXPECT_NEAR(0.01, lineage.sumMutationRates, 1e-8);
+    EXPECT_EQ(2, lineage.numCreatedCreatures);
+    EXPECT_DOUBLE_EQ(3.5, lineage.totalMutations);
+    EXPECT_DOUBLE_EQ(4.5, lineage.totalAttackedEnergy);
+    EXPECT_DOUBLE_EQ(5.5, lineage.totalMuscleActivity);
+}
+
+TEST(MetalSimulationWorkerTests, countsMutationsForTheNewLineageAndOnlyConstructorBirths)
+{
+    using namespace AlienMetal;
+    auto content = ContentDesc().addCreature(
+        {ObjectDesc().id(1).pos({40, 40}).stiffness(0).type(CellDesc()
+                                                                .usableEnergy(1000)
+                                                                .constructor(ConstructorDesc().geneIndex(0).autoTriggerInterval(std::nullopt))
+                                                                .neuralActivity({1, 0, 0, 0, 0, 0, 0, 0})),
+         ObjectDesc().id(2).pos({39, 40}).stiffness(0).type(CellDesc())},
+        CreatureDesc().mutationState(MutationState_NotMutated).lineageId(11).accumulatedMutations(3),
+        GenomeDesc().applyMetaMutations(false).genes({GeneDesc().nodes({NodeDesc()}).stiffness(0.25f).connectionDistance(0.8f)}));
+    content.addConnection(1, 2);
+    for (auto& rate : content._genomes.at(0)._mutationRates._neuronMutations)
+    {
+        rate.nodeProbability(1).weightChangeSigma(0).biasChangeSigma(0).actfnChangeProbability(1);
+    }
+    PhysicsSettings config;
+    config.enableAngularForces = false;
+    config.enableGenomeMutation = true;
+    config.collectStatistics = true;
+    MetalPhysics physics(config);
+    upload(physics, content);
+    physics.step();
+    auto totals = physics.getLineageEventTotals();
+    ASSERT_EQ(1, totals.size());
+    EXPECT_EQ(12, totals.at(0).lineageId);
+    EXPECT_EQ(1, totals.at(0).numCreatedCreatures);
+    EXPECT_NEAR(2, totals.at(0).totalMutations, 1e-5);
+    physics.updateSettings(config);
+    EXPECT_EQ(1, physics.getTimestep());
+    physics.step();
+    totals = physics.getLineageEventTotals();
+    EXPECT_EQ(1, totals.at(0).numCreatedCreatures);
+    EXPECT_NEAR(2, totals.at(0).totalMutations, 1e-5);
+}
+
+TEST(MetalSimulationWorkerTests, retainsAttackEventsAfterTheAttackerDiesAndIsCompacted)
+{
+    using namespace AlienMetal;
+    auto content = ContentDesc().addCreature(
+        {ObjectDesc().id(1).pos({20, 20}).type(
+            CellDesc().usableEnergy(100).cellType(AttackerDesc().mode(AttackFreeCellDesc())).neuralActivity({1, 0, 0, 0, 0, 0, 0, 0}))},
+        CreatureDesc().lineageId(7),
+        GenomeDesc().genes({GeneDesc().nodes({NodeDesc()})}));
+    content._objects.push_back(ObjectDesc().id(2).pos({21, 20}).type(FreeCellDesc().energy(100)));
+    PhysicsSettings config;
+    config.enableAngularForces = false;
+    config.enableAttackers = true;
+    config.enableSensors = true;
+    config.enableCellDecay = true;
+    config.enableCellAging = true;
+    config.enableInstantCellRemoval = true;
+    config.forceCellFunctionExecution = true;
+    config.collectStatistics = true;
+    config.maxCellAge.fill(2);
+    config.cellDeathProbability.fill(1);
+    MetalPhysics physics(config);
+    upload(physics, content);
+    physics.step();
+    auto totals = physics.getLineageEventTotals();
+    ASSERT_EQ(1, totals.size());
+    EXPECT_EQ(7, totals.at(0).lineageId);
+    EXPECT_GT(totals.at(0).totalAttackedEnergy, 0);
+    auto ids = physics.getObjectIds();
+    for (int i = 0; i < 4 && std::find(ids.begin(), ids.end(), 1) != ids.end(); ++i)
+    {
+        physics.step();
+        ids = physics.getObjectIds();
+    }
+    EXPECT_EQ(ids.end(), std::find(ids.begin(), ids.end(), 1));
+    auto energy = physics.getLineageEventTotals().at(0).totalAttackedEnergy;
+    physics.step();
+    EXPECT_DOUBLE_EQ(energy, physics.getLineageEventTotals().at(0).totalAttackedEnergy);
+}
+
+TEST(MetalSimulationWorkerTests, rectangularExportPreservesConnectionAnglesAndUsesPeriodicPositions)
+{
+    auto worker = createSimulationWorker();
+    SettingsForSimulation config{};
+    config.worldSizeX = 128;
+    config.worldSizeY = 128;
+    config.simulationParameters = parameters();
+    worker->newSimulation(0, config);
+    ContentDesc content;
+    content._objects = {
+        ObjectDesc().id(1).pos({20, 20}).type(SolidDesc()),
+        ObjectDesc().id(2).pos({21, 20}).type(SolidDesc()),
+        ObjectDesc().id(3).pos({20, 24}).type(SolidDesc()),
+        ObjectDesc().id(4).pos({19, 20}).type(SolidDesc()),
+        ObjectDesc().id(5).pos({158, 10}).type(SolidDesc())};
+    content._objects.at(0)._connections = {
+        ConnectionDesc().objectId(2).distance(1).angleFromPrevious(90),
+        ConnectionDesc().objectId(3).distance(4).angleFromPrevious(120),
+        ConnectionDesc().objectId(4).distance(1).angleFromPrevious(150)};
+    for (size_t i = 1; i < 4; ++i)
+    {
+        content._objects.at(i)._connections = {ConnectionDesc().objectId(1).distance(i == 2 ? 4 : 1).angleFromPrevious(360)};
+    }
+    worker->setSimulationData(content);
+    auto before = worker->getSimulationData({-10, -10}, {138, 138});
+    auto region = worker->getSimulationData({18, 18}, {22, 22});
+    ASSERT_EQ(3, region._objects.size());
+    auto const& connections = region._objects.at(0)._connections;
+    ASSERT_EQ(2, connections.size());
+    EXPECT_EQ(2, connections.at(0)._objectId);
+    EXPECT_FLOAT_EQ(90, connections.at(0)._angleFromPrevious);
+    EXPECT_EQ(4, connections.at(1)._objectId);
+    EXPECT_FLOAT_EQ(270, connections.at(1)._angleFromPrevious);
+    auto wrapped = worker->getSimulationData({29, 9}, {31, 11});
+    ASSERT_EQ(1, wrapped._objects.size());
+    EXPECT_EQ(5, wrapped._objects.at(0)._id);
+    auto complete = worker->getSimulationData({-10, -10}, {138, 138});
+    EXPECT_EQ(before, complete);
+}
+
+TEST(MetalSimulationWorkerTests, accumulatesMuscleActivityAcrossFramesAndRetainsItAfterDeath)
+{
+    using namespace AlienMetal;
+    auto content = ContentDesc().addCreature(
+        {ObjectDesc().id(1).pos({20, 20}).type(
+            CellDesc().usableEnergy(100).frontAngle(0).cellType(MuscleDesc().mode(DirectMovementDesc())).neuralActivity({0.5f, 0, 0, 0, 0, 0, 0, 0}))},
+        CreatureDesc().lineageId(7),
+        GenomeDesc().genes({GeneDesc().nodes({NodeDesc()})}));
+    PhysicsSettings config;
+    config.enableAngularForces = false;
+    config.enableMuscles = true;
+    config.enableCellAging = true;
+    config.enableCellDecay = true;
+    config.maxCellAge.fill(2);
+    config.cellDeathProbability.fill(1);
+    config.forceCellFunctionExecution = true;
+    config.collectStatistics = true;
+    MetalPhysics physics(config);
+    upload(physics, content);
+    physics.step(2);
+    auto totals = physics.getLineageEventTotals();
+    ASSERT_EQ(1, totals.size());
+    EXPECT_EQ(7, totals.at(0).lineageId);
+    EXPECT_NEAR(0.0006, totals.at(0).totalMuscleActivity, 1e-9);
+    ASSERT_EQ(1, physics.getParticles().size());
+    EXPECT_NEAR(-0.0006, physics.getParticles().at(0).velocity.y, 1e-9);
+    physics.step(2);
+    EXPECT_TRUE(physics.getParticles().empty());
+    EXPECT_NEAR(0.0012, physics.getLineageEventTotals().at(0).totalMuscleActivity, 1e-9);
+    physics.step();
+    EXPECT_NEAR(0.0012, physics.getLineageEventTotals().at(0).totalMuscleActivity, 1e-9);
+}
+
+TEST(MetalSimulationWorkerTests, updatesParametersWithoutReplacingSceneOrLosingMovingSourcePositions)
+{
+    auto config = parameters();
+    config.numSources = 2;
+    config.sourcePosition.sourceValues[0] = {30, 40};
+    config.sourcePosition.sourceValues[1] = {50, 60};
+    config.sourceVelocity.sourceValues[0] = {0.5f, 0};
+    config.sourceVelocity.sourceValues[1] = {0, 0.5f};
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(100, {128, 128}, config);
+    facade.setSimulationData(scene());
+    facade.calcTimesteps(3);
+    auto before = facade.getSimulationData();
+    auto current = facade.getSimulationParameters();
+    auto changed = current;
+    changed.timestepSize.value = 0.2f;
+    changed.friction.baseValue = 0.25f;
+    changed.externalEnergy.value = 100;
+    changed.sourcePosition.sourceValues[0] = {80, 90};
+    changed.sourcePosition.sourceValues[1] = {90, 80};
+    facade.setSimulationParameters(changed, SimulationParametersUpdateConfig::AllExceptChangingPositions);
+    auto actual = facade.getSimulationParameters();
+    EXPECT_EQ(before, facade.getSimulationData());
+    EXPECT_EQ(103, facade.getCurrentTimestep());
+    EXPECT_FLOAT_EQ(current.sourcePosition.sourceValues[0].x, actual.sourcePosition.sourceValues[0].x);
+    EXPECT_FLOAT_EQ(90, actual.sourcePosition.sourceValues[0].y);
+    EXPECT_FLOAT_EQ(90, actual.sourcePosition.sourceValues[1].x);
+    EXPECT_FLOAT_EQ(current.sourcePosition.sourceValues[1].y, actual.sourcePosition.sourceValues[1].y);
+    EXPECT_FLOAT_EQ(100, actual.externalEnergy.value);
+    facade.calcTimesteps(1);
+    auto after = facade.getSimulationData();
+    EXPECT_EQ(104, facade.getCurrentTimestep());
+    EXPECT_NEAR(before._objects.at(0)._pos.x + 0.1f, after._objects.at(0)._pos.x, 1e-5);
+    EXPECT_NEAR(0.375f, after._objects.at(0)._vel.x, 1e-5);
+    EXPECT_EQ(before._genomes, after._genomes);
+    auto parametersBeforeFailure = facade.getSimulationParameters();
+    changed = parametersBeforeFailure;
+    changed.friction.baseValue = 1.1f;
+    EXPECT_THROW(facade.setSimulationParameters(changed), std::invalid_argument);
+    EXPECT_EQ(parametersBeforeFailure, facade.getSimulationParameters());
+    EXPECT_EQ(after, facade.getSimulationData());
+    changed = parametersBeforeFailure;
+    changed.numSources = 3;
+    changed.sourcePosition.sourceValues[2] = {100, 100};
+    changed.sourceVelocity.sourceValues[2] = {0.5f, 0.5f};
+    changed.sourcePosition.sourceValues[0] = {80, 80};
+    facade.setSimulationParameters(changed, SimulationParametersUpdateConfig::All);
+    EXPECT_EQ(3, facade.getSimulationParameters().numSources);
+    EXPECT_EQ(RealVector2D(80, 80), facade.getSimulationParameters().sourcePosition.sourceValues[0]);
+    facade.calcTimesteps(1);
+    EXPECT_NEAR(100.1f, facade.getSimulationParameters().sourcePosition.sourceValues[2].x, 1e-5);
+}
+
+TEST(MetalSimulationWorkerTests, ImportedZeroObjectIdKeepsItsRemovalStream)
+{
+    using namespace AlienMetal;
+    std::array<float, 2> draws;
+    for (UInt64 id = 0; id < 2; ++id)
+    {
+        auto random = makeRandom(42 ^ id ^ 0x9fb21c651e98df25ull, id);
+        draws.at(id) = float(nextRandom(random) & 0x7fffffffu) / 2147483647.0f;
+    }
+    ASSERT_NE(draws.at(0), draws.at(1));
+    auto probability = (draws.at(0) + draws.at(1)) / 2;
+    auto config = parameters();
+    config.cellDeathProbability.baseValue = ColorVector<float>::uniform(probability);
+    auto content = ContentDesc().addCreature(
+        {ObjectDesc().id(0).pos({20, 20}).type(CellDesc().usableEnergy(100).cellState(CellState_Dying)),
+         ObjectDesc().id(1).pos({60, 20}).type(CellDesc().usableEnergy(100).cellState(CellState_Dying))});
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, config);
+    facade.setSimulationData(content);
+    facade.calcTimesteps(1);
+    auto result = facade.getSimulationData();
+    ASSERT_EQ(1, result._objects.size());
+    EXPECT_EQ(draws.at(0) > probability ? 0 : 1, result._objects.at(0)._id);
+    EXPECT_EQ(1, result._energies.size());
+}

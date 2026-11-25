@@ -1,0 +1,25 @@
+if(NOT APPLE OR NOT TARGET EngineMetalWorker)
+    message(FATAL_ERROR "The Metal desktop application requires the combined macOS backend build")
+endif()
+
+find_package(glfw3 CONFIG REQUIRED)
+find_package(implot CONFIG REQUIRED)
+find_package(volk CONFIG REQUIRED)
+find_package(glslang CONFIG REQUIRED)
+
+add_subdirectory(external/ImFileDialog)
+add_subdirectory(external/imgui_impl_vulkan)
+add_subdirectory(source/Gui/Interface)
+add_subdirectory(source/Rendering/Interface)
+add_subdirectory(source/Rendering/Impl/Shaders)
+add_subdirectory(source/Rendering/Impl)
+add_subdirectory(source/Gui/Impl)
+
+add_executable(alien)
+add_subdirectory(source/Apps/Alien)
+set_target_properties(alien PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+
+add_executable(RenderingTests source/Rendering/Impl/Tests/GeometryRenderingTests.cpp)
+target_link_libraries(RenderingTests PRIVATE RenderingImpl EngineMetalWorker Base Data EngineInterface GTest::GTest GTest::Main glfw volk::volk)
+target_compile_definitions(RenderingTests PRIVATE GLFW_INCLUDE_NONE)
+add_test(NAME RenderingTests COMMAND RenderingTests)

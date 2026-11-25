@@ -8,15 +8,26 @@ add_library(EngineInterface
     InspectedEntityIds.h
     KernelLaunchSettings.h
     PerlinNoiseSource.h
+    PreviewSimulationSettings.cpp
+    PreviewSimulationSettings.h
     SelectionShallowData.h
     SettingsForSimulation.h
     ShallowUpdateSelectionData.h
     SimulationFacade.cpp
     SimulationFacade.h
+    SimulationGeometryExtractor.cpp
+    SimulationGeometryExtractor.h
+    SimulationSelection.cpp
+    SimulationSelection.h
+    SimulationWorker.h
+    SimulationParameterChanges.cpp
+    SimulationParameterChanges.h
     SimulationParametersUpdateConfig.h
     StatisticsConverterService.cpp
     StatisticsConverterService.h
     StatisticsEntry.h
+    StatisticsHistoryService.cpp
+    StatisticsHistoryService.h
     TemporalControlService.cpp
     TemporalControlService.h)
 

@@ -57,6 +57,7 @@ add_library(PersisterInterface
     UploadNetworkResourceResultData.h)
 
 target_link_libraries(PersisterInterface Base)
+target_link_libraries(PersisterInterface Data)
 
 target_link_libraries(PersisterInterface Boost::boost)
 target_link_libraries(PersisterInterface Boost::json)

@@ -1,0 +1,352 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <span>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <Data/Descs.h>
+
+#include "MetalTypes.h"
+#include "MetalGenomePropertyConverter.h"
+#include "MetalGenomeValidation.h"
+#include "MetalCellFunctionConverter.h"
+
+namespace AlienMetal
+{
+    inline CellTypeGenomeDesc defaultGenomeCellType(UInt type)
+    {
+        switch (type)
+        {
+        case CellType_Base: return BaseGenomeDesc();
+        case CellType_Depot: return DepotGenomeDesc();
+        case CellType_Sensor: return SensorGenomeDesc();
+        case CellType_Generator: return GeneratorGenomeDesc();
+        case CellType_Attacker: return AttackerGenomeDesc();
+        case CellType_Injector: return InjectorGenomeDesc();
+        case CellType_Muscle: return MuscleGenomeDesc();
+        case CellType_Defender: return DefenderGenomeDesc();
+        case CellType_Reconnector: return ReconnectorGenomeDesc();
+        case CellType_Detonator: return DetonatorGenomeDesc();
+        case CellType_Digestor: return DigestorGenomeDesc();
+        case CellType_Memory: return MemoryGenomeDesc();
+        case CellType_Communicator: return CommunicatorGenomeDesc();
+        case CellType_Void: return VoidGenomeDesc();
+        default: throw std::invalid_argument("Invalid Metal default genome cell type");
+        }
+    }
+
+    template <typename Descriptor, typename... Modes>
+    inline void applyGenomeMode(Descriptor& descriptor, UInt mode, bool allowed, Modes... defaults)
+    {
+        std::array<decltype(descriptor._mode), sizeof...(Modes)> values{defaults...};
+        if (mode >= values.size())
+        {
+            throw std::invalid_argument("Invalid Metal genome cell mode");
+        }
+        if (mode != UInt(descriptor.getMode()))
+        {
+            if (!allowed)
+            {
+                throw std::invalid_argument("Metal genome cell mode changed without an enabled mutation");
+            }
+            descriptor._mode = values.at(mode);
+        }
+    }
+
+    inline void applyGenomeCellMode(CellTypeGenomeDesc& cell, GenomeNodeTemplate const& node, bool allowed)
+    {
+        std::visit(
+            [&](auto& descriptor)
+            {
+                using Type = std::decay_t<decltype(descriptor)>;
+                if constexpr (std::is_same_v<Type, SensorGenomeDesc>)
+                {
+                    applyGenomeMode(
+                        descriptor,
+                        node.sensor.mode,
+                        allowed,
+                        DetectEnergyGenomeDesc(),
+                        DetectSolidGenomeDesc(),
+                        DetectFreeCellGenomeDesc(),
+                        DetectCreatureGenomeDesc());
+                }
+                else if constexpr (std::is_same_v<Type, GeneratorGenomeDesc>)
+                {
+                    applyGenomeMode(descriptor, node.signal.mode, allowed, SquareSignalGenomeDesc(), SawtoothSignalGenomeDesc());
+                }
+                else if constexpr (std::is_same_v<Type, AttackerGenomeDesc>)
+                {
+                    applyGenomeMode(descriptor, node.signal.mode, allowed, AttackFreeCellGenomeDesc(), AttackCreatureGenomeDesc());
+                }
+                else if constexpr (std::is_same_v<Type, MuscleGenomeDesc>)
+                {
+                    applyGenomeMode(
+                        descriptor,
+                        node.muscle.mode,
+                        allowed,
+                        AutoBendingGenomeDesc(),
+                        ManualBendingGenomeDesc(),
+                        AngleBendingGenomeDesc(),
+                        AutoCrawlingGenomeDesc(),
+                        ManualCrawlingGenomeDesc(),
+                        DirectMovementGenomeDesc());
+                }
+                else if constexpr (std::is_same_v<Type, DefenderGenomeDesc>)
+                {
+                    if (node.signal.mode >= DefenderMode_Count || (node.signal.mode != UInt(descriptor._mode) && !allowed))
+                    {
+                        throw std::invalid_argument("Invalid Metal genome defender mode change");
+                    }
+                    descriptor._mode = DefenderMode(node.signal.mode);
+                }
+                else if constexpr (std::is_same_v<Type, ReconnectorGenomeDesc>)
+                {
+                    applyGenomeMode(
+                        descriptor, node.signal.mode, allowed, ReconnectSolidGenomeDesc(), ReconnectFreeCellGenomeDesc(), ReconnectCreatureGenomeDesc());
+                }
+                else if constexpr (std::is_same_v<Type, MemoryGenomeDesc>)
+                {
+                    applyGenomeMode(
+                        descriptor,
+                        node.signal.mode,
+                        allowed,
+                        SignalDelayGenomeDesc(),
+                        SignalRecorderGenomeDesc(),
+                        SignalStorageGenomeDesc(),
+                        SignalIntegratorGenomeDesc());
+                }
+                else if constexpr (std::is_same_v<Type, CommunicatorGenomeDesc>)
+                {
+                    applyGenomeMode(descriptor, node.signal.mode, allowed, SenderGenomeDesc(), ReceiverGenomeDesc());
+                }
+            },
+            cell);
+    }
+
+    template <typename Rates, typename Transfer>
+    inline void transferMutationRates(Rates& descriptor, MutationRatesData& data, Transfer transfer)
+    {
+        for (UInt i = 0; i < 2; ++i)
+        {
+            auto& neurons = descriptor._neuronMutations.at(i);
+            transfer(neurons._nodeProbability, data.neurons[i][0]);
+            transfer(neurons._weightChangeSigma, data.neurons[i][1]);
+            transfer(neurons._biasChangeSigma, data.neurons[i][2]);
+            transfer(neurons._actfnChangeProbability, data.neurons[i][3]);
+            auto& connections = descriptor._connectionMutations.at(i);
+            transfer(connections._nodeProbability, data.connections[i][0]);
+            transfer(connections._valueChangeSigma, data.connections[i][1]);
+            auto& properties = descriptor._cellTypePropertiesMutations.at(i);
+            transfer(properties._nodeProbability, data.cellTypeProperties[i][0]);
+            transfer(properties._valueChangeSigma, data.cellTypeProperties[i][1]);
+            transfer(properties._enumChangeProbability, data.cellTypeProperties[i][2]);
+            auto& geometry = descriptor._geometryMutations.at(i);
+            transfer(geometry._geneProbability, data.geometry[i][0]);
+            transfer(geometry._valueChangeSigma, data.geometry[i][1]);
+            transfer(geometry._enumChangeProbability, data.geometry[i][2]);
+            auto& constructors = descriptor._constructorMutations.at(i);
+            transfer(constructors._nodeProbability, data.constructors[i][0]);
+            transfer(constructors._valueChangeSigma, data.constructors[i][1]);
+            transfer(constructors._enumChangeProbability, data.constructors[i][2]);
+            transfer(constructors._constructorToggleProbability, data.constructors[i][3]);
+        }
+        transfer(descriptor._cellTypeModeMutation._nodeProbability, data.cellTypeMode);
+        transfer(descriptor._cellTypeMutation._nodeProbability, data.cellType);
+        transfer(descriptor._customizationMutation._genomeProbability, data.customization);
+        transfer(descriptor._voidMutation._nodeProbability, data.voidCell);
+        transfer(descriptor._extendGeneMutation._geneProbability, data.structural[0]);
+        transfer(descriptor._addNodeMutation._nodeProbability, data.structural[1]);
+        transfer(descriptor._trimGeneMutation._geneProbability, data.structural[2]);
+        transfer(descriptor._deleteNodeMutation._nodeProbability, data.structural[3]);
+        transfer(descriptor._copyNodeSectionMutation._geneProbability, data.structural[4]);
+        transfer(descriptor._moveNodeSectionMutation._geneProbability, data.structural[5]);
+        transfer(descriptor._rollOutGeneMutation._geneProbability, data.structural[6]);
+        transfer(descriptor._compactGeneMutation._geneProbability, data.structural[7]);
+        transfer(descriptor._addGeneMutation._geneProbability, data.structural[8]);
+        transfer(descriptor._duplicateGeneMutation._geneProbability, data.structural[9]);
+        transfer(descriptor._deleteGeneMutation._geneProbability, data.structural[10]);
+        transfer(descriptor._swapGeneMutation._geneProbability, data.structural[11]);
+    }
+
+    inline MutationRatesData toMutationRatesData(MutationRatesDesc const& descriptor)
+    {
+        MutationRatesData result{};
+        transferMutationRates(descriptor, result, [](float value, float& target) { target = value; });
+        return result;
+    }
+
+    inline MutationRatesDesc fromMutationRatesData(MutationRatesData data)
+    {
+        MutationRatesDesc result;
+        transferMutationRates(result, data, [](float& target, float value) { target = value; });
+        return result;
+    }
+
+    inline void appendGenomeReadback(ContentDesc& description, std::span<GenomeStateData const> states,
+        std::span<GenomeNodeTemplate const> nodes, std::span<GenomeGeneData const> genes, std::span<SignalEntryData const> entries = {})
+    {
+        std::unordered_map<UInt64, std::size_t> indices;
+        for (std::size_t i = 0; i < description._genomes.size(); ++i)
+        {
+            if (!indices.emplace(description._genomes.at(i)._id, i).second)
+            {
+                throw std::invalid_argument("Duplicate ALIEN genome during Metal genome readback");
+            }
+        }
+        std::unordered_map<UInt64, GenomeStateData const*> pending;
+        for (auto const& state : states)
+        {
+            if (!isValidGenomeState(state) || !pending.emplace(state.id, &state).second)
+            {
+                throw std::invalid_argument("Duplicate Metal genome state");
+            }
+        }
+        while (!pending.empty())
+        {
+            auto previous = pending.size();
+            for (auto it = pending.begin(); it != pending.end();)
+            {
+                auto const& state = *it->second;
+                if (indices.contains(state.id))
+                {
+                    it = pending.erase(it);
+                    continue;
+                }
+                auto ancestor = indices.find(state.ancestorId);
+                if (ancestor == indices.end())
+                {
+                    ++it;
+                    continue;
+                }
+                if (state.id == 0 || state.id == BIOLOGY_NO_CONSTRUCTED_CELL
+                    || std::ranges::any_of(description._objects, [&](auto const& object) { return object._id == state.id; })
+                    || std::ranges::any_of(description._energies, [&](auto const& energy) { return energy._id == state.id; })
+                    || std::ranges::any_of(description._creatures, [&](auto const& creature) { return creature._id == state.id; }))
+                {
+                    throw std::invalid_argument("New Metal genome has a colliding or invalid ID");
+                }
+                auto genome = description._genomes.at(ancestor->second);
+                if (state.geneCount > genome._genes.size() || std::uint64_t(state.geneStart) + state.geneCount > genes.size()
+                    || (state.geneCount == 0 && !genome._genes.empty()))
+                {
+                    throw std::invalid_argument("Invalid Metal pruned genome gene table");
+                }
+                std::vector<UInt> mapping(genome._genes.size(), INVALID_INDEX);
+                std::vector<GeneDesc> retained;
+                UInt previous = 0;
+                for (UInt i = 0; i < state.geneCount; ++i)
+                {
+                    auto const& gene = genes[state.geneStart + i];
+                    auto origin = gene.ancestorGeneIndex;
+                    if (origin >= genome._genes.size() || (i != 0 && origin <= previous)
+                        || gene.genomeStart != state.geneStart || gene.genomeSize != state.geneCount || gene.geneIndex != i)
+                    {
+                        throw std::invalid_argument("Invalid Metal retained gene ancestry");
+                    }
+                    previous = origin;
+                    mapping.at(origin) = i;
+                    retained.push_back(genome._genes.at(origin));
+                }
+                genome._genes = std::move(retained);
+                genome._id = state.id;
+                genome._frontAngle = state.frontAngle;
+                genome._resistanceToInjection = state.resistanceToInjection != 0;
+                genome._applyMetaMutations = state.applyMetaMutations != 0;
+                genome._mutationRates = fromMutationRatesData(state.rates);
+                std::uint64_t count = 0;
+                for (auto& gene : genome._genes)
+                {
+                    count += gene._nodes.size();
+                }
+                if (count != state.nodeCount || std::uint64_t(state.nodeStart) + count > nodes.size())
+                {
+                    throw std::invalid_argument("Metal genome readback requires its complete node table");
+                }
+                UInt index = state.nodeStart;
+                UInt geneIndex = state.geneStart;
+                for (auto& gene : genome._genes)
+                {
+                    auto const& data = genes[geneIndex++];
+                    if (data.shape >= GENOME_SHAPE_COUNT || data.homogeneous > 1 || !std::isfinite(data.stiffness) || data.stiffness < 0
+                        || !std::isfinite(data.connectionDistance) || data.connectionDistance < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal mutated gene geometry");
+                    }
+                    gene._shape = ConstructorShape(data.shape);
+                    gene._stiffness = data.stiffness;
+                    gene._connectionDistance = data.connectionDistance;
+                    gene._homogeneousCellType = data.homogeneous != 0;
+                    for (auto& node : gene._nodes)
+                    {
+                        auto const& value = nodes[index++];
+                        if (value.color >= COLOR_COUNT || (value.flags & ~(GENOME_FIRST_NODE | GENOME_LAST_NODE | GENOME_RESTART_NODE | GENOME_HOMOGENEOUS_TYPE)) != 0
+                            || ((value.flags & GENOME_HOMOGENEOUS_TYPE) != 0) != gene._homogeneousCellType)
+                        {
+                            throw std::invalid_argument("Invalid Metal mutated node customization or restart flag");
+                        }
+                        node._color = int(value.color);
+                        node._restartConstruction = (value.flags & GENOME_RESTART_NODE) != 0;
+                        if (value.signal.type != UInt(node.getCellType()))
+                        {
+                            auto fromVoid = node.getCellType() == CellType_Void && state.rates.voidCell > 0;
+                            auto fromCellType = node.getCellType() != CellType_Void && state.rates.cellType > 0 && value.signal.type != SIGNAL_VOID_CELL;
+                            if (value.signal.type != SIGNAL_VOID_CELL && !fromVoid && !fromCellType)
+                            {
+                                throw std::invalid_argument("Unsupported Metal genome cell-type change during graph cleanup");
+                            }
+                            node._cellType = defaultGenomeCellType(value.signal.type);
+                        }
+                        applyGenomeCellMode(node._cellType, value, state.rates.cellTypeMode > 0);
+                        if (node._constructor)
+                        {
+                            auto original = UInt(std::uint16_t(node._constructor->_geneIndex));
+                            auto mapped = original < mapping.size() ? mapping.at(original) : INVALID_INDEX;
+                            auto available = (value.cell.flags & BIOLOGY_CONSTRUCTOR) != 0;
+                            if (available && (mapped == INVALID_INDEX || value.cell.constructorGeneIndex != mapped
+                                || (value.cell.constructorSeparation != 0 && !node._constructor->_separation)))
+                            {
+                                throw std::invalid_argument("Metal pruned constructor differs from its retained gene mapping");
+                            }
+                            if (available)
+                            {
+                                node._constructor->_geneIndex = int(mapped);
+                                node._constructor->_separation = value.cell.constructorSeparation != 0;
+                            }
+                            else
+                            {
+                                node._constructor.reset();
+                            }
+                        }
+                        else if ((value.cell.flags & BIOLOGY_CONSTRUCTOR) != 0)
+                        {
+                            throw std::invalid_argument("Metal graph cleanup introduced a constructor");
+                        }
+                        if (auto injector = std::get_if<InjectorGenomeDesc>(&node._cellType))
+                        {
+                            auto original = UInt(std::uint16_t(injector->_geneIndex));
+                            auto mapped = original < mapping.size() ? mapping.at(original) : INVALID_INDEX;
+                            injector->_geneIndex = mapped == INVALID_INDEX ? 0 : int(mapped);
+                        }
+                        if (state.rates.cellTypeProperties[0][0] > 0 || state.rates.cellTypeProperties[1][0] > 0)
+                        {
+                            applyGenomeCellProperties(node._cellType, value, entries);
+                        }
+                        applyNeuralNetworkData(node._neuralNetwork, value.network);
+                    }
+                }
+                indices.emplace(state.id, description._genomes.size());
+                description._genomes.push_back(std::move(genome));
+                it = pending.erase(it);
+            }
+            if (pending.size() == previous)
+            {
+                throw std::invalid_argument("New Metal genome has missing or cyclic ancestry");
+            }
+        }
+    }
+}

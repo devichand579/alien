@@ -169,6 +169,11 @@ bool VulkanContext::isRayTracingSupported() const
     return _rayTracingSupported;
 }
 
+bool VulkanContext::isGeometryShaderSupported() const
+{
+    return _geometryShaderSupported;
+}
+
 VkDeviceSize VulkanContext::getAccelerationStructureScratchAlignment() const
 {
     return _accelerationStructureScratchAlignment;
@@ -669,6 +674,19 @@ void VulkanContext::createInstance()
     }
     std::vector<char const*> extensions(glfwExtensions, glfwExtensions + numGlfwExtensions);
 
+    uint32_t numInstanceExtensions = 0;
+    checkVkResult(vkEnumerateInstanceExtensionProperties(nullptr, &numInstanceExtensions, nullptr), "vkEnumerateInstanceExtensionProperties");
+    std::vector<VkExtensionProperties> instanceExtensions(numInstanceExtensions);
+    checkVkResult(vkEnumerateInstanceExtensionProperties(nullptr, &numInstanceExtensions, instanceExtensions.data()), "vkEnumerateInstanceExtensionProperties");
+    auto portabilityEnumeration = std::ranges::any_of(instanceExtensions, [](auto const& extension)
+    {
+        return std::strcmp(extension.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0;
+    });
+    if (portabilityEnumeration)
+    {
+        extensions.emplace_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    }
+
     std::vector<char const*> layers;
     auto validationEnabled = GlobalSettings::get().isDebugMode() && isLayerAvailable(ValidationLayerName);
     if (validationEnabled) {
@@ -687,6 +705,7 @@ void VulkanContext::createInstance()
     };
     VkInstanceCreateInfo instanceInfo{
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .flags = portabilityEnumeration ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : VkInstanceCreateFlags{0},
         .pApplicationInfo = &applicationInfo,
         .enabledLayerCount = static_cast<uint32_t>(layers.size()),
         .ppEnabledLayerNames = layers.data(),
@@ -788,12 +807,13 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
     for (auto const& device : devices) {
         VkPhysicalDeviceProperties properties;
         vkGetPhysicalDeviceProperties(device, &properties);
-        VkPhysicalDeviceFeatures features;
-        vkGetPhysicalDeviceFeatures(device, &features);
+        VkPhysicalDeviceVulkan13Features features13{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 features{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &features13};
+        vkGetPhysicalDeviceFeatures2(device, &features);
         auto extensions = getDeviceExtensions(device);
         auto queueFamily = findGraphicsAndPresentQueueFamily(device, _surface);
 
-        if (properties.apiVersion < ApiVersion || !queueFamily || features.geometryShader != VK_TRUE
+        if (properties.apiVersion < ApiVersion || !queueFamily || features13.dynamicRendering != VK_TRUE || features13.synchronization2 != VK_TRUE
             || !hasExtension(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
             log(Priority::Important, std::string("Vulkan device ") + properties.deviceName + " is not suitable");
             continue;
@@ -812,7 +832,7 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
         }
     }
     if (_physicalDevice == VK_NULL_HANDLE) {
-        throw std::runtime_error("No graphics device with Vulkan 1.3 and geometry shader support found. Please update your graphics driver.");
+        throw std::runtime_error("No graphics device with Vulkan 1.3, dynamic rendering, and synchronization2 support found. Please update your graphics driver.");
     }
 
     vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
@@ -820,6 +840,7 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
     VkPhysicalDeviceFeatures features;
     vkGetPhysicalDeviceFeatures(_physicalDevice, &features);
     _largePointsSupported = features.largePoints == VK_TRUE;
+    _geometryShaderSupported = features.geometryShader == VK_TRUE;
 
     auto extensions = getDeviceExtensions(_physicalDevice);
     auto sameGpuAsEngine = preferredGpu.has_value() && getDeviceUuid(_physicalDevice) == *preferredGpu;
@@ -835,14 +856,19 @@ void VulkanContext::selectPhysicalDevice(std::optional<GpuUuid> const& preferred
 
     log(Priority::Important, std::string("Vulkan device ") + _properties.deviceName + " selected");
     if (!sameGpuAsEngine) {
-        log(Priority::Important, "the Vulkan device differs from the CUDA device, rendering data takes the detour over host memory");
+        log(Priority::Important, "the Vulkan device does not share memory with the simulation engine, rendering data transfers through host memory");
     }
     log(Priority::Important, std::string("hardware ray tracing is ") + (_rayTracingSupported ? "available" : "not available"));
+    log(Priority::Important, std::string("geometry shaders use ") + (_geometryShaderSupported ? "native support" : "vertex-stage expansion"));
 }
 
 void VulkanContext::createDevice()
 {
     std::vector<char const*> extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (hasExtension(getDeviceExtensions(_physicalDevice), "VK_KHR_portability_subset"))
+    {
+        extensions.emplace_back("VK_KHR_portability_subset");
+    }
     if (_memorySharingSupported) {
         extensions.emplace_back(ExternalMemoryExtensionName);
     }
@@ -878,7 +904,7 @@ void VulkanContext::createDevice()
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
         .pNext = &features13,
     };
-    features.features.geometryShader = VK_TRUE;
+    features.features.geometryShader = _geometryShaderSupported ? VK_TRUE : VK_FALSE;
     features.features.largePoints = _largePointsSupported ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo deviceInfo{

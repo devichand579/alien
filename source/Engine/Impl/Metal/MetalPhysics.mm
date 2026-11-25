@@ -1,0 +1,5606 @@
+#include "MetalPhysics.h"
+#include "MetalBiologyValidation.h"
+#include "MetalGenomeValidation.h"
+#include "MetalNeuralValidation.h"
+#include "MetalSignalCellValidation.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+#include "MetalBudgetMath.h"
+#include "MetalKernelSource.h"
+#include "MetalMuscleValidation.h"
+#include "MetalRandom.h"
+#include "MetalSensorValidation.h"
+
+namespace AlienMetal
+{
+    namespace
+    {
+        std::runtime_error metalError(std::string const& operation, NSError* error)
+        {
+            return std::runtime_error(operation + ": " + (error != nil ? error.localizedDescription.UTF8String : "Metal returned no result"));
+        }
+
+        bool isFinite(Float2 value)
+        {
+            return std::isfinite(value.x) && std::isfinite(value.y);
+        }
+
+        std::pair<std::vector<FrictionPair>, std::vector<IndexRange>>
+        makeFrictionBatches(std::span<Particle const> source, std::span<Connection const> sourceConnections, bool enabled)
+        {
+            std::vector<FrictionPair> pairs;
+            std::vector<IndexRange> batches;
+            if (enabled)
+            {
+                std::vector<std::vector<UInt>> usedColors(source.size());
+                std::vector<std::vector<FrictionPair>> pairsByColor;
+                for (std::size_t i = 0; i < source.size(); ++i)
+                {
+                    auto const& particle = source[i];
+                    for (UInt j = 0; j < particle.connectionCount; ++j)
+                    {
+                        auto other = sourceConnections[particle.connectionStart + j].particleIndex;
+                        if (i == other)
+                        {
+                            continue;
+                        }
+                        UInt color = 0;
+                        while (std::ranges::find(usedColors.at(i), color) != usedColors.at(i).end()
+                               || std::ranges::find(usedColors.at(other), color) != usedColors.at(other).end())
+                        {
+                            ++color;
+                        }
+                        if (color == pairsByColor.size())
+                        {
+                            pairsByColor.emplace_back();
+                        }
+                        pairsByColor.at(color).push_back({UInt(i), other});
+                        usedColors.at(i).push_back(color);
+                        usedColors.at(other).push_back(color);
+                    }
+                }
+                for (auto const& batch : pairsByColor)
+                {
+                    batches.push_back({UInt(pairs.size()), UInt(batch.size())});
+                    pairs.insert(pairs.end(), batch.begin(), batch.end());
+                }
+            }
+            return {std::move(pairs), std::move(batches)};
+        }
+
+        Parameters makeParameters(PhysicsSettings const& settings)
+        {
+            auto cells = std::uint64_t(settings.worldWidth) * settings.worldHeight;
+            if (settings.worldWidth == 0 || settings.worldHeight == 0 || cells > std::numeric_limits<UInt>::max() || settings.worldWidth > (1u << 24)
+                || settings.worldHeight > (1u << 24))
+            {
+                throw std::invalid_argument("Metal world dimensions must be positive, exactly representable integers with at most UINT32_MAX cells");
+            }
+            if (!std::isfinite(settings.timestepSize) || settings.timestepSize <= 0 || !isFinite(settings.externalAcceleration)
+                || !std::isfinite(settings.neighborRadius) || settings.neighborRadius < 0
+                || settings.neighborRadius > float(std::min(settings.worldWidth, settings.worldHeight)) / 4.0f)
+            {
+                throw std::invalid_argument("Invalid Metal physics settings");
+            }
+            if (!std::isfinite(settings.smoothingLength) || settings.smoothingLength < 1.0e-4f
+                || settings.smoothingLength > float(std::max(settings.worldWidth, settings.worldHeight)) || !std::isfinite(settings.pressureStrength)
+                || settings.pressureStrength < 0 || !std::isfinite(settings.viscosityStrength) || settings.viscosityStrength < 0
+                || !std::isfinite(settings.minObjectDistance) || settings.minObjectDistance < 0 || !std::isfinite(settings.maxAcceleration)
+                || settings.maxAcceleration < 0 || !std::isfinite(settings.maxVelocity) || settings.maxVelocity < 0 || !std::isfinite(settings.friction)
+                || settings.friction < 0 || settings.friction > 1 || !std::isfinite(settings.innerFriction) || settings.innerFriction < 0
+                || settings.innerFriction > 1)
+            {
+                throw std::invalid_argument("Invalid Metal fluid settings");
+            }
+            if (!std::isfinite(settings.forceDecayProbability) || settings.forceDecayProbability < 0 || settings.forceDecayProbability > 1)
+            {
+                throw std::invalid_argument("Invalid Metal force decay probability");
+            }
+            if (!std::isfinite(settings.fusionVelocity) || settings.fusionVelocity < 0)
+            {
+                throw std::invalid_argument("Invalid Metal fusion velocity");
+            }
+            if (!std::isfinite(settings.rigidity) || settings.rigidity < 0 || settings.rigidity > 1)
+            {
+                throw std::invalid_argument("Invalid Metal rigidity");
+            }
+            for (auto limit : settings.maxForce)
+            {
+                if (!std::isfinite(limit) || limit < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal maximum force");
+                }
+            }
+            for (auto limit : settings.maxBindingDistance)
+            {
+                if (!std::isfinite(limit) || limit < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal maximum binding distance");
+                }
+            }
+            for (auto absorption : settings.radiationAbsorption)
+            {
+                if (!std::isfinite(absorption) || absorption < 0 || absorption > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal radiation absorption");
+                }
+            }
+            for (UInt color = 0; color < COLOR_COUNT; ++color)
+            {
+                auto radius = settings.detonatorRadius.at(color);
+                auto probability = settings.detonatorChainProbability.at(color);
+                if (!std::isfinite(radius) || radius < 0 || radius > float(std::numeric_limits<Int>::max() / 32) || !std::isfinite(probability)
+                    || probability < 0 || probability > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal detonator radius or chain probability");
+                }
+                auto reconnectorRadius = settings.reconnectorRadius.at(color);
+                if (!std::isfinite(reconnectorRadius) || reconnectorRadius < 0 || reconnectorRadius > float(std::numeric_limits<Int>::max() / 4)
+                    || !std::isfinite(settings.attackerRadius.at(color)) || settings.attackerRadius.at(color) < 0
+                    || settings.attackerRadius.at(color) > float(std::numeric_limits<Int>::max() / 4))
+                {
+                    throw std::invalid_argument("Invalid Metal reconnector query radius");
+                }
+            }
+            if (!std::isfinite(settings.energySplitProbability) || settings.energySplitProbability < 0 || settings.energySplitProbability > 1
+                || !std::isfinite(settings.radiationVelocityPerturbation) || settings.radiationVelocityPerturbation < 0)
+            {
+                throw std::invalid_argument("Invalid Metal energy splitting settings");
+            }
+            for (auto threshold : settings.particleSplitEnergy)
+            {
+                if (!std::isfinite(threshold) || threshold < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal particle split threshold");
+                }
+            }
+            for (auto const& values :
+                 {settings.muscleEnergyCost, settings.muscleMovementAcceleration, settings.muscleCrawlingAcceleration, settings.muscleBendingAcceleration})
+            {
+                for (auto value : values)
+                {
+                    if (!std::isfinite(value) || value < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal muscle acceleration or energy cost");
+                    }
+                }
+            }
+            for (auto probability : settings.cellDeathProbability)
+            {
+                if (!std::isfinite(probability) || probability < 0 || probability > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal cell death probability");
+                }
+            }
+            Parameters result{
+                {float(settings.worldWidth), float(settings.worldHeight)},
+                settings.externalAcceleration,
+                settings.timestepSize,
+                settings.neighborRadius,
+                0,
+                settings.worldWidth,
+                settings.worldHeight,
+                UInt(cells),
+                0,
+                0,
+                settings.smoothingLength,
+                settings.pressureStrength,
+                settings.viscosityStrength,
+                settings.minObjectDistance,
+                settings.maxAcceleration,
+                settings.maxVelocity,
+                settings.friction,
+                settings.innerFriction,
+                0,
+                0,
+                {},
+                0,
+                0,
+                settings.enableFluidForces ? 1u : 0u,
+                settings.enableBondBreaking ? 1u : 0u,
+                {},
+                settings.forceDecayProbability,
+                0,
+                settings.fusionVelocity,
+                0,
+                settings.rigidity,
+                0,
+                {}};
+            std::ranges::copy(settings.maxBindingDistance, result.maxBindingDistance);
+            std::ranges::copy(settings.maxForce, result.maxForce);
+            std::ranges::copy(settings.radiationAbsorption, result.radiationAbsorption);
+            return result;
+        }
+
+        void validateColorTransitions(std::span<ColorTransition const> transitions)
+        {
+            for (auto const& transition : transitions)
+            {
+                if (transition.targetColor >= COLOR_COUNT)
+                {
+                    throw std::invalid_argument("Invalid Metal color transition target");
+                }
+            }
+        }
+
+        AgingParameters makeAgingParameters(PhysicsSettings const& settings, Parameters const& physics)
+        {
+            validateColorTransitions(settings.colorTransitions);
+            AgingParameters result{physics, {}, settings.enableColorTransitions ? 1u : 0u, settings.enableCellStates ? 1u : 0u};
+            std::ranges::copy(settings.colorTransitions, result.colorTransitions);
+            return result;
+        }
+
+        std::vector<Layer> makeLayers(std::span<LayerSettings const> settings)
+        {
+            if (settings.size() >= INVALID_INDEX)
+            {
+                throw std::length_error("Too many Metal parameter layers");
+            }
+            std::vector<Layer> result;
+            for (auto const& layer : settings)
+            {
+                validateColorTransitions(layer.colorTransitions);
+                for (auto value : layer.attackerEnergyCost)
+                {
+                    if (!std::isfinite(value) || value < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal layer attacker energy cost");
+                    }
+                }
+                for (auto const& row : layer.foodChain)
+                {
+                    for (auto value : row)
+                    {
+                        if (!std::isfinite(value) || value < 0)
+                        {
+                            throw std::invalid_argument("Invalid Metal layer food chain");
+                        }
+                    }
+                }
+                if (!std::isfinite(layer.attackerSizeProtection) || layer.attackerSizeProtection < 0 || layer.attackerSizeProtection > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal layer attacker size protection");
+                }
+                for (auto probability : layer.cellDeathProbability)
+                {
+                    if (!std::isfinite(probability) || probability < 0 || probability > 1)
+                    {
+                        throw std::invalid_argument("Invalid Metal layer cell death probability");
+                    }
+                }
+                for (auto minimum : layer.minCellEnergy)
+                {
+                    if (!std::isfinite(minimum) || minimum < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal layer minimum cell energy");
+                    }
+                }
+                for (auto strength : layer.radiationStrength)
+                {
+                    if (!std::isfinite(strength) || strength < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal layer radiation strength");
+                    }
+                }
+                for (auto absorption : layer.radiationAbsorption)
+                {
+                    if (!std::isfinite(absorption) || absorption < 0 || absorption > 1)
+                    {
+                        throw std::invalid_argument("Invalid Metal layer radiation absorption");
+                    }
+                }
+                for (auto limit : layer.maxForce)
+                {
+                    if (!std::isfinite(limit) || limit < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal layer maximum force");
+                    }
+                }
+                if (!isFinite(layer.position) || !isFinite(layer.velocity) || !isFinite(layer.coreRect) || layer.coreRect.x < 0 || layer.coreRect.y < 0
+                    || !std::isfinite(layer.coreRadius) || layer.coreRadius < 0 || !std::isfinite(layer.fadeoutRadius) || layer.fadeoutRadius < 0
+                    || !std::isfinite(layer.opacity) || layer.opacity < 0 || layer.opacity > 1 || layer.shape > RECTANGULAR_LAYER
+                    || layer.forceField > PERLIN_FORCE_FIELD || !std::isfinite(layer.forceStrength) || !std::isfinite(layer.forceAngle)
+                    || !std::isfinite(layer.noiseSpatialSize) || !std::isfinite(layer.noiseTemporalSize) || !std::isfinite(layer.friction) || layer.friction < 0
+                    || layer.friction > 1 || !std::isfinite(layer.fusionVelocity) || layer.fusionVelocity < 0 || !std::isfinite(layer.rigidity)
+                    || layer.rigidity < 0 || layer.rigidity > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal parameter layer");
+                }
+                result.push_back(
+                    {layer.position,
+                     layer.velocity,
+                     layer.coreRect,
+                     layer.coreRadius,
+                     layer.fadeoutRadius,
+                     layer.opacity,
+                     layer.shape,
+                     layer.forceField,
+                     (layer.forceFieldEnabled ? UInt(FORCE_FIELD_ENABLED) : 0u) | (layer.frictionEnabled ? UInt(LAYER_FRICTION_ENABLED) : 0u)
+                         | (layer.maxForceEnabled ? UInt(LAYER_MAX_FORCE_ENABLED) : 0u)
+                         | (layer.fusionVelocityEnabled ? UInt(LAYER_FUSION_VELOCITY_ENABLED) : 0u)
+                         | (layer.rigidityEnabled ? UInt(LAYER_RIGIDITY_ENABLED) : 0u)
+                         | (layer.radiationAbsorptionEnabled ? UInt(LAYER_ABSORPTION_ENABLED) : 0u)
+                         | (layer.radiationEnabled ? UInt(LAYER_RADIATION_ENABLED) : 0u) | (layer.disableRadiationSources ? UInt(LAYER_DISABLE_SOURCES) : 0u)
+                         | (layer.colorTransitionsEnabled ? UInt(LAYER_COLOR_TRANSITION_ENABLED) : 0u)
+                         | (layer.minCellEnergyEnabled ? UInt(LAYER_MIN_CELL_ENERGY_ENABLED) : 0u)
+                         | (layer.cellDeathProbabilityEnabled ? UInt(LAYER_CELL_DEATH_PROBABILITY_ENABLED) : 0u)
+                         | (layer.attackerEnergyCostEnabled ? UInt(LAYER_ATTACKER_COST_ENABLED) : 0u)
+                         | (layer.foodChainEnabled ? UInt(LAYER_FOOD_CHAIN_ENABLED) : 0u)
+                         | (layer.attackerSizeProtectionEnabled ? UInt(LAYER_SIZE_PROTECTION_ENABLED) : 0u),
+                     layer.forceStrength,
+                     layer.forceAngle,
+                     layer.noiseSpatialSize,
+                     layer.noiseTemporalSize,
+                     layer.friction,
+                     layer.clockwise ? 1u : 0u,
+                     {},
+                     layer.fusionVelocity,
+                     layer.rigidity,
+                     {},
+                     {},
+                     {},
+                     {},
+                     {},
+                     {},
+                     layer.attackerSizeProtection,
+                     0,
+                     {}});
+                std::ranges::copy(layer.maxForce, result.back().maxForce);
+                std::ranges::copy(layer.radiationAbsorption, result.back().radiationAbsorption);
+                std::ranges::copy(layer.radiationStrength, result.back().radiationStrength);
+                std::ranges::copy(layer.colorTransitions, result.back().colorTransitions);
+                std::ranges::copy(layer.minCellEnergy, result.back().minCellEnergy);
+                std::ranges::copy(layer.cellDeathProbability, result.back().cellDeathProbability);
+                std::ranges::copy(layer.attackerEnergyCost, result.back().attackerEnergyCost);
+                for (UInt color = 0; color < COLOR_COUNT; ++color)
+                {
+                    std::ranges::copy(layer.foodChain.at(color), result.back().foodChain + color * COLOR_COUNT);
+                }
+            }
+            return result;
+        }
+
+        std::vector<RadiationSource> makeSources(std::span<SourceSettings const> settings)
+        {
+            if (settings.size() > SOURCE_LIMIT)
+            {
+                throw std::invalid_argument("Too many Metal radiation sources");
+            }
+            std::vector<RadiationSource> result;
+            for (auto const& source : settings)
+            {
+                if (!isFinite(source.position) || !isFinite(source.velocity) || !isFinite(source.rect) || source.rect.x < 0 || source.rect.y < 0
+                    || !std::isfinite(source.radius) || source.radius < 0 || !std::isfinite(source.relativeStrength) || source.relativeStrength < 0
+                    || !std::isfinite(source.angle) || source.shape > RECTANGULAR_SOURCE)
+                {
+                    throw std::invalid_argument("Invalid Metal radiation source");
+                }
+                result.push_back(
+                    {source.position,
+                     source.velocity,
+                     source.rect,
+                     source.radius,
+                     source.relativeStrength,
+                     source.angle,
+                     source.shape,
+                     source.angleEnabled ? 1u : 0u,
+                     0});
+            }
+            return result;
+        }
+
+        UInt makeSourceBirthCapacity(PhysicsSettings const& settings)
+        {
+            float totalInflow = 0;
+            for (auto rate : settings.externalEnergyInflowForSources)
+            {
+                if (!std::isfinite(rate) || rate < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal source inflow rate");
+                }
+                totalInflow += rate;
+            }
+            UInt result = 0;
+            for (auto const& source : settings.sources)
+            {
+                for (auto rate : settings.externalEnergyInflowForSources)
+                {
+                    auto requested = rate * source.relativeStrength;
+                    if (!std::isfinite(requested))
+                    {
+                        throw std::invalid_argument("Metal source inflow request must be finite");
+                    }
+                    if (totalInflow >= 1.0e-4f && requested >= 1.0e-4f)
+                    {
+                        result += UInt(std::clamp(std::ceil(double(requested) / 10.0), 1.0, 1000.0));
+                    }
+                }
+            }
+            return result;
+        }
+
+        BudgetParameters makeBudgetParameters(PhysicsSettings const& settings)
+        {
+            if (!std::isfinite(settings.externalEnergy) || settings.externalEnergy < 0 || !std::isfinite(settings.externalEnergyBackflowLimit)
+                || settings.externalEnergyBackflowLimit < 0)
+            {
+                throw std::invalid_argument("Invalid Metal external-energy pool or backflow limit");
+            }
+            for (auto factor : settings.externalEnergyBackflowFactor)
+            {
+                if (!std::isfinite(factor) || factor < 0 || factor > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal external-energy backflow factor");
+                }
+            }
+            BudgetParameters result{{}, settings.externalEnergyBackflowLimit, 0};
+            std::ranges::copy(settings.externalEnergyBackflowFactor, result.backflowFactor);
+            return result;
+        }
+
+        RadiationParameters makeRadiationParameters(PhysicsSettings const& settings, Parameters const& physics)
+        {
+            if (!std::isfinite(settings.radiationProbability) || settings.radiationProbability < 0 || settings.radiationProbability > 1
+                || !std::isfinite(settings.radiationVelocityMultiplier) || settings.radiationVelocityMultiplier < 0)
+            {
+                throw std::invalid_argument("Invalid Metal radiation settings");
+            }
+            for (UInt color = 0; color < COLOR_COUNT; ++color)
+            {
+                for (auto value :
+                     {settings.radiationType1Strength.at(color), settings.radiationType2Strength.at(color), settings.radiationType2Threshold.at(color)})
+                {
+                    if (!std::isfinite(value) || value < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal radiation energy parameter");
+                    }
+                }
+            }
+            RadiationParameters result{
+                physics,
+                0,
+                settings.randomSeed,
+                settings.radiationProbability,
+                settings.radiationVelocityMultiplier,
+                settings.radiationVelocityPerturbation,
+                0,
+                {},
+                {},
+                {},
+                {},
+                0,
+                0};
+            std::ranges::copy(settings.radiationType1Strength, result.type1Strength);
+            std::ranges::copy(settings.radiationType1MinimumAge, result.type1MinimumAge);
+            std::ranges::copy(settings.radiationType2Strength, result.type2Strength);
+            std::ranges::copy(settings.radiationType2Threshold, result.type2Threshold);
+            return result;
+        }
+    }
+
+    struct RuntimeSettings
+    {
+        PhysicsSettings configuration;
+        Parameters parameters;
+        RadiationParameters radiationParameters{};
+        AgingParameters agingParameters{};
+        BudgetParameters budgetParameters{};
+        bool enableBackflow;
+        UInt sourceBirthCapacity;
+        std::array<float, COLOR_COUNT> sourceInflowRates;
+        bool enableEnergyTransformation;
+        std::array<float, COLOR_COUNT> normalCellEnergy;
+        bool enableAngularForces;
+        bool enableFluidForces;
+        bool enableBondBreaking;
+        bool enableForceDecay;
+        bool enableFusion;
+        bool enableRigidity;
+        bool enableEnergyMerging;
+        bool enableEnergyAbsorption;
+        bool enableEnergySplitting;
+        bool enableRadiation;
+        bool enableCellAging;
+        bool enableCellStates;
+        bool enableCellEnergyFlow;
+        bool enableDigestorConversion;
+        bool enableNeuralSignals;
+        bool enableCellEvents;
+        bool enableSignalCellFunctions;
+        bool enableDepots;
+        bool enableCommunication;
+        bool enableSensors;
+        bool enableAttackers;
+        bool enableInjectors;
+        bool enableMuscles;
+        bool enableVoids;
+        bool enableDetonators;
+        bool enableReconnectors;
+        bool enableConstructorPreparation;
+        bool enableSameCreatureConstruction;
+        bool enableOffspringConstruction;
+        bool enableGenomeMutation;
+        bool collectStatistics;
+        bool genomeMetaMutationsActive;
+        float newLineageThreshold;
+        std::array<UInt, COLOR_COUNT> customizationTransitions;
+        std::array<float, COLOR_COUNT> constructorConnectingDistance;
+        bool enableInstantCellRemoval;
+        bool forceCellFunctionExecution;
+        float energySplitProbability;
+        float radiationVelocityPerturbation;
+        std::array<float, COLOR_COUNT> particleSplitEnergy;
+        ConstructorParameters constructorParameters{};
+        ReconnectorParameters reconnectorParameters{};
+        DetonatorParameters detonatorParameters{};
+        CellDecayParameters cellDecayParameters{};
+        MuscleParameters muscleParameters{};
+        InjectorParameters injectorParameters{};
+        AttackerParameters attackerParameters{};
+        SensorParameters sensorParameters{};
+        CellFunctionParameters cellFunctionParameters{};
+        EnergyFlowParameters energyFlowParameters{};
+        UInt sourceCount = 0;
+        std::vector<Layer> sourceLayers;
+        std::vector<RadiationSource> sourceSettings;
+
+        explicit RuntimeSettings(PhysicsSettings const& settings)
+            : configuration(settings)
+            , parameters(makeParameters(settings))
+            , radiationParameters(makeRadiationParameters(settings, parameters))
+            , agingParameters(makeAgingParameters(settings, parameters))
+            , budgetParameters(makeBudgetParameters(settings))
+            , enableBackflow(std::ranges::any_of(settings.externalEnergyBackflowFactor, [](float factor) { return factor > 0; }))
+            , sourceBirthCapacity(makeSourceBirthCapacity(settings))
+            , sourceInflowRates(settings.externalEnergyInflowForSources)
+            , enableEnergyTransformation(settings.enableEnergyTransformation)
+            , normalCellEnergy(settings.normalCellEnergy)
+            , enableAngularForces(settings.enableAngularForces)
+            , enableFluidForces(settings.enableFluidForces)
+            , enableBondBreaking(settings.enableBondBreaking)
+            , enableForceDecay(settings.enableForceDecay && settings.enableFluidForces)
+            , enableFusion(settings.enableFusion)
+            , enableRigidity(settings.rigidity != 0 || std::ranges::any_of(settings.layers, [](auto const& layer) { return layer.rigidity != 0; }))
+            , enableEnergyMerging(settings.enableEnergyMerging)
+            , enableEnergyAbsorption(settings.enableEnergyAbsorption)
+            , enableEnergySplitting(settings.enableEnergySplitting)
+            , enableRadiation(settings.enableRadiation)
+            , enableCellAging(settings.enableCellAging)
+            , enableCellStates(settings.enableCellStates)
+            , enableCellEnergyFlow(settings.enableCellEnergyFlow)
+            , enableDigestorConversion(settings.enableDigestorConversion)
+            , enableNeuralSignals(settings.enableNeuralSignals)
+            , enableCellEvents(settings.enableCellEvents)
+            , enableSignalCellFunctions(settings.enableSignalCellFunctions)
+            , enableDepots(settings.enableDepots)
+            , enableCommunication(settings.enableCommunication)
+            , enableSensors(settings.enableSensors)
+            , enableAttackers(settings.enableAttackers)
+            , enableInjectors(settings.enableInjectors)
+            , enableMuscles(settings.enableMuscles)
+            , enableVoids(settings.enableVoids)
+            , enableDetonators(settings.enableDetonators)
+            , enableReconnectors(settings.enableReconnectors)
+            , enableConstructorPreparation(
+                  settings.enableConstructorPreparation || settings.enableSameCreatureConstruction || settings.enableOffspringConstruction
+                  || settings.enableGenomeMutation)
+            , enableSameCreatureConstruction(settings.enableSameCreatureConstruction || settings.enableOffspringConstruction || settings.enableGenomeMutation)
+            , enableOffspringConstruction(settings.enableOffspringConstruction || settings.enableGenomeMutation)
+            , enableGenomeMutation(settings.enableGenomeMutation)
+            , collectStatistics(settings.collectStatistics)
+            , genomeMetaMutationsActive(settings.genomeMetaMutationsActive)
+            , newLineageThreshold(settings.newLineageThreshold)
+            , customizationTransitions(settings.customizationTransitions)
+            , constructorConnectingDistance(settings.constructorConnectingDistance)
+            , enableInstantCellRemoval(
+                  settings.enableInstantCellRemoval || settings.enableVoids || settings.enableCellDecay || settings.enableSameCreatureConstruction
+                  || settings.enableOffspringConstruction || settings.enableGenomeMutation)
+            , forceCellFunctionExecution(settings.forceCellFunctionExecution)
+            , energySplitProbability(settings.energySplitProbability)
+            , radiationVelocityPerturbation(settings.radiationVelocityPerturbation)
+            , particleSplitEnergy(settings.particleSplitEnergy)
+        {
+            for (auto mask : customizationTransitions)
+            {
+                if ((mask & ~1023u) != 0)
+                {
+                    throw std::invalid_argument("Invalid Metal customization transition mask");
+                }
+            }
+            std::ranges::copy(settings.normalCellEnergy, constructorParameters.normalEnergy);
+            std::ranges::copy(settings.constructorInflowRates, constructorParameters.inflowRates);
+            std::ranges::copy(settings.constructorInflowThresholds, constructorParameters.inflowThresholds);
+            std::ranges::copy(settings.constructorInflowOnlyFirstOffspring, constructorParameters.onlyFirstOffspring);
+            constructorParameters.preview = settings.previewConstructorPreparation ? 1u : 0u;
+            constructorParameters.constructionEnabled =
+                enableGenomeMutation ? 6u : (enableOffspringConstruction ? 2u : (enableSameCreatureConstruction ? 1u : 0u));
+            std::ranges::copy(settings.detonatorRadius, detonatorParameters.radius);
+            std::ranges::copy(settings.reconnectorRadius, reconnectorParameters.radius);
+            std::ranges::copy(settings.attackerRadius, reconnectorParameters.blockerRadius);
+            std::ranges::copy(settings.detonatorChainProbability, detonatorParameters.chainProbability);
+            std::ranges::copy(settings.minCellEnergy, cellDecayParameters.minEnergy);
+            std::ranges::copy(settings.cellDeathProbability, cellDecayParameters.deathProbability);
+            std::ranges::copy(settings.maxCellAge, cellDecayParameters.maxCellAge);
+            std::ranges::copy(settings.maxFreeCellAge, cellDecayParameters.maxFreeCellAge);
+            cellDecayParameters.flags =
+                (settings.enableCellDecay ? UInt(GENERAL_CELL_DECAY) : 0u) | (settings.previewCellDecay ? UInt(PREVIEW_CELL_DECAY) : 0u);
+            std::ranges::copy(settings.minCellEnergy, energyFlowParameters.minCellEnergy);
+            std::ranges::copy(settings.normalCellEnergy, energyFlowParameters.normalCellEnergy);
+            std::ranges::copy(settings.maxRawEnergyConductivity, energyFlowParameters.maxRawEnergyConductivity);
+            std::ranges::copy(settings.normalCellEnergy, cellFunctionParameters.normalCellEnergy);
+            std::ranges::copy(settings.maxRawEnergyConversion, cellFunctionParameters.maxRawEnergyConversion);
+            std::ranges::copy(settings.sensorRadius, sensorParameters.radius);
+            std::ranges::copy(settings.muscleMovementAcceleration, muscleParameters.movementAcceleration);
+            std::ranges::copy(settings.muscleCrawlingAcceleration, muscleParameters.crawlingAcceleration);
+            std::ranges::copy(settings.muscleBendingAcceleration, muscleParameters.bendingAcceleration);
+            std::ranges::copy(settings.muscleEnergyCost, muscleParameters.energyCost);
+            std::ranges::copy(settings.attackerRadius, attackerParameters.radius);
+            std::ranges::copy(settings.attackerEnergyCost, attackerParameters.energyCost);
+            std::ranges::copy(settings.minCellEnergy, attackerParameters.minEnergy);
+            std::ranges::copy(settings.attackerLineageProtection, attackerParameters.lineageProtection);
+            std::ranges::copy(settings.defenderStrength, attackerParameters.defenderStrength);
+            std::ranges::copy(settings.injectorRadius, injectorParameters.functions.radius);
+            std::ranges::copy(settings.injectorEnergyCost, injectorParameters.functions.energyCost);
+            std::ranges::copy(settings.minCellEnergy, injectorParameters.functions.minEnergy);
+            std::ranges::copy(settings.defenderInjectorStrength, injectorParameters.functions.defenderStrength);
+            injectorParameters.functions.radiationVelocityMultiplier = settings.radiationVelocityMultiplier;
+            injectorParameters.functions.radiationVelocityPerturbation = settings.radiationVelocityPerturbation;
+            injectorParameters.functions.backflowEnabled = enableBackflow ? 1u : 0u;
+            attackerParameters.strength = settings.attackerStrength;
+            attackerParameters.sizeProtection = settings.attackerSizeProtection;
+            attackerParameters.radiationVelocityMultiplier = settings.radiationVelocityMultiplier;
+            attackerParameters.radiationVelocityPerturbation = settings.radiationVelocityPerturbation;
+            attackerParameters.backflowEnabled = enableBackflow ? 1u : 0u;
+            if (!std::isfinite(settings.attackerStrength) || settings.attackerStrength < 0 || !std::isfinite(settings.attackerSizeProtection)
+                || settings.attackerSizeProtection < 0 || settings.attackerSizeProtection > 1)
+            {
+                throw std::invalid_argument("Invalid Metal attacker strength or size protection");
+            }
+            for (UInt color = 0; color < COLOR_COUNT; ++color)
+            {
+                if (!std::isfinite(constructorConnectingDistance.at(color)) || constructorConnectingDistance.at(color) < 0
+                    || constructorConnectingDistance.at(color) > float(std::numeric_limits<Int>::max() / 4))
+                {
+                    throw std::invalid_argument("Invalid Metal constructor connection query radius");
+                }
+                if (!std::isfinite(settings.constructorInflowRates.at(color)) || settings.constructorInflowRates.at(color) < 0
+                    || !std::isfinite(settings.constructorInflowThresholds.at(color)) || settings.constructorInflowThresholds.at(color) < 0
+                    || settings.constructorInflowOnlyFirstOffspring.at(color) > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal constructor inflow settings");
+                }
+                if (!std::isfinite(settings.attackerRadius.at(color)) || settings.attackerRadius.at(color) < 0
+                    || !std::isfinite(settings.attackerEnergyCost.at(color)) || settings.attackerEnergyCost.at(color) < 0
+                    || !std::isfinite(settings.attackerLineageProtection.at(color)) || settings.attackerLineageProtection.at(color) < 0
+                    || settings.attackerLineageProtection.at(color) > 1 || !std::isfinite(settings.defenderStrength.at(color))
+                    || settings.defenderStrength.at(color) < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal per-color attacker settings");
+                }
+                if (!std::isfinite(settings.injectorRadius.at(color)) || settings.injectorRadius.at(color) < 0
+                    || !std::isfinite(settings.injectorEnergyCost.at(color)) || settings.injectorEnergyCost.at(color) < 0
+                    || !std::isfinite(settings.defenderInjectorStrength.at(color)) || settings.defenderInjectorStrength.at(color) < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal per-color injector settings");
+                }
+                for (auto value : settings.attackerFoodChain.at(color))
+                {
+                    if (!std::isfinite(value) || value < 0)
+                    {
+                        throw std::invalid_argument("Invalid Metal attacker food chain");
+                    }
+                }
+                std::ranges::copy(settings.attackerFoodChain.at(color), attackerParameters.foodChain + color * COLOR_COUNT);
+            }
+            for (auto radius : settings.sensorRadius)
+            {
+                if (!std::isfinite(radius) || radius < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal sensor radius");
+                }
+            }
+            for (UInt color = 0; color < COLOR_COUNT; ++color)
+            {
+                if (!std::isfinite(settings.minCellEnergy.at(color)) || settings.minCellEnergy.at(color) < 0
+                    || !std::isfinite(settings.maxRawEnergyConductivity.at(color)) || settings.maxRawEnergyConductivity.at(color) < 0
+                    || !std::isfinite(settings.maxRawEnergyConversion.at(color)) || settings.maxRawEnergyConversion.at(color) < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal cell energy flow settings");
+                }
+            }
+            sourceLayers = makeLayers(settings.layers);
+            sourceSettings = makeSources(settings.sources);
+            for (auto threshold : normalCellEnergy)
+            {
+                if (!std::isfinite(threshold) || threshold < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal particle transformation threshold");
+                }
+            }
+            sourceCount = UInt(sourceSettings.size());
+            radiationParameters.sourceCount = sourceCount;
+            radiationParameters.backflowEnabled = enableBackflow ? 1u : 0u;
+            parameters.layerCount = UInt(sourceLayers.size());
+        }
+    };
+
+    struct MetalPhysics::Impl : RuntimeSettings
+    {
+        struct ScanLevel
+        {
+            UInt count;
+            id<MTLBuffer> offsets;
+            id<MTLBuffer> sums;
+        };
+
+        UInt objectCapacity = 0;
+        std::unordered_map<UInt, LineageEventTotals> lineageEventTotals;
+        std::array<UInt, 16> constructorBirthCounts{};
+        UInt constructorBirthError = 0;
+        id<MTLBuffer> constructorBirthResult;
+        id<MTLComputePipelineState> constructSameCreatureCellsPipeline;
+        id<MTLComputePipelineState> initializeConstructorBirthStatePipeline;
+        id<MTLBuffer> constructorGenes;
+        id<MTLBuffer> constructorNodes;
+        id<MTLBuffer> genomeStates;
+        UInt genomeCount = 0;
+        UInt nextLineageId = 1;
+        id<MTLBuffer> genomeAllocationResult;
+        id<MTLComputePipelineState> mutateConstructorGenomesPipeline;
+        id<MTLBuffer> genomeGenes;
+        id<MTLBuffer> genomeNodes;
+        id<MTLBuffer> genomeEntries;
+        UInt genomeGeneCount = 0;
+        UInt genomeNodeCount = 0;
+        UInt genomeEntryCount = 0;
+        id<MTLBuffer> constructorCompleted;
+        id<MTLBuffer> constructorRemaining;
+        id<MTLBuffer> constructorRequests;
+        id<MTLComputePipelineState> resetConstructorPreparationPipeline;
+        id<MTLComputePipelineState> prepareConstructorsPipeline;
+        id<MTLComputePipelineState> countConstructorBirthMemoryPipeline;
+        id<MTLComputePipelineState> provideConstructorInflowPipeline;
+        bool uploadedDetonators = false;
+        bool uploadedReconnectors = false;
+        id<MTLBuffer> reconnectorTargets;
+        id<MTLComputePipelineState> processReconnectorsPipeline;
+        id<MTLComputePipelineState> commitReconnectorPairsPipeline;
+        id<MTLBuffer> detonatorActions;
+        id<MTLBuffer> cellFunctionGridHeads;
+        id<MTLBuffer> cellFunctionGridEntries;
+        id<MTLBuffer> cellFunctionGridCount;
+        id<MTLComputePipelineState> collectDetonatorsPipeline;
+        id<MTLComputePipelineState> applyDetonatorEffectsPipeline;
+        UInt removalOriginalCount = 0;
+        UInt pendingObjectRemovals = 0;
+        UInt pendingEntityError = 0;
+        id<MTLBuffer> voidExecuted;
+        id<MTLBuffer> objectRemovalFlags;
+        id<MTLBuffer> objectSurvivorFlags;
+        id<MTLBuffer> compactedSensorFlags;
+        id<MTLBuffer> compactedCounters;
+        id<MTLBuffer> removalCount;
+        id<MTLBuffer> removalRandomStates;
+        id<MTLBuffer> removalEmissionFlags;
+        id<MTLBuffer> removalProposals;
+        id<MTLBuffer> removalParticles;
+        id<MTLBuffer> removalMetadata;
+        id<MTLBuffer> removalRandomOutput;
+        id<MTLBuffer> removalBudgetIndices;
+        id<MTLBuffer> removalResult;
+        id<MTLBuffer> removalFinalCount;
+        id<MTLComputePipelineState> processVoidsPipeline;
+        id<MTLComputePipelineState> restoreVoidMusclesPipeline;
+        id<MTLComputePipelineState> proposeRemovalPipeline;
+        id<MTLComputePipelineState> commitRemovalPipeline;
+        id<MTLComputePipelineState> survivorFlagsPipeline;
+        id<MTLComputePipelineState> scatterObjectPlanePipeline;
+        id<MTLComputePipelineState> compactConnectionsPipeline;
+        id<MTLComputePipelineState> countCompactedFunctionsPipeline;
+        id<MTLComputePipelineState> indexCompactedSensorsPipeline;
+        id<MTLComputePipelineState> invalidateCompactedTagsPipeline;
+        UInt muscleCount = 0;
+        id<MTLBuffer> muscleResults;
+        id<MTLBuffer> muscleRandomStates;
+        id<MTLBuffer> muscleCostFlags;
+        id<MTLBuffer> muscleCostProposals;
+        id<MTLBuffer> muscleCostParticles;
+        id<MTLBuffer> muscleCostMetadata;
+        id<MTLBuffer> muscleCostRandomOutput;
+        id<MTLBuffer> muscleCostBudgetIndices;
+        id<MTLBuffer> muscleCostResult;
+        id<MTLBuffer> muscleFinalCount;
+        id<MTLComputePipelineState> processMusclesPipeline;
+        id<MTLComputePipelineState> commitMuscleRadiationPipeline;
+        UInt injectorCount = 0;
+        UInt creatureCapacity = 0;
+        id<MTLBuffer> geneNodeCounts;
+        id<MTLBuffer> injectorResults;
+        id<MTLBuffer> injectorOwners;
+        id<MTLBuffer> injectorCloneFlags;
+        id<MTLBuffer> injectorBirthFlags;
+        id<MTLBuffer> injectorCostFlags;
+        id<MTLBuffer> injectorCostProposals;
+        id<MTLBuffer> injectorCostParticles;
+        id<MTLBuffer> injectorCostMetadata;
+        id<MTLBuffer> injectorCostRandomOutput;
+        id<MTLBuffer> injectorCostBudgetIndices;
+        id<MTLBuffer> injectorRandomStates;
+        id<MTLBuffer> injectorResult;
+        id<MTLBuffer> injectorFinalCount;
+        id<MTLComputePipelineState> proposeInjectionsPipeline;
+        id<MTLComputePipelineState> indexInjectorClonesPipeline;
+        id<MTLComputePipelineState> indexInjectorBirthsPipeline;
+        id<MTLComputePipelineState> commitInjectionsPipeline;
+        id<MTLComputePipelineState> applyInjectedConstructorsPipeline;
+        UInt attackerCount = 0;
+        id<MTLBuffer> attackerEvents;
+        id<MTLBuffer> attackerResults;
+        id<MTLBuffer> attackerRandomStates;
+        id<MTLBuffer> attackerCostFlags;
+        id<MTLBuffer> attackerCostProposals;
+        id<MTLBuffer> attackerCostParticles;
+        id<MTLBuffer> attackerCostMetadata;
+        id<MTLBuffer> attackerCostRandomOutput;
+        id<MTLBuffer> attackerCostBudgetIndices;
+        id<MTLBuffer> attackerCostResult;
+        id<MTLBuffer> attackerFinalCount;
+        id<MTLComputePipelineState> resetAttackerEventsPipeline;
+        id<MTLComputePipelineState> processAttackersPipeline;
+        id<MTLComputePipelineState> applyAttackerEventsPipeline;
+        id<MTLComputePipelineState> commitAttackerRadiationPipeline;
+        UInt sensorCount = 0;
+        UInt sensorGridResetCount = 0;
+        id<MTLBuffer> sensorCells;
+        id<MTLBuffer> muscleCells;
+        id<MTLBuffer> sensorIndices;
+        id<MTLBuffer> sensorRandomStates;
+        id<MTLBuffer> sensorDetections;
+        id<MTLBuffer> sensorDetectionCounts;
+        id<MTLBuffer> sensorDetectionRanges;
+        id<MTLBuffer> sensorDetectionCursors;
+        id<MTLBuffer> sensorDetectionIndices;
+        std::vector<ScanLevel> sensorDetectionScanLevels;
+        id<MTLComputePipelineState> resetSensorDetectionCountsPipeline;
+        id<MTLComputePipelineState> countSensorDetectionsPipeline;
+        id<MTLComputePipelineState> makeSensorDetectionRangesPipeline;
+        id<MTLComputePipelineState> scatterSensorDetectionsPipeline;
+        id<MTLBuffer> sensorDensities;
+        id<MTLBuffer> sensorTiles;
+        id<MTLBuffer> sensorBlocks;
+        id<MTLBuffer> sensorHeads;
+        id<MTLBuffer> sensorLinks;
+        id<MTLBuffer> sensorGridCount;
+        id<MTLComputePipelineState> resetSensorGridPipeline;
+        id<MTLComputePipelineState> fillSensorSolidGridPipeline;
+        id<MTLComputePipelineState> fillSensorFreeCellDensityPipeline;
+        id<MTLComputePipelineState> fillSensorEnergyDensityPipeline;
+        id<MTLComputePipelineState> fillSensorRadiationDensityPipeline;
+        id<MTLComputePipelineState> resetSensorObjectLinksPipeline;
+        id<MTLComputePipelineState> fillSensorObjectGridPipeline;
+        id<MTLComputePipelineState> processSensorsPipeline;
+        UInt communicationSenders = 0;
+        UInt communicationReceivers = 0;
+        UInt communicationRange = 0;
+        id<MTLComputePipelineState> processDepotsPipeline;
+        id<MTLComputePipelineState> snapshotCommunicationBucketsPipeline;
+        id<MTLComputePipelineState> receiveCommunicationSignalsPipeline;
+        id<MTLBuffer> signalCells;
+        id<MTLBuffer> signalEntries;
+        UInt signalEntryCount = 0;
+        id<MTLComputePipelineState> processGeneratorsPipeline;
+        id<MTLComputePipelineState> processMemoryCellsPipeline;
+        id<MTLBuffer> neuralNetworks;
+        id<MTLBuffer> neuralStates;
+        id<MTLBuffer> futureNeuralActivity;
+        id<MTLComputePipelineState> calculateNeuralSignalsPipeline;
+        id<MTLComputePipelineState> applyNeuralSignalsPipeline;
+        id<MTLComputePipelineState> updateCellEventsPipeline;
+        id<MTLComputePipelineState> convertDigestorEnergyPipeline;
+        id<MTLBuffer> cellEnergyFlowProposals;
+        id<MTLComputePipelineState> proposeCellEnergyFlowPipeline;
+        id<MTLComputePipelineState> commitCellEnergyFlowPipeline;
+        bool hasRigidityResult = false;
+        std::uint64_t lastRigidityTimestep = 0;
+        UInt64 randomSeed;
+        GraphUpdateStats graphUpdateStats;
+        std::uint64_t timestep;
+        UInt liveConnectionCount = 0;
+        UInt scanBlockWidth = 0;
+        UInt rigidityGroupWidth = 0;
+        id<MTLDevice> device;
+        id<MTLCommandQueue> queue;
+        id<MTLComputePipelineState> resetGridPipeline;
+        id<MTLComputePipelineState> fillGridPipeline;
+        id<MTLComputePipelineState> accelerationPipeline;
+        id<MTLComputePipelineState> angularGatherPipeline;
+        id<MTLComputePipelineState> positionPipeline;
+        id<MTLComputePipelineState> velocityPipeline;
+        id<MTLComputePipelineState> neighborPipeline;
+        id<MTLComputePipelineState> sphPipeline;
+        id<MTLComputePipelineState> sphDisplacementPipeline;
+        id<MTLComputePipelineState> boundaryPipeline;
+        id<MTLComputePipelineState> fluidVelocityPipeline;
+        id<MTLComputePipelineState> innerFrictionPipeline;
+        id<MTLComputePipelineState> frictionPipeline;
+        id<MTLComputePipelineState> markDeletionPipeline;
+        id<MTLComputePipelineState> forceDecayPipeline;
+        id<MTLComputePipelineState> fusionDetectionPipeline;
+        id<MTLComputePipelineState> fusionCommitPipeline;
+        id<MTLComputePipelineState> dynamicFrictionPipeline;
+        id<MTLComputePipelineState> clearFrictionPipeline;
+        id<MTLComputePipelineState> commitDeletionPipeline;
+        id<MTLComputePipelineState> clearIncomingPipeline;
+        id<MTLComputePipelineState> countIncomingPipeline;
+        id<MTLComputePipelineState> scanPipeline;
+        id<MTLComputePipelineState> scanAddPipeline;
+        id<MTLComputePipelineState> incomingRangePipeline;
+        id<MTLComputePipelineState> incomingScatterPipeline;
+        id<MTLComputePipelineState> layerForcePipeline;
+        id<MTLComputePipelineState> layerAdvancePipeline;
+        id<MTLComputePipelineState> rigidityInitPipeline;
+        id<MTLComputePipelineState> rigidityPropagationPipeline;
+        id<MTLComputePipelineState> rigidityCountPipeline;
+        id<MTLComputePipelineState> rigidityScatterPipeline;
+        id<MTLComputePipelineState> rigidityTasksPipeline;
+        id<MTLComputePipelineState> rigiditySmallPipeline;
+        id<MTLComputePipelineState> rigidityMeansPipeline;
+        id<MTLComputePipelineState> rigidityAngularPipeline;
+        id<MTLComputePipelineState> rigidityApplyPipeline;
+        id<MTLComputePipelineState> clearSolidReachPipeline;
+        id<MTLComputePipelineState> solidReachPipeline;
+        id<MTLComputePipelineState> energyMovementPipeline;
+        id<MTLComputePipelineState> energyGridResetPipeline;
+        id<MTLComputePipelineState> energyGridFillPipeline;
+        id<MTLComputePipelineState> energyMergePipeline;
+        id<MTLComputePipelineState> energyCountPipeline;
+        id<MTLComputePipelineState> energyCompactPipeline;
+        id<MTLComputePipelineState> energyPreparePipeline;
+        id<MTLComputePipelineState> objectEnergyResetPipeline;
+        id<MTLComputePipelineState> energyAbsorptionPipeline;
+        id<MTLComputePipelineState> energySplitProposalPipeline;
+        id<MTLComputePipelineState> energySplitCommitPipeline;
+        id<MTLComputePipelineState> radiationProposalPipeline;
+        id<MTLComputePipelineState> radiationCommitPipeline;
+        id<MTLComputePipelineState> radiationAppendPipeline;
+        id<MTLComputePipelineState> agePipeline;
+        id<MTLComputePipelineState> sourceActivePipeline;
+        id<MTLComputePipelineState> sourceAdvancePipeline;
+        id<MTLBuffer> particles;
+        id<MTLBuffer> connections;
+        id<MTLBuffer> initialAccelerations;
+        id<MTLBuffer> updatedAccelerations;
+        id<MTLBuffer> gridHeads;
+        id<MTLBuffer> gridEntries;
+        id<MTLBuffer> gridEntryCount;
+        id<MTLBuffer> neighborCounts;
+        id<MTLBuffer> angularForces;
+        id<MTLBuffer> incomingRanges;
+        id<MTLBuffer> incomingConnections;
+        id<MTLBuffer> properties;
+        id<MTLBuffer> densities;
+        id<MTLBuffer> sphResults;
+        id<MTLBuffer> boundaryForces;
+        id<MTLBuffer> frictionPairs;
+        std::vector<IndexRange> frictionBatches;
+        id<MTLBuffer> deletionFlags;
+        id<MTLBuffer> removedConnections;
+        id<MTLBuffer> incomingCounts;
+        std::vector<ScanLevel> scanLevels;
+        id<MTLBuffer> layers;
+        id<MTLBuffer> randomStates;
+        id<MTLBuffer> forceDecayFlags;
+        id<MTLBuffer> fusionCandidates;
+        id<MTLBuffer> fusionCounters;
+        id<MTLBuffer> addedConnections;
+        id<MTLBuffer> connectionLocks;
+        id<MTLBuffer> frictionCompleted;
+        id<MTLBuffer> frictionRemaining;
+        id<MTLBuffer> rigidLabels;
+        id<MTLBuffer> rigidCounts;
+        id<MTLBuffer> rigidBoundaries;
+        id<MTLBuffer> rigidClusters;
+        id<MTLBuffer> rigidRanges;
+        id<MTLBuffer> rigidMembers;
+        id<MTLBuffer> rigidTasks;
+        id<MTLBuffer> rigidIndirectArguments;
+        id<MTLBuffer> energyParticles;
+        id<MTLBuffer> solidReach;
+        UInt energyCount = 0;
+        UInt energyCapacity = 0;
+        id<MTLBuffer> energyMetadata;
+        id<MTLBuffer> energyOutput;
+        id<MTLBuffer> energyMetadataOutput;
+        id<MTLBuffer> energyGrid;
+        id<MTLBuffer> energyLocks;
+        id<MTLBuffer> energyCounts;
+        id<MTLBuffer> energyLiveCount;
+        std::vector<ScanLevel> energyScanLevels;
+        id<MTLBuffer> mergeSuppressedAbsorption;
+        id<MTLBuffer> objectEnergies;
+        id<MTLBuffer> objectEnergyLocks;
+        id<MTLBuffer> energyRandomStates;
+        id<MTLBuffer> energyRandomOutput;
+        id<MTLBuffer> energySplitFlags;
+        id<MTLBuffer> energySplitDirections;
+        id<MTLBuffer> energyChildren;
+        id<MTLBuffer> energyChildMetadata;
+        id<MTLBuffer> energyChildRandomStates;
+        id<MTLBuffer> energySplitResult;
+        std::uint64_t nextEntityId = 1;
+        std::uint64_t frameFirstId = 1;
+        std::uint64_t maxObjectId = 0;
+        id<MTLBuffer> radiationRandomStates;
+        id<MTLBuffer> radiationFlags;
+        id<MTLBuffer> radiationLosses;
+        id<MTLBuffer> radiationProposals;
+        id<MTLBuffer> radiationParticles;
+        id<MTLBuffer> radiationMetadata;
+        id<MTLBuffer> radiationRandomOutput;
+        id<MTLBuffer> radiationResult;
+        id<MTLBuffer> energyFinalCount;
+        id<MTLBuffer> sources;
+        id<MTLBuffer> activeSources;
+        id<MTLBuffer> budgetState;
+        id<MTLBuffer> radiationBudgetIndices;
+        id<MTLComputePipelineState> radiationBudgetGatherPipeline;
+        id<MTLComputePipelineState> radiationBackflowPipeline;
+        id<MTLComputePipelineState> radiationBudgetRollbackPipeline;
+        id<MTLComputePipelineState> inflowGrantPipeline;
+        id<MTLComputePipelineState> inflowEmitPipeline;
+        id<MTLBuffer> inflowTasks;
+        id<MTLBuffer> inflowResult;
+        id<MTLBuffer> inflowFinalCount;
+        id<MTLBuffer> transformationFlags;
+        id<MTLBuffer> transformationResult;
+        id<MTLBuffer> cellStates;
+        id<MTLBuffer> creatureStates;
+        id<MTLBuffer> futureCellStates;
+        UInt creatureCount = 0;
+        id<MTLComputePipelineState> prepareCreatureHeadsPipeline;
+        id<MTLComputePipelineState> confirmConstructorOffspringPipeline;
+        id<MTLComputePipelineState> proposeCellStatesPipeline;
+        id<MTLComputePipelineState> advanceCreatureHeadsPipeline;
+        id<MTLComputePipelineState> applyCellStatesPipeline;
+        id<MTLComputePipelineState> applyCellHeadsPipeline;
+        id<MTLComputePipelineState> transformationProposalPipeline;
+        id<MTLComputePipelineState> transformationCountPipeline;
+        id<MTLComputePipelineState> transformationCommitPipeline;
+
+        explicit Impl(PhysicsSettings const& settings)
+            : RuntimeSettings(settings)
+            , randomSeed(settings.randomSeed)
+            , timestep(settings.initialTimestep)
+        {
+            device = MTLCreateSystemDefaultDevice();
+            if (device == nil)
+            {
+                throw std::runtime_error("No Metal GPU is available");
+            }
+            if (!device.hasUnifiedMemory)
+            {
+                throw std::runtime_error("The Metal physics prototype currently requires a unified-memory GPU");
+            }
+            queue = [device newCommandQueue];
+            if (queue == nil)
+            {
+                throw std::runtime_error("Could not create a Metal command queue");
+            }
+            auto options = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 15.0, *))
+            {
+                options.languageVersion = MTLLanguageVersion3_2;
+                options.mathMode = MTLMathModeSafe;
+            }
+            else
+            {
+                throw std::runtime_error("The Metal backend requires macOS 15 or newer for device-coherent graph updates");
+            }
+            NSError* error = nil;
+            auto source = [NSString stringWithUTF8String:METAL_KERNEL_SOURCE];
+            auto library = [device newLibraryWithSource:source options:options error:&error];
+            if (library == nil)
+            {
+                throw metalError("Compile Metal physics kernels", error);
+            }
+            resetGridPipeline = makePipeline(library, @"resetGrid");
+            fillGridPipeline = makePipeline(library, @"fillGrid");
+            accelerationPipeline = makePipeline(library, @"calculateAccelerations");
+            angularGatherPipeline = makePipeline(library, @"gatherAngularForces");
+            positionPipeline = makePipeline(library, @"updatePositions");
+            velocityPipeline = makePipeline(library, @"updateVelocities");
+            neighborPipeline = makePipeline(library, @"countNeighbors");
+            sphPipeline = makePipeline(library, @"calculateSph");
+            sphDisplacementPipeline = makePipeline(library, @"applySphDisplacements");
+            boundaryPipeline = makePipeline(library, @"calculateBoundaryForces");
+            fluidVelocityPipeline = makePipeline(library, @"applyFluidForces");
+            innerFrictionPipeline = makePipeline(library, @"applyInnerFriction");
+            frictionPipeline = makePipeline(library, @"applyFriction");
+            markDeletionPipeline = makePipeline(library, @"markConnectionDeletions");
+            forceDecayPipeline = makePipeline(library, @"detectForceDecay");
+            fusionDetectionPipeline = makePipeline(library, @"detectFusionCandidates");
+            fusionCommitPipeline = makePipeline(library, @"commitFusionCandidates");
+            dynamicFrictionPipeline = makePipeline(library, @"applyDynamicInnerFriction");
+            clearFrictionPipeline = makePipeline(library, @"clearFrictionRemaining");
+            commitDeletionPipeline = makePipeline(library, @"commitConnectionDeletions");
+            clearIncomingPipeline = makePipeline(library, @"clearIncomingCounts");
+            countIncomingPipeline = makePipeline(library, @"countIncomingConnections");
+            scanPipeline = makePipeline(library, @"scanConnectionCounts");
+            scanAddPipeline = makePipeline(library, @"addConnectionBlockOffsets");
+            incomingRangePipeline = makePipeline(library, @"buildIncomingRanges");
+            incomingScatterPipeline = makePipeline(library, @"scatterIncomingConnections");
+            layerForcePipeline = makePipeline(library, @"applyLayerForces");
+            layerAdvancePipeline = makePipeline(library, @"advanceLayers");
+            rigidityInitPipeline = makePipeline(library, @"initializeRigidity");
+            rigidityPropagationPipeline = makePipeline(library, @"propagateRigidClusters");
+            rigidityCountPipeline = makePipeline(library, @"countRigidMembers");
+            rigidityScatterPipeline = makePipeline(library, @"scatterRigidMembers");
+            rigidityTasksPipeline = makePipeline(library, @"buildRigidTasks");
+            rigiditySmallPipeline = makePipeline(library, @"reduceSmallRigidClusters");
+            rigidityMeansPipeline = makePipeline(library, @"reduceRigidMeans");
+            rigidityAngularPipeline = makePipeline(library, @"reduceRigidAngularProperties");
+            rigidityApplyPipeline = makePipeline(library, @"applyRigidity");
+            clearSolidReachPipeline = makePipeline(library, @"clearSolidReach");
+            solidReachPipeline = makePipeline(library, @"calculateSolidReach");
+            energyMovementPipeline = makePipeline(library, @"moveEnergyParticles");
+            energyGridResetPipeline = makePipeline(library, @"resetEnergyGrid");
+            energyGridFillPipeline = makePipeline(library, @"fillEnergyGrid");
+            energyMergePipeline = makePipeline(library, @"mergeEnergyParticles");
+            energyCountPipeline = makePipeline(library, @"countLivingEnergies");
+            energyCompactPipeline = makePipeline(library, @"compactEnergyParticles");
+            energyPreparePipeline = makePipeline(library, @"prepareEnergyInteractions");
+            objectEnergyResetPipeline = makePipeline(library, @"resetObjectEnergyLocks");
+            energyAbsorptionPipeline = makePipeline(library, @"absorbEnergyParticles");
+            energySplitProposalPipeline = makePipeline(library, @"proposeEnergySplits");
+            energySplitCommitPipeline = makePipeline(library, @"commitEnergySplits");
+            radiationProposalPipeline = makePipeline(library, @"proposeObjectRadiation");
+            radiationCommitPipeline = makePipeline(library, @"commitObjectRadiation");
+            radiationAppendPipeline = makePipeline(library, @"appendObjectRadiation");
+            agePipeline = makePipeline(library, @"advanceObjectAges");
+            sourceActivePipeline = makePipeline(library, @"calculateActiveSources");
+            sourceAdvancePipeline = makePipeline(library, @"advanceRadiationSources");
+            radiationBudgetGatherPipeline = makePipeline(library, @"gatherRadiationBudgetEvents");
+            radiationBackflowPipeline = makePipeline(library, @"applyRadiationBackflow");
+            radiationBudgetRollbackPipeline = makePipeline(library, @"rollbackRadiationBudget");
+            inflowGrantPipeline = makePipeline(library, @"grantSourceInflow");
+            inflowEmitPipeline = makePipeline(library, @"emitSourceInflow");
+            transformationProposalPipeline = makePipeline(library, @"proposeEnergyTransformations");
+            transformationCountPipeline = makePipeline(library, @"countEnergyTransformations");
+            transformationCommitPipeline = makePipeline(library, @"commitEnergyTransformations");
+            prepareCreatureHeadsPipeline = makePipeline(library, @"prepareCreatureHeadUpdates");
+            confirmConstructorOffspringPipeline = makePipeline(library, @"confirmConstructorOffspring");
+            proposeCellStatesPipeline = makePipeline(library, @"proposeCellStatesAndHeadUpdates");
+            processMusclesPipeline = makePipeline(library, @"processMuscles");
+            processVoidsPipeline = makePipeline(library, @"processVoids");
+            collectDetonatorsPipeline = makePipeline(library, @"collectDetonators");
+            resetConstructorPreparationPipeline = makePipeline(library, @"resetConstructorPreparation");
+            prepareConstructorsPipeline = makePipeline(library, @"prepareConstructors");
+            countConstructorBirthMemoryPipeline = makePipeline(library, @"countConstructorBirthMemory");
+            provideConstructorInflowPipeline = makePipeline(library, @"provideConstructorInflow");
+            constructSameCreatureCellsPipeline = makePipeline(library, @"constructSameCreatureCells");
+            initializeConstructorBirthStatePipeline = makePipeline(library, @"initializeConstructorBirthState");
+            mutateConstructorGenomesPipeline = makePipeline(library, @"mutateConstructorGenomes");
+            processReconnectorsPipeline = makePipeline(library, @"processReconnectors");
+            commitReconnectorPairsPipeline = makePipeline(library, @"commitReconnectorPairs");
+            applyDetonatorEffectsPipeline = makePipeline(library, @"applyDetonatorEffects");
+            if (applyDetonatorEffectsPipeline.maxTotalThreadsPerThreadgroup < DETONATOR_THREAD_COUNT)
+            {
+                throw std::runtime_error("The Metal device cannot execute the detonator threadgroup");
+            }
+            restoreVoidMusclesPipeline = makePipeline(library, @"restoreVoidMuscleAngles");
+            proposeRemovalPipeline = makePipeline(library, @"proposeCellRemoval");
+            commitRemovalPipeline = makePipeline(library, @"commitCellRemoval");
+            survivorFlagsPipeline = makePipeline(library, @"makeObjectSurvivorFlags");
+            scatterObjectPlanePipeline = makePipeline(library, @"scatterObjectPlane");
+            compactConnectionsPipeline = makePipeline(library, @"compactObjectConnections");
+            countCompactedFunctionsPipeline = makePipeline(library, @"countCompactedCellFunctions");
+            indexCompactedSensorsPipeline = makePipeline(library, @"indexCompactedSensors");
+            invalidateCompactedTagsPipeline = makePipeline(library, @"invalidateCompactedSensorTags");
+            commitMuscleRadiationPipeline = makePipeline(library, @"commitMuscleRadiation");
+            proposeCellEnergyFlowPipeline = makePipeline(library, @"proposeCellEnergyFlow");
+            commitCellEnergyFlowPipeline = makePipeline(library, @"commitCellEnergyFlow");
+            calculateNeuralSignalsPipeline = makePipeline(library, @"calculateNeuralSignals");
+            applyNeuralSignalsPipeline = makePipeline(library, @"applyNeuralSignals");
+            updateCellEventsPipeline = makePipeline(library, @"updateCellEvents");
+            convertDigestorEnergyPipeline = makePipeline(library, @"convertDigestorEnergy");
+            processGeneratorsPipeline = makePipeline(library, @"processGenerators");
+            processMemoryCellsPipeline = makePipeline(library, @"processMemoryCells");
+            processDepotsPipeline = makePipeline(library, @"processDepots");
+            resetSensorGridPipeline = makePipeline(library, @"resetSensorGrid");
+            fillSensorSolidGridPipeline = makePipeline(library, @"fillSensorSolidGrid");
+            fillSensorFreeCellDensityPipeline = makePipeline(library, @"fillSensorFreeCellDensity");
+            fillSensorEnergyDensityPipeline = makePipeline(library, @"fillSensorEnergyDensity");
+            fillSensorRadiationDensityPipeline = makePipeline(library, @"fillSensorRadiationDensity");
+            resetSensorObjectLinksPipeline = makePipeline(library, @"resetSensorObjectLinks");
+            fillSensorObjectGridPipeline = makePipeline(library, @"fillSensorObjectGrid");
+            processSensorsPipeline = makePipeline(library, @"processSensors");
+            resetSensorDetectionCountsPipeline = makePipeline(library, @"resetSensorDetectionCounts");
+            countSensorDetectionsPipeline = makePipeline(library, @"countSensorDetections");
+            makeSensorDetectionRangesPipeline = makePipeline(library, @"makeSensorDetectionRanges");
+            scatterSensorDetectionsPipeline = makePipeline(library, @"scatterSensorDetections");
+            resetAttackerEventsPipeline = makePipeline(library, @"resetAttackerEvents");
+            processAttackersPipeline = makePipeline(library, @"processAttackers");
+            applyAttackerEventsPipeline = makePipeline(library, @"applyAttackerEvents");
+            commitAttackerRadiationPipeline = makePipeline(library, @"commitAttackerRadiation");
+            proposeInjectionsPipeline = makePipeline(library, @"proposeInjections");
+            indexInjectorClonesPipeline = makePipeline(library, @"indexInjectorClones");
+            indexInjectorBirthsPipeline = makePipeline(library, @"indexInjectorBirths");
+            commitInjectionsPipeline = makePipeline(library, @"commitInjections");
+            applyInjectedConstructorsPipeline = makePipeline(library, @"applyInjectedConstructors");
+            if (processSensorsPipeline.maxTotalThreadsPerThreadgroup < SENSOR_RAY_COUNT)
+            {
+                throw std::runtime_error("The Metal device cannot execute the sensor threadgroup");
+            }
+            snapshotCommunicationBucketsPipeline = makePipeline(library, @"snapshotCommunicationBuckets");
+            receiveCommunicationSignalsPipeline = makePipeline(library, @"receiveCommunicationSignals");
+            advanceCreatureHeadsPipeline = makePipeline(library, @"advanceCreatureHeadUpdates");
+            applyCellStatesPipeline = makePipeline(library, @"applyCellStates");
+            applyCellHeadsPipeline = makePipeline(library, @"applyCellHeadUpdates");
+            rigidityGroupWidth = UInt(std::bit_floor(std::min(
+                {NSUInteger(SCAN_THREAD_LIMIT), rigidityMeansPipeline.maxTotalThreadsPerThreadgroup, rigidityAngularPipeline.maxTotalThreadsPerThreadgroup})));
+            scanBlockWidth = UInt(2 * std::bit_floor(std::min(NSUInteger(SCAN_THREAD_LIMIT), scanPipeline.maxTotalThreadsPerThreadgroup)));
+            if (scanBlockWidth < 2)
+            {
+                throw std::runtime_error("The Metal device cannot execute connection prefix scans");
+            }
+            gridHeads = makeBuffer(std::size_t(parameters.gridCellCount) * sizeof(UInt));
+            gridEntryCount = makeBuffer(sizeof(UInt));
+            cellFunctionGridCount = makeBuffer(sizeof(UInt));
+            constructorBirthResult = makeBuffer(constructorBirthCounts.size() * sizeof(UInt));
+            genomeAllocationResult = makeBuffer(8 * sizeof(UInt));
+            energyParticles = makeBuffer(sizeof(EnergyParticle));
+            solidReach = makeBuffer(sizeof(UInt));
+            radiationResult = makeBuffer(2 * sizeof(UInt));
+            energyFinalCount = makeBuffer(sizeof(UInt));
+            inflowTasks = makeBuffer(std::size_t(sourceCount) * COLOR_COUNT * sizeof(InflowTask));
+            inflowResult = makeBuffer(2 * sizeof(UInt));
+            inflowFinalCount = makeBuffer(sizeof(UInt));
+            transformationResult = makeBuffer(2 * sizeof(UInt));
+            removalResult = makeBuffer(3 * sizeof(UInt));
+            removalCount = makeBuffer(sizeof(UInt));
+            removalFinalCount = makeBuffer(sizeof(UInt));
+            compactedCounters = makeBuffer(8 * sizeof(UInt));
+            muscleCostResult = makeBuffer(2 * sizeof(UInt));
+            muscleFinalCount = makeBuffer(sizeof(UInt));
+            attackerCostResult = makeBuffer(2 * sizeof(UInt));
+            attackerFinalCount = makeBuffer(sizeof(UInt));
+            injectorResult = makeBuffer(4 * sizeof(UInt));
+            injectorFinalCount = makeBuffer(sizeof(UInt));
+            budgetState = makeBuffer(sizeof(BudgetState));
+            auto initialBudget = budgetFromFloat(settings.externalEnergy);
+            *static_cast<BudgetState*>(budgetState.contents) = {initialBudget, initialBudget};
+            sources = makeBuffer(std::max(sourceSettings.size() * sizeof(RadiationSource), sizeof(RadiationSource)));
+            activeSources = makeBuffer(std::size_t(sourceCount) * sizeof(UInt));
+            if (!sourceSettings.empty())
+            {
+                std::memcpy(sources.contents, sourceSettings.data(), sourceSettings.size() * sizeof(RadiationSource));
+                std::fill_n(static_cast<UInt*>(activeSources.contents), sourceCount, 0u);
+            }
+            energyGrid = makeBuffer(enableEnergyMerging ? std::size_t(parameters.gridCellCount) * sizeof(UInt) : 0);
+            layers = makeBuffer(std::max(sourceLayers.size() * sizeof(Layer), sizeof(Layer)));
+            if (!sourceLayers.empty())
+            {
+                std::memcpy(layers.contents, sourceLayers.data(), sourceLayers.size() * sizeof(Layer));
+            }
+            upload({}, {});
+            uploadEnergies({}, {});
+        }
+
+        void updateSettings(PhysicsSettings const& settings)
+        {
+            auto features = [](PhysicsSettings const& value)
+            {
+                return std::array{
+                    value.enableAngularForces,
+                    value.enableFluidForces,
+                    value.enableBondBreaking,
+                    value.enableForceDecay,
+                    value.enableFusion,
+                    value.enableEnergyMerging,
+                    value.enableEnergyAbsorption,
+                    value.enableEnergySplitting,
+                    value.enableRadiation,
+                    value.enableCellAging,
+                    value.enableCellStates,
+                    value.enableCellEnergyFlow,
+                    value.enableDigestorConversion,
+                    value.enableNeuralSignals,
+                    value.enableCellEvents,
+                    value.enableSignalCellFunctions,
+                    value.enableDepots,
+                    value.enableCommunication,
+                    value.enableSensors,
+                    value.enableAttackers,
+                    value.enableInjectors,
+                    value.enableMuscles,
+                    value.enableVoids,
+                    value.enableDetonators,
+                    value.enableReconnectors,
+                    value.enableConstructorPreparation,
+                    value.enableSameCreatureConstruction,
+                    value.enableOffspringConstruction,
+                    value.enableGenomeMutation,
+                    value.collectStatistics,
+                    value.enableInstantCellRemoval,
+                    value.enableCellDecay,
+                    value.previewSimulation};
+            };
+            if (settings.worldWidth != configuration.worldWidth || settings.worldHeight != configuration.worldHeight || settings.randomSeed != randomSeed
+                || features(settings) != features(configuration))
+            {
+                throw std::invalid_argument("Live Metal settings cannot change world dimensions, random seed, or engine execution features");
+            }
+            if (!std::isfinite(settings.newLineageThreshold) || settings.newLineageThreshold < 0)
+            {
+                throw std::invalid_argument("Invalid Metal mutation lineage threshold");
+            }
+            RuntimeSettings candidate(settings);
+            candidate.parameters.particleCount = parameters.particleCount;
+            candidate.parameters.connectionCount = parameters.connectionCount;
+            candidate.parameters.fusionCandidateCapacity = parameters.fusionCandidateCapacity;
+            auto newLayers = makeBuffer(std::max(candidate.sourceLayers.size() * sizeof(Layer), sizeof(Layer)));
+            auto newSources = makeBuffer(std::max(candidate.sourceSettings.size() * sizeof(RadiationSource), sizeof(RadiationSource)));
+            auto newActiveSources = makeBuffer(std::size_t(candidate.sourceCount) * sizeof(UInt));
+            auto newInflowTasks = makeBuffer(std::size_t(candidate.sourceCount) * COLOR_COUNT * sizeof(InflowTask));
+            if (!candidate.sourceLayers.empty())
+            {
+                std::memcpy(newLayers.contents, candidate.sourceLayers.data(), candidate.sourceLayers.size() * sizeof(Layer));
+            }
+            if (!candidate.sourceSettings.empty())
+            {
+                std::memcpy(newSources.contents, candidate.sourceSettings.data(), candidate.sourceSettings.size() * sizeof(RadiationSource));
+                std::fill_n(static_cast<UInt*>(newActiveSources.contents), candidate.sourceCount, 0u);
+            }
+            auto objects = std::span(static_cast<Particle const*>(particles.contents), parameters.particleCount);
+            auto links = std::span(static_cast<Connection const*>(connections.contents), parameters.connectionCount);
+            auto [pairs, batches] = makeFrictionBatches(objects, links, candidate.parameters.innerFriction != 0 && !usesConnectionSlots());
+            auto newFrictionPairs = makeBuffer(pairs.size() * sizeof(FrictionPair));
+            if (!pairs.empty())
+            {
+                std::memcpy(newFrictionPairs.contents, pairs.data(), pairs.size() * sizeof(FrictionPair));
+            }
+            struct BufferReplacement
+            {
+                id<MTLBuffer> __strong* target;
+                id<MTLBuffer> replacement;
+            };
+            std::vector<BufferReplacement> replacements;
+            auto growScratch = [&](id<MTLBuffer> __strong& buffer, std::size_t size)
+            {
+                if (buffer.length < size)
+                {
+                    replacements.push_back({&buffer, makeBuffer(size)});
+                }
+            };
+            if (candidate.enableRigidity)
+            {
+                auto count = std::size_t(objectCapacity);
+                growScratch(rigidLabels, count * sizeof(UInt));
+                growScratch(rigidCounts, count * sizeof(UInt));
+                growScratch(rigidBoundaries, count * sizeof(UInt));
+                growScratch(rigidClusters, count * sizeof(RigidCluster));
+                growScratch(rigidRanges, count * sizeof(IndexRange));
+                growScratch(rigidMembers, count * sizeof(UInt));
+                growScratch(rigidTasks, count * sizeof(UInt));
+            }
+            if (candidate.enableBackflow)
+            {
+                auto size = std::size_t(objectCapacity) * sizeof(UInt);
+                growScratch(radiationBudgetIndices, size);
+                growScratch(attackerCostBudgetIndices, size);
+                growScratch(injectorCostBudgetIndices, size);
+                growScratch(muscleCostBudgetIndices, size);
+                growScratch(removalBudgetIndices, size);
+            }
+            if (candidate.enableEnergyTransformation)
+            {
+                growScratch(transformationFlags, std::size_t(energyCapacity) * sizeof(UInt));
+            }
+            auto& pool = *static_cast<BudgetState*>(budgetState.contents);
+            auto energy = settings.externalEnergy != budgetToFloat(pool.energy) ? budgetFromFloat(settings.externalEnergy) : pool.energy;
+            static_assert(std::is_nothrow_move_assignable_v<RuntimeSettings>);
+            static_cast<RuntimeSettings&>(*this) = std::move(candidate);
+            layers = newLayers;
+            sources = newSources;
+            activeSources = newActiveSources;
+            inflowTasks = newInflowTasks;
+            frictionPairs = newFrictionPairs;
+            frictionBatches = std::move(batches);
+            for (auto const& replacement : replacements)
+            {
+                *replacement.target = replacement.replacement;
+            }
+            pool = {energy, energy};
+            hasRigidityResult = false;
+        }
+
+        id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name)
+        {
+            auto function = [library newFunctionWithName:name];
+            if (function == nil)
+            {
+                throw std::runtime_error(std::string("Missing Metal kernel: ") + name.UTF8String);
+            }
+            NSError* error = nil;
+            auto pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+            if (pipeline == nil)
+            {
+                throw metalError(std::string("Create Metal pipeline ") + name.UTF8String, error);
+            }
+            return pipeline;
+        }
+
+        id<MTLBuffer> makeBuffer(std::size_t size)
+        {
+            if (size > device.maxBufferLength)
+            {
+                throw std::length_error("Metal buffer exceeds the device limit");
+            }
+            auto buffer = [device newBufferWithLength:std::max(size, sizeof(NeuralNetworkData)) options:MTLResourceStorageModeShared];
+            if (buffer == nil)
+            {
+                throw std::runtime_error("Could not allocate a Metal buffer");
+            }
+            return buffer;
+        }
+
+        void upload(
+            std::span<Particle const> source,
+            std::span<Connection const> sourceConnections,
+            std::span<ParticleProperties const> sourceProperties = {},
+            std::span<ObjectEnergy const> sourceEnergies = {},
+            std::span<CellStateData const> sourceCellStates = {},
+            std::span<CreatureStateData const> sourceCreatureStates = {},
+            std::span<NeuralNetworkData const> sourceNeuralNetworks = {},
+            std::span<NeuralStateData const> sourceNeuralStates = {},
+            std::span<SignalCellData const> sourceSignalCells = {},
+            std::span<SignalEntryData const> sourceSignalEntries = {},
+            std::span<SensorCellData const> sourceSensorCells = {},
+            std::span<UInt const> sourceGeneNodeCounts = {},
+            std::span<MuscleCellData const> sourceMuscleCells = {},
+            std::span<ConstructorGeneData const> sourceConstructorGenes = {},
+            std::span<ConstructorNodeData const> sourceConstructorNodes = {},
+            std::span<GenomeGeneData const> sourceGenomeGenes = {},
+            std::span<GenomeNodeTemplate const> sourceGenomeNodes = {},
+            std::span<SignalEntryData const> sourceGenomeEntries = {},
+            std::span<GenomeStateData const> sourceGenomeStates = {},
+            std::span<std::uint64_t const> sourceObjectIds = {})
+        {
+            if (!sourceObjectIds.empty())
+            {
+                if (sourceObjectIds.size() != source.size())
+                {
+                    throw std::invalid_argument("Metal object ID count must match the object population");
+                }
+                std::unordered_set<std::uint64_t> uniqueIds;
+                uniqueIds.reserve(sourceObjectIds.size());
+                for (auto id : sourceObjectIds)
+                {
+                    if (!uniqueIds.insert(id).second)
+                    {
+                        throw std::invalid_argument("Duplicate Metal object ID");
+                    }
+                }
+            }
+            auto randomObjectId = [&](std::size_t index)
+            {
+                if (!sourceObjectIds.empty())
+                {
+                    return sourceObjectIds[index];
+                }
+                return sourceEnergies.empty() || sourceEnergies[index].id == 0 ? UInt64(index + 1) : sourceEnergies[index].id;
+            };
+            if (!sourceSensorCells.empty() && sourceSensorCells.size() != source.size())
+            {
+                throw std::invalid_argument("Metal sensor data counts must match the object population");
+            }
+            validateSensorCells(sourceSensorCells);
+            if (!sourceMuscleCells.empty() && sourceMuscleCells.size() != source.size())
+            {
+                throw std::invalid_argument("Metal muscle data counts must match the object population");
+            }
+            validateMuscleCells(sourceMuscleCells);
+            if ((!sourceSignalCells.empty() && sourceSignalCells.size() != source.size()) || sourceSignalEntries.size() >= INVALID_INDEX)
+            {
+                throw std::invalid_argument("Metal signal-cell counts must match the object population");
+            }
+            validateSignalCells(sourceSignalCells, sourceSignalEntries);
+            if ((!sourceNeuralNetworks.empty() && sourceNeuralNetworks.size() != source.size())
+                || (!sourceNeuralStates.empty() && sourceNeuralStates.size() != source.size()))
+            {
+                throw std::invalid_argument("Metal neural data counts must match the object population");
+            }
+            for (auto const& network : sourceNeuralNetworks)
+            {
+                for (auto value : network.biases)
+                {
+                    if (!std::isfinite(value))
+                    {
+                        throw std::invalid_argument("Invalid Metal neural bias");
+                    }
+                }
+                for (auto value : network.connectionWeights)
+                {
+                    if (!std::isfinite(value))
+                    {
+                        throw std::invalid_argument("Invalid Metal neural connection weight");
+                    }
+                }
+                for (auto function : network.activationFunctions)
+                {
+                    if (function >= NEURAL_ACTIVATION_COUNT)
+                    {
+                        throw std::invalid_argument("Invalid Metal neural activation function");
+                    }
+                }
+            }
+            for (auto const& state : sourceNeuralStates)
+            {
+                if (!isValidNeuralState(state))
+                {
+                    throw std::invalid_argument("Invalid Metal neural activity or cell event");
+                }
+            }
+            if ((!sourceCellStates.empty() && sourceCellStates.size() != source.size()) || sourceCreatureStates.size() >= INVALID_INDEX)
+            {
+                throw std::invalid_argument("Metal cell-state counts must match the object population");
+            }
+            if (!sourceEnergies.empty() && sourceEnergies.size() != source.size())
+            {
+                throw std::invalid_argument("Metal object energy count must match the object count");
+            }
+            for (auto const& energy : sourceEnergies)
+            {
+                if (!std::isfinite(energy.energy) || energy.energy < 0 || !std::isfinite(energy.usableEnergy) || energy.usableEnergy < 0
+                    || (energy.flags & ~(ENERGY_DIGESTOR | ENERGY_UNDER_CONSTRUCTION)) != 0)
+                {
+                    throw std::invalid_argument("Invalid Metal object energy");
+                }
+            }
+            if (!sourceProperties.empty() && sourceProperties.size() != source.size())
+            {
+                throw std::invalid_argument("Metal particle property count must match the particle count");
+            }
+            for (auto const& property : sourceProperties)
+            {
+                if (property.type > CELL_PARTICLE || property.color >= COLOR_COUNT)
+                {
+                    throw std::invalid_argument("Invalid Metal particle type");
+                }
+            }
+            std::vector<CreatureStateData> newCreatureData(sourceCreatureStates.begin(), sourceCreatureStates.end());
+            std::unordered_map<std::uint64_t, UInt> creatureIndices;
+            for (std::size_t i = 0; i < newCreatureData.size(); ++i)
+            {
+                auto const& creature = newCreatureData.at(i);
+                if (!creatureIndices.emplace(creature.id, UInt(i)).second || !isValidCreatureState(creature))
+                {
+                    throw std::invalid_argument("Invalid or duplicate Metal creature state");
+                }
+            }
+            auto requireGenes = enableInjectors && std::ranges::any_of(sourceSignalCells, [](auto const& cell) { return cell.type == SIGNAL_INJECTOR_CELL; });
+            if (sourceGeneNodeCounts.size() >= INVALID_INDEX)
+            {
+                throw std::length_error("Too many Metal gene records");
+            }
+            if (requireGenes || !sourceGeneNodeCounts.empty())
+            {
+                for (auto const& creature : newCreatureData)
+                {
+                    if (std::uint64_t(creature.geneStart) + creature.geneCount > sourceGeneNodeCounts.size())
+                    {
+                        throw std::invalid_argument("Metal creature gene range exceeds the uploaded gene table");
+                    }
+                }
+            }
+            if (sourceConstructorGenes.size() >= INVALID_INDEX || sourceConstructorNodes.size() >= INVALID_INDEX
+                || ((enableConstructorPreparation || !sourceConstructorGenes.empty()) && sourceConstructorGenes.size() != sourceGeneNodeCounts.size()))
+            {
+                throw std::invalid_argument("Metal constructor and gene tables differ");
+            }
+            for (std::size_t i = 0; i < sourceConstructorGenes.size(); ++i)
+            {
+                auto const& gene = sourceConstructorGenes[i];
+                if (std::uint64_t(gene.nodeStart) + gene.nodeCount > sourceConstructorNodes.size() || gene.nodeCount != sourceGeneNodeCounts[i]
+                    || gene.transitiveCells > 1000000)
+                {
+                    throw std::invalid_argument("Invalid Metal constructor gene range or cell count");
+                }
+            }
+            for (auto const& node : sourceConstructorNodes)
+            {
+                if (node.available > 1 || node.geneIndex > 65535 || node.numBranches > 255 || node.provideEnergy > 1 || node.separation > 1)
+                {
+                    throw std::invalid_argument("Invalid Metal constructor node");
+                }
+            }
+            if (enableConstructorPreparation)
+            {
+                for (auto const& creature : newCreatureData)
+                {
+                    if (std::uint64_t(creature.geneStart) + creature.geneCount > sourceConstructorGenes.size())
+                    {
+                        throw std::invalid_argument("Metal creature exceeds the constructor gene table");
+                    }
+                }
+            }
+            validateGenomeTemplates(sourceConstructorGenes, sourceConstructorNodes, sourceGenomeGenes, sourceGenomeNodes, sourceGenomeEntries);
+            if (!sourceGenomeStates.empty() || enableGenomeMutation)
+            {
+                validateGenomeStates(sourceGenomeStates, sourceConstructorGenes, sourceGenomeGenes, sourceGenomeNodes, sourceGenomeEntries);
+            }
+            if (enableGenomeMutation && sourceGenomeStates.empty() && !sourceCreatureStates.empty())
+            {
+                throw std::invalid_argument("Metal genome allocation requires complete genome metadata");
+            }
+            if (enableSameCreatureConstruction)
+            {
+                if (sourceGenomeGenes.size() != sourceConstructorGenes.size() || sourceGenomeNodes.size() != sourceConstructorNodes.size())
+                {
+                    throw std::invalid_argument("Metal cell construction requires complete genome templates");
+                }
+                for (auto const& cell : sourceCellStates)
+                {
+                    if (!enableOffspringConstruction && (cell.flags & BIOLOGY_CONSTRUCTOR) != 0
+                        && (cell.constructorGeneIndex == 0 || cell.constructorSeparation != 0))
+                    {
+                        throw std::invalid_argument("Metal offspring construction is not implemented");
+                    }
+                }
+            }
+            if (!sourceGenomeGenes.empty())
+            {
+                for (auto const& creature : newCreatureData)
+                {
+                    if (creature.geneCount != 0
+                        && (creature.geneStart >= sourceGenomeGenes.size() || sourceGenomeGenes[creature.geneStart].genomeStart != creature.geneStart
+                            || sourceGenomeGenes[creature.geneStart].genomeSize != creature.geneCount))
+                    {
+                        throw std::invalid_argument("Metal creature and genome template ranges differ");
+                    }
+                }
+            }
+            auto newGenomeGenes = makeBuffer(sourceGenomeGenes.size_bytes());
+            auto newGenomeStates = makeBuffer(std::max(sourceGenomeStates.size_bytes(), sizeof(GenomeStateData)));
+            if (!sourceGenomeStates.empty())
+            {
+                std::memcpy(newGenomeStates.contents, sourceGenomeStates.data(), sourceGenomeStates.size_bytes());
+            }
+            auto newGenomeNodes = makeBuffer(std::max(sourceGenomeNodes.size_bytes(), sizeof(GenomeNodeTemplate)));
+            auto newGenomeEntries = makeBuffer(sourceGenomeEntries.size_bytes());
+            if (!sourceGenomeGenes.empty())
+            {
+                std::memcpy(newGenomeGenes.contents, sourceGenomeGenes.data(), sourceGenomeGenes.size_bytes());
+            }
+            if (!sourceGenomeNodes.empty())
+            {
+                std::memcpy(newGenomeNodes.contents, sourceGenomeNodes.data(), sourceGenomeNodes.size_bytes());
+            }
+            if (!sourceGenomeEntries.empty())
+            {
+                std::memcpy(newGenomeEntries.contents, sourceGenomeEntries.data(), sourceGenomeEntries.size_bytes());
+            }
+            auto newConstructorGenes = makeBuffer(sourceConstructorGenes.size_bytes());
+            auto newConstructorNodes = makeBuffer(sourceConstructorNodes.size_bytes());
+            if (!sourceConstructorGenes.empty())
+            {
+                std::memcpy(newConstructorGenes.contents, sourceConstructorGenes.data(), sourceConstructorGenes.size_bytes());
+            }
+            if (!sourceConstructorNodes.empty())
+            {
+                std::memcpy(newConstructorNodes.contents, sourceConstructorNodes.data(), sourceConstructorNodes.size_bytes());
+            }
+            auto newConstructorCompleted = makeBuffer(enableConstructorPreparation ? source.size() * sizeof(UInt) : 0);
+            auto newConstructorRemaining = makeBuffer(sizeof(UInt));
+            auto newConstructorRequests = makeBuffer(CONSTRUCTOR_REQUEST_COUNT * sizeof(UInt));
+            auto newGeneNodeCounts = makeBuffer(sourceGeneNodeCounts.size_bytes());
+            if (!sourceGeneNodeCounts.empty())
+            {
+                std::memcpy(newGeneNodeCounts.contents, sourceGeneNodeCounts.data(), sourceGeneNodeCounts.size_bytes());
+            }
+            std::vector<CellStateData> newCellData(source.size());
+            if (!sourceCellStates.empty())
+            {
+                std::ranges::copy(sourceCellStates, newCellData.begin());
+            }
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto& cell = newCellData.at(i);
+                if (!isValidCellState(cell) || (cell.constructorOffspringIndex != INVALID_INDEX && cell.constructorOffspringIndex >= newCreatureData.size()))
+                {
+                    throw std::invalid_argument("Invalid Metal cell state");
+                }
+                if (sourceProperties.empty() || sourceProperties[i].type != CELL_PARTICLE)
+                {
+                    continue;
+                }
+                auto const& property = sourceProperties[i];
+                if (enableNeuralSignals && source[i].connectionCount > CONNECTION_LIMIT)
+                {
+                    throw std::invalid_argument("Metal neural cells support at most six connections");
+                }
+                auto creatureId = std::uint64_t(property.creatureIdLow) | (std::uint64_t(property.creatureIdHigh) << 32);
+                if (sourceCellStates.empty() && !sourceEnergies.empty() && (sourceEnergies[i].flags & ENERGY_UNDER_CONSTRUCTION) != 0)
+                {
+                    cell.state = BIOLOGY_UNDER_CONSTRUCTION;
+                }
+                if (cell.creatureIndex == INVALID_INDEX)
+                {
+                    auto found = creatureIndices.find(creatureId);
+                    if (found == creatureIndices.end())
+                    {
+                        auto index = UInt(newCreatureData.size());
+                        creatureIndices.emplace(creatureId, index);
+                        newCreatureData.push_back({creatureId, 0, 1, 0, 0});
+                        cell.creatureIndex = index;
+                    }
+                    else
+                    {
+                        cell.creatureIndex = found->second;
+                    }
+                }
+                if (cell.creatureIndex >= newCreatureData.size() || newCreatureData.at(cell.creatureIndex).id != creatureId)
+                {
+                    throw std::invalid_argument("Metal cell refers to an invalid creature state");
+                }
+                if (cell.constructorOffspringIndex != INVALID_INDEX)
+                {
+                    auto const& offspring = newCreatureData.at(cell.constructorOffspringIndex);
+                    auto const& parent = newCreatureData.at(cell.creatureIndex);
+                    if (cell.constructorOffspringIndex != cell.creatureIndex && offspring.ancestorId != parent.id)
+                    {
+                        throw std::invalid_argument("Metal constructor cache refers to an unrelated creature");
+                    }
+                }
+            }
+            if (!sourceGenomeStates.empty())
+            {
+                for (auto const& creature : newCreatureData)
+                {
+                    if (creature.genomeId == 0 && creature.geneCount == 0)
+                    {
+                        continue;
+                    }
+                    auto genome = std::ranges::find(sourceGenomeStates, creature.genomeId, &GenomeStateData::id);
+                    if (genome == sourceGenomeStates.end() || genome->geneStart != creature.geneStart || genome->geneCount != creature.geneCount)
+                    {
+                        throw std::invalid_argument("Metal creature does not match its genome metadata");
+                    }
+                }
+            }
+            if (enableInstantCellRemoval)
+            {
+                std::vector<UInt> memberCounts(newCreatureData.size());
+                for (std::size_t i = 0; i < source.size(); ++i)
+                {
+                    if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE)
+                    {
+                        ++memberCounts.at(newCellData.at(i).creatureIndex);
+                    }
+                }
+                for (std::size_t i = 0; i < newCreatureData.size(); ++i)
+                {
+                    if (sourceCreatureStates.empty())
+                    {
+                        newCreatureData.at(i).numCells = memberCounts.at(i);
+                    }
+                    else if (newCreatureData.at(i).numCells < memberCounts.at(i))
+                    {
+                        throw std::invalid_argument("Metal removal requires creature cell counts covering all uploaded members");
+                    }
+                }
+            }
+            if (source.size() >= INVALID_INDEX || sourceConnections.size() >= INVALID_INDEX)
+            {
+                throw std::length_error("Too many particles or connections for Metal indices");
+            }
+            std::vector<bool> connectionUsed(sourceConnections.size());
+            std::vector<IndexRange> ranges(source.size(), IndexRange{0, 0});
+            for (auto const& particle : source)
+            {
+                if (!isFinite(particle.position) || !isFinite(particle.velocity) || !std::isfinite(particle.stiffness) || particle.stiffness < 0
+                    || (particle.flags & ~(STATIC_PARTICLE | DETACHED_PARTICLE | STICKY_PARTICLE)) != 0 || particle.connectionStart > sourceConnections.size()
+                    || particle.connectionCount > sourceConnections.size() - particle.connectionStart)
+                {
+                    throw std::invalid_argument("Invalid Metal particle or connection range");
+                }
+                for (UInt i = 0; i < particle.connectionCount; ++i)
+                {
+                    auto connectionIndex = particle.connectionStart + i;
+                    if (connectionUsed.at(connectionIndex))
+                    {
+                        throw std::invalid_argument("Metal particle connection ranges must not overlap");
+                    }
+                    connectionUsed.at(connectionIndex) = true;
+                    for (UInt j = 0; j < i; ++j)
+                    {
+                        if (sourceConnections[particle.connectionStart + j].particleIndex == sourceConnections[connectionIndex].particleIndex)
+                        {
+                            throw std::invalid_argument("Metal particles cannot have duplicate connections to the same target");
+                        }
+                    }
+                }
+            }
+            for (auto const& connection : sourceConnections)
+            {
+                if (connection.particleIndex >= source.size() || !std::isfinite(connection.distance) || connection.distance < 0
+                    || !std::isfinite(connection.angleFromPrevious) || connection.angleFromPrevious < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal connection");
+                }
+            }
+
+            std::vector<Particle> growingParticles;
+            std::vector<Connection> growingConnections;
+            if (usesConnectionSlots())
+            {
+                if (source.size() > (INVALID_INDEX - 1u) / CONNECTION_LIMIT)
+                {
+                    throw std::length_error("Metal growing connection storage exceeds the index range");
+                }
+                growingParticles.assign(source.begin(), source.end());
+                growingConnections.resize(source.size() * CONNECTION_LIMIT);
+                for (std::size_t i = 0; i < source.size(); ++i)
+                {
+                    auto const& particle = source[i];
+                    if (particle.connectionCount > CONNECTION_LIMIT)
+                    {
+                        throw std::invalid_argument("Metal fusion permits at most six connections per object");
+                    }
+                    auto start = UInt(i * CONNECTION_LIMIT);
+                    if (particle.connectionCount != 0)
+                    {
+                        std::copy_n(sourceConnections.begin() + particle.connectionStart, particle.connectionCount, growingConnections.begin() + start);
+                    }
+                    growingParticles.at(i).connectionStart = start;
+                }
+                source = growingParticles;
+                sourceConnections = growingConnections;
+            }
+
+            for (auto const& particle : source)
+            {
+                for (UInt i = 0; i < particle.connectionCount; ++i)
+                {
+                    ++ranges.at(sourceConnections[particle.connectionStart + i].particleIndex).count;
+                }
+            }
+            UInt incomingCount = 0;
+            for (auto& range : ranges)
+            {
+                range.start = incomingCount;
+                incomingCount += range.count;
+            }
+            std::vector<IncomingConnection> incoming(incomingCount);
+            std::vector<UInt> nextOffsets(source.size());
+            for (auto const& particle : source)
+            {
+                for (UInt i = 0; i < particle.connectionCount; ++i)
+                {
+                    auto current = particle.connectionStart + i;
+                    auto next = particle.connectionStart + (i + 1) % particle.connectionCount;
+                    auto target = sourceConnections[current].particleIndex;
+                    incoming.at(ranges.at(target).start + nextOffsets.at(target)++) = {current, next};
+                }
+            }
+            auto [pairs, batches] = makeFrictionBatches(source, sourceConnections, parameters.innerFriction != 0 && !usesConnectionSlots());
+
+            auto newParticles = makeBuffer(source.size_bytes());
+            auto newConnections = makeBuffer(sourceConnections.size_bytes());
+            auto newInitialAccelerations = makeBuffer(source.size() * sizeof(Float2));
+            auto newUpdatedAccelerations = makeBuffer(source.size() * sizeof(Float2));
+            auto newGridEntries = makeBuffer(source.size() * sizeof(GridEntry));
+            auto newNeighborCounts = makeBuffer(source.size() * sizeof(UInt));
+            auto newAngularForces = makeBuffer(sourceConnections.size() * sizeof(AngularForces));
+            auto newIncomingRanges = makeBuffer(ranges.size() * sizeof(IndexRange));
+            auto newIncomingConnections = makeBuffer((usesConnectionSlots() ? sourceConnections.size() : incoming.size()) * sizeof(IncomingConnection));
+            auto newProperties = makeBuffer(source.size() * sizeof(ParticleProperties));
+            auto newObjectEnergies = makeBuffer(source.size() * sizeof(ObjectEnergy));
+            auto newCellStates = makeBuffer(newCellData.size() * sizeof(CellStateData));
+            auto newCreatureStates = makeBuffer(newCreatureData.size() * sizeof(CreatureStateData));
+            auto newFutureCellStates = makeBuffer(enableCellStates ? source.size() * sizeof(FutureCellState) : 0);
+            auto newCellEnergyFlowProposals = makeBuffer(enableCellEnergyFlow ? source.size() * sizeof(EnergyFlowProposal) : 0);
+            auto newNeuralNetworks = makeBuffer(source.size() * sizeof(NeuralNetworkData));
+            auto newNeuralStates = makeBuffer(source.size() * sizeof(NeuralStateData));
+            auto newFutureNeuralActivity = makeBuffer(enableNeuralSignals ? source.size() * sizeof(NeuralActivityData) : 0);
+            auto newSignalCells = makeBuffer(source.size() * sizeof(SignalCellData));
+            auto newSignalEntries = makeBuffer(sourceSignalEntries.size_bytes());
+            auto signalDestination = static_cast<SignalCellData*>(newSignalCells.contents);
+            UInt newSenders = 0;
+            UInt newReceivers = 0;
+            UInt newCommunicationRange = 0;
+            std::vector<UInt> newSensorIndices;
+            UInt newAttackerCount = 0;
+            UInt newInjectorCount = 0;
+            UInt newMuscleCount = 0;
+            bool newDetonators = enableSameCreatureConstruction;
+            bool newReconnectors = enableSameCreatureConstruction;
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto cell = sourceSignalCells.empty() ? SignalCellData{} : sourceSignalCells[i];
+                newDetonators = newDetonators || (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_DETONATOR_CELL);
+                newReconnectors =
+                    newReconnectors || (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_RECONNECTOR_CELL);
+                std::memcpy(signalDestination + i, &cell, sizeof(cell));
+                if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_ATTACKER_CELL)
+                {
+                    ++newAttackerCount;
+                }
+                if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_INJECTOR_CELL)
+                {
+                    ++newInjectorCount;
+                }
+                if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_MUSCLE_CELL)
+                {
+                    ++newMuscleCount;
+                }
+                if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_SENSOR_CELL)
+                {
+                    newSensorIndices.push_back(UInt(i));
+                }
+                if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && cell.type == SIGNAL_COMMUNICATOR_CELL)
+                {
+                    if (cell.mode == COMMUNICATOR_SENDER)
+                    {
+                        ++newSenders;
+                        newCommunicationRange = std::max(newCommunicationRange, cell.senderRange);
+                    }
+                    else
+                    {
+                        ++newReceivers;
+                    }
+                }
+            }
+            auto removalSize = enableInstantCellRemoval ? source.size() : 0;
+            auto newVoidExecuted = makeBuffer(enableVoids ? source.size() * sizeof(UInt) : 0);
+            auto detonatorSize = enableDetonators && newDetonators ? source.size() : 0;
+            auto newDetonatorActions = makeBuffer(detonatorSize * sizeof(DetonatorAction));
+            auto cellGridSize =
+                enableSameCreatureConstruction || (enableDetonators && newDetonators) || (enableReconnectors && newReconnectors) ? source.size() : 0;
+            auto newCellFunctionGridEntries = makeBuffer(cellGridSize * sizeof(GridEntry));
+            auto newCellFunctionGridHeads = makeBuffer(cellGridSize != 0 ? std::size_t(parameters.gridCellCount) * sizeof(UInt) : 0);
+            auto newReconnectorTargets = makeBuffer(enableReconnectors && newReconnectors ? source.size() * sizeof(UInt) : 0);
+            auto newRemovalFlags = makeBuffer(removalSize * sizeof(UInt));
+            auto newSurvivorFlags = makeBuffer(removalSize * sizeof(UInt));
+            auto newCompactedSensorFlags = makeBuffer(removalSize * sizeof(UInt));
+            auto newRemovalEmissionFlags = makeBuffer(removalSize * sizeof(UInt));
+            auto newRemovalProposals = makeBuffer(removalSize * sizeof(EnergyParticle));
+            auto newRemovalParticles = makeBuffer(removalSize * sizeof(EnergyParticle));
+            auto newRemovalMetadata = makeBuffer(removalSize * sizeof(EnergyMetadata));
+            auto newRemovalRandomOutput = makeBuffer(removalSize * sizeof(RandomState));
+            auto newRemovalBudgetIndices = makeBuffer(enableBackflow ? removalSize * sizeof(UInt) : 0);
+            auto newRemovalRandomStates = makeBuffer(removalSize * sizeof(RandomState));
+            for (std::size_t i = 0; i < removalSize; ++i)
+            {
+                auto id = randomObjectId(i);
+                static_cast<RandomState*>(newRemovalRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0x9fb21c651e98df25ull, id);
+            }
+            auto newMuscleCells = makeBuffer(source.size() * sizeof(MuscleCellData));
+            auto muscleDestination = static_cast<MuscleCellData*>(newMuscleCells.contents);
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto muscle = sourceMuscleCells.empty() ? MuscleCellData{} : sourceMuscleCells[i];
+                std::memcpy(muscleDestination + i, &muscle, sizeof(muscle));
+            }
+            auto newSensorCells = makeBuffer(source.size() * sizeof(SensorCellData));
+            auto newSensorRandomStates = makeBuffer(enableSensors ? source.size() * sizeof(RandomState) : 0);
+            auto sensorDestination = static_cast<SensorCellData*>(newSensorCells.contents);
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto sensor = sourceSensorCells.empty() ? SensorCellData{} : sourceSensorCells[i];
+                std::memcpy(sensorDestination + i, &sensor, sizeof(sensor));
+                if (enableSensors)
+                {
+                    auto id = randomObjectId(i);
+                    static_cast<RandomState*>(newSensorRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0xd1b54a32d192ed03ull, id);
+                }
+            }
+            auto sensorCapacity = enableSameCreatureConstruction ? source.size() : newSensorIndices.size();
+            auto newSensorIndexBuffer = makeBuffer(sensorCapacity * sizeof(UInt));
+            if (!newSensorIndices.empty())
+            {
+                std::memcpy(newSensorIndexBuffer.contents, newSensorIndices.data(), newSensorIndices.size() * sizeof(UInt));
+            }
+            if (sensorCapacity > (INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT)
+            {
+                throw std::length_error("Metal sensor tag indexing exceeds the index limit");
+            }
+            auto newSensorDetections = makeBuffer(sensorCapacity * SENSOR_TAG_LIMIT * sizeof(SensorDetectionData));
+            auto newSensorDetectionCounts = makeBuffer(newCreatureData.size() * sizeof(UInt));
+            auto newSensorDetectionRanges = makeBuffer(newCreatureData.size() * sizeof(IndexRange));
+            auto newSensorDetectionCursors = makeBuffer(newCreatureData.size() * sizeof(UInt));
+            auto newSensorDetectionIndices = makeBuffer(sensorCapacity * SENSOR_TAG_LIMIT * sizeof(UInt));
+            auto newSensorDetectionScanLevels = makeScanLevels(UInt(newCreatureData.size()));
+            std::memset(newSensorDetectionRanges.contents, 0, newSensorDetectionRanges.length);
+            std::fill_n(
+                static_cast<SensorDetectionData*>(newSensorDetections.contents),
+                newSensorIndices.size() * SENSOR_TAG_LIMIT,
+                SensorDetectionData{INVALID_INDEX, 0, 0, 0});
+            auto densityCount = std::size_t(parameters.gridWidth / 8) * (parameters.gridHeight / 8);
+            auto tileWordCount = std::size_t((parameters.gridWidth + 24) / 8) * ((parameters.gridHeight + 24) / 8) * 2;
+            auto blockCount = std::size_t((parameters.gridWidth + 31) / 32) * ((parameters.gridHeight + 31) / 32);
+            auto prepareAttackers = enableAttackers && (newAttackerCount != 0 || enableSameCreatureConstruction);
+            auto prepareInjectors = enableInjectors && (newInjectorCount != 0 || enableSameCreatureConstruction);
+            auto prepareSensorGrid = (enableSensors && (!newSensorIndices.empty() || enableSameCreatureConstruction)) || prepareAttackers || prepareInjectors;
+            auto newSensorDensities = makeBuffer(prepareSensorGrid ? densityCount * sizeof(SensorDensitySlot) : 0);
+            auto newSensorTiles = makeBuffer(prepareSensorGrid ? tileWordCount * sizeof(UInt) : 0);
+            auto newSensorBlocks = makeBuffer(prepareSensorGrid ? blockCount * sizeof(UInt) : 0);
+            auto newSensorHeads = makeBuffer(prepareSensorGrid ? std::size_t(parameters.gridCellCount) * sizeof(UInt) : 0);
+            auto newSensorLinks = makeBuffer(prepareSensorGrid ? source.size() * sizeof(UInt) : 0);
+            auto newSensorGridCount = makeBuffer(sizeof(UInt));
+            auto attackerSize = prepareAttackers ? source.size() : 0;
+            auto newAttackerEvents = makeBuffer(attackerSize * sizeof(UInt));
+            auto newAttackerResults = makeBuffer(source.size() * sizeof(AttackerResult));
+            std::memset(newAttackerResults.contents, 0, newAttackerResults.length);
+            auto newAttackerRandom = makeBuffer(attackerSize * sizeof(RandomState));
+            for (std::size_t i = 0; i < attackerSize; ++i)
+            {
+                auto id = randomObjectId(i);
+                static_cast<RandomState*>(newAttackerRandom.contents)[i] = makeRandom(randomSeed ^ id ^ 0x8cb92ba72f3d8dd7ull, id);
+            }
+            auto newAttackerFlags = makeBuffer(attackerSize * sizeof(UInt));
+            auto newAttackerProposals = makeBuffer(attackerSize * sizeof(EnergyParticle));
+            auto newAttackerParticles = makeBuffer(attackerSize * sizeof(EnergyParticle));
+            auto newAttackerMetadata = makeBuffer(attackerSize * sizeof(EnergyMetadata));
+            auto newAttackerRandomOutput = makeBuffer(attackerSize * sizeof(RandomState));
+            auto newAttackerBudgetIndices = makeBuffer(enableBackflow ? attackerSize * sizeof(UInt) : 0);
+            auto muscleSize = enableMuscles && (newMuscleCount != 0 || enableSameCreatureConstruction) ? source.size() : 0;
+            auto newMuscleResults = makeBuffer(source.size() * sizeof(MuscleResult));
+            std::memset(newMuscleResults.contents, 0, newMuscleResults.length);
+            auto newMuscleRandom = makeBuffer(muscleSize * sizeof(RandomState));
+            for (std::size_t i = 0; i < muscleSize; ++i)
+            {
+                auto id = randomObjectId(i);
+                static_cast<RandomState*>(newMuscleRandom.contents)[i] = makeRandom(randomSeed ^ id ^ 0xa24baed4963ee407ull, id);
+            }
+            auto newMuscleFlags = makeBuffer(muscleSize * sizeof(UInt));
+            auto newMuscleProposals = makeBuffer(muscleSize * sizeof(EnergyParticle));
+            auto newMuscleParticles = makeBuffer(muscleSize * sizeof(EnergyParticle));
+            auto newMuscleMetadata = makeBuffer(muscleSize * sizeof(EnergyMetadata));
+            auto newMuscleRandomOutput = makeBuffer(muscleSize * sizeof(RandomState));
+            auto newMuscleBudgetIndices = makeBuffer(enableBackflow ? muscleSize * sizeof(UInt) : 0);
+            auto injectorSize = prepareInjectors ? source.size() : 0;
+            auto newInjectorResults = makeBuffer(source.size() * sizeof(InjectorResult));
+            auto newInjectorOwners = makeBuffer(injectorSize * sizeof(UInt));
+            auto newInjectorCloneFlags = makeBuffer(injectorSize * sizeof(UInt));
+            auto newInjectorBirthFlags = makeBuffer(injectorSize * sizeof(UInt));
+            auto newInjectorCostFlags = makeBuffer(injectorSize * sizeof(UInt));
+            auto newInjectorCostProposals = makeBuffer(injectorSize * sizeof(EnergyParticle));
+            auto newInjectorCostParticles = makeBuffer(injectorSize * sizeof(EnergyParticle));
+            auto newInjectorCostMetadata = makeBuffer(injectorSize * sizeof(EnergyMetadata));
+            auto newInjectorCostRandomOutput = makeBuffer(injectorSize * sizeof(RandomState));
+            auto newInjectorCostBudgetIndices = makeBuffer(injectorSize * sizeof(UInt));
+            auto newInjectorRandomStates = makeBuffer(injectorSize * sizeof(RandomState));
+            std::memset(newInjectorResults.contents, 0, newInjectorResults.length);
+            for (std::size_t i = 0; i < injectorSize; ++i)
+            {
+                auto id = randomObjectId(i);
+                static_cast<RandomState*>(newInjectorRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0x589965cc75374cc3ull, id);
+            }
+            if (!sourceSignalEntries.empty())
+            {
+                std::memcpy(newSignalEntries.contents, sourceSignalEntries.data(), sourceSignalEntries.size_bytes());
+            }
+            auto networkDestination = static_cast<NeuralNetworkData*>(newNeuralNetworks.contents);
+            auto neuralDestination = static_cast<NeuralStateData*>(newNeuralStates.contents);
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto network = sourceNeuralNetworks.empty() ? NeuralNetworkData{} : sourceNeuralNetworks[i];
+                auto state = sourceNeuralStates.empty() ? NeuralStateData{} : sourceNeuralStates[i];
+                std::memcpy(networkDestination + i, &network, sizeof(network));
+                std::memcpy(neuralDestination + i, &state, sizeof(state));
+            }
+            if (!newCellData.empty())
+            {
+                std::memcpy(newCellStates.contents, newCellData.data(), newCellData.size() * sizeof(CellStateData));
+            }
+            if (!newCreatureData.empty())
+            {
+                std::memcpy(newCreatureStates.contents, newCreatureData.data(), newCreatureData.size() * sizeof(CreatureStateData));
+            }
+            auto newObjectEnergyLocks = makeBuffer(enableEnergyAbsorption ? source.size() * sizeof(UInt) : 0);
+            auto radiationSize = enableRadiation ? source.size() : 0;
+            auto newRadiationRandom = makeBuffer(radiationSize * sizeof(RandomState));
+            auto newRadiationFlags = makeBuffer(radiationSize * sizeof(UInt));
+            auto newRadiationLosses = makeBuffer(radiationSize * sizeof(Float2));
+            auto newRadiationProposals = makeBuffer(radiationSize * sizeof(EnergyParticle));
+            auto newRadiationParticles = makeBuffer(radiationSize * sizeof(EnergyParticle));
+            auto newRadiationMetadata = makeBuffer(radiationSize * sizeof(EnergyMetadata));
+            auto newRadiationRandomOutput = makeBuffer(radiationSize * sizeof(RandomState));
+            auto newRadiationBudgetIndices = makeBuffer(enableBackflow ? radiationSize * sizeof(UInt) : 0);
+            auto newDensities = makeBuffer(source.size() * sizeof(float));
+            auto newSphResults = makeBuffer(source.size() * sizeof(SphResult));
+            auto newBoundaryForces = makeBuffer(source.size() * sizeof(Float2));
+            auto newFrictionPairs = makeBuffer(pairs.size() * sizeof(FrictionPair));
+            auto newDeletionFlags = makeBuffer(sourceConnections.size() * sizeof(UInt));
+            auto newRemovedConnections = makeBuffer(sizeof(UInt));
+            auto newIncomingCounts = makeBuffer(source.size() * sizeof(UInt));
+            auto newRandomStates = makeBuffer(source.size() * sizeof(RandomState));
+            auto newForceDecayFlags = makeBuffer(source.size() * sizeof(UInt));
+            auto candidateCapacity = enableFusion ? UInt(1000 + source.size() / 2) : 0u;
+            auto newFusionCandidates = makeBuffer(std::size_t(candidateCapacity) * sizeof(FusionCandidate));
+            auto newFusionCounters = makeBuffer(2 * sizeof(UInt));
+            auto newAddedConnections = makeBuffer(sizeof(UInt));
+            auto newConnectionLocks = makeBuffer(usesConnectionSlots() ? source.size() * sizeof(UInt) : 0);
+            auto newFrictionCompleted = makeBuffer(usesConnectionSlots() ? sourceConnections.size() * sizeof(UInt) : 0);
+            auto newFrictionRemaining = makeBuffer(sizeof(UInt));
+            auto rigidSize = enableRigidity ? source.size() : 0;
+            auto newRigidLabels = makeBuffer(rigidSize * sizeof(UInt));
+            auto newRigidCounts = makeBuffer(rigidSize * sizeof(UInt));
+            auto newRigidBoundaries = makeBuffer(rigidSize * sizeof(UInt));
+            auto newRigidClusters = makeBuffer(rigidSize * sizeof(RigidCluster));
+            auto newRigidRanges = makeBuffer(rigidSize * sizeof(IndexRange));
+            auto newRigidMembers = makeBuffer(rigidSize * sizeof(UInt));
+            auto newRigidTasks = makeBuffer(rigidSize * sizeof(UInt));
+            auto newRigidIndirectArguments = makeBuffer(3 * sizeof(UInt));
+            auto randomDestination = static_cast<RandomState*>(newRandomStates.contents);
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                randomDestination[i] = makeRandom(randomSeed, UInt64(i));
+            }
+            std::memset(newForceDecayFlags.contents, 0, source.size() * sizeof(UInt));
+            auto newScanLevels = makeScanLevels(UInt(source.size()));
+            if (!pairs.empty())
+            {
+                std::memcpy(newFrictionPairs.contents, pairs.data(), pairs.size() * sizeof(FrictionPair));
+            }
+            if (sourceProperties.empty())
+            {
+                std::fill_n(static_cast<ParticleProperties*>(newProperties.contents), source.size(), ParticleProperties{SOLID_PARTICLE, 0, 0, 0});
+            }
+            else
+            {
+                std::memcpy(newProperties.contents, sourceProperties.data(), sourceProperties.size_bytes());
+            }
+            std::fill_n(static_cast<float*>(newDensities.contents), source.size(), 1.0f);
+            if (sourceEnergies.empty())
+            {
+                std::fill_n(static_cast<ObjectEnergy*>(newObjectEnergies.contents), source.size(), ObjectEnergy{});
+            }
+            else
+            {
+                std::memcpy(newObjectEnergies.contents, sourceEnergies.data(), sourceEnergies.size_bytes());
+            }
+            std::uint64_t newMaxObjectId = 0;
+            auto objectEnergyDestination = static_cast<ObjectEnergy*>(newObjectEnergies.contents);
+            auto radiationRandomDestination = static_cast<RandomState*>(newRadiationRandom.contents);
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                if (!sourceObjectIds.empty())
+                {
+                    objectEnergyDestination[i].id = sourceObjectIds[i];
+                }
+                else if (sourceEnergies.empty())
+                {
+                    objectEnergyDestination[i].id = std::uint64_t(i + 1);
+                }
+                auto id = objectEnergyDestination[i].id;
+                newMaxObjectId = std::max(newMaxObjectId, id);
+                if (!sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE && !sourceCellStates.empty())
+                {
+                    objectEnergyDestination[i].flags = (objectEnergyDestination[i].flags & ~UInt(ENERGY_UNDER_CONSTRUCTION))
+                        | (newCellData.at(i).state == BIOLOGY_UNDER_CONSTRUCTION ? UInt(ENERGY_UNDER_CONSTRUCTION) : 0u);
+                }
+                if (enableRadiation)
+                {
+                    radiationRandomDestination[i] = makeRandom(randomSeed ^ id ^ 0x9e3779b97f4a7c15ull, UInt64(i));
+                }
+            }
+            if (!source.empty())
+            {
+                auto* destination = static_cast<Particle*>(newParticles.contents);
+                std::memcpy(destination, source.data(), source.size_bytes());
+                for (std::size_t i = 0; i < source.size(); ++i)
+                {
+                    auto& position = destination[i].position;
+                    position.x = std::fmod(position.x, parameters.worldSize.x);
+                    position.y = std::fmod(position.y, parameters.worldSize.y);
+                    if (position.x < 0)
+                    {
+                        position.x += parameters.worldSize.x;
+                    }
+                    if (position.y < 0)
+                    {
+                        position.y += parameters.worldSize.y;
+                    }
+                }
+            }
+            if (!sourceConnections.empty())
+            {
+                std::memcpy(newConnections.contents, sourceConnections.data(), sourceConnections.size_bytes());
+            }
+            if (!ranges.empty())
+            {
+                std::memcpy(newIncomingRanges.contents, ranges.data(), ranges.size() * sizeof(IndexRange));
+            }
+            if (!incoming.empty())
+            {
+                std::memcpy(newIncomingConnections.contents, incoming.data(), incoming.size() * sizeof(IncomingConnection));
+            }
+            particles = newParticles;
+            connections = newConnections;
+            randomStates = newRandomStates;
+            forceDecayFlags = newForceDecayFlags;
+            fusionCandidates = newFusionCandidates;
+            fusionCounters = newFusionCounters;
+            addedConnections = newAddedConnections;
+            connectionLocks = newConnectionLocks;
+            frictionCompleted = newFrictionCompleted;
+            frictionRemaining = newFrictionRemaining;
+            rigidLabels = newRigidLabels;
+            rigidCounts = newRigidCounts;
+            rigidBoundaries = newRigidBoundaries;
+            rigidClusters = newRigidClusters;
+            rigidRanges = newRigidRanges;
+            rigidMembers = newRigidMembers;
+            rigidTasks = newRigidTasks;
+            rigidIndirectArguments = newRigidIndirectArguments;
+            hasRigidityResult = false;
+            initialAccelerations = newInitialAccelerations;
+            updatedAccelerations = newUpdatedAccelerations;
+            gridEntries = newGridEntries;
+            neighborCounts = newNeighborCounts;
+            angularForces = newAngularForces;
+            incomingRanges = newIncomingRanges;
+            incomingConnections = newIncomingConnections;
+            properties = newProperties;
+            objectEnergies = newObjectEnergies;
+            cellStates = newCellStates;
+            creatureStates = newCreatureStates;
+            futureCellStates = newFutureCellStates;
+            cellEnergyFlowProposals = newCellEnergyFlowProposals;
+            neuralNetworks = newNeuralNetworks;
+            neuralStates = newNeuralStates;
+            futureNeuralActivity = newFutureNeuralActivity;
+            signalCells = newSignalCells;
+            signalEntries = newSignalEntries;
+            signalEntryCount = UInt(sourceSignalEntries.size());
+            sensorCells = newSensorCells;
+            muscleCells = newMuscleCells;
+            voidExecuted = newVoidExecuted;
+            uploadedDetonators = newDetonators;
+            uploadedReconnectors = newReconnectors;
+            reconnectorTargets = newReconnectorTargets;
+            detonatorActions = newDetonatorActions;
+            cellFunctionGridHeads = newCellFunctionGridHeads;
+            cellFunctionGridEntries = newCellFunctionGridEntries;
+            objectRemovalFlags = newRemovalFlags;
+            objectSurvivorFlags = newSurvivorFlags;
+            compactedSensorFlags = newCompactedSensorFlags;
+            removalEmissionFlags = newRemovalEmissionFlags;
+            removalProposals = newRemovalProposals;
+            removalParticles = newRemovalParticles;
+            removalMetadata = newRemovalMetadata;
+            removalRandomOutput = newRemovalRandomOutput;
+            removalBudgetIndices = newRemovalBudgetIndices;
+            removalRandomStates = newRemovalRandomStates;
+            sensorIndices = newSensorIndexBuffer;
+            sensorRandomStates = newSensorRandomStates;
+            sensorDetections = newSensorDetections;
+            sensorDetectionCounts = newSensorDetectionCounts;
+            sensorDetectionRanges = newSensorDetectionRanges;
+            sensorDetectionCursors = newSensorDetectionCursors;
+            sensorDetectionIndices = newSensorDetectionIndices;
+            sensorDetectionScanLevels = std::move(newSensorDetectionScanLevels);
+            sensorDensities = newSensorDensities;
+            sensorTiles = newSensorTiles;
+            sensorBlocks = newSensorBlocks;
+            sensorHeads = newSensorHeads;
+            sensorLinks = newSensorLinks;
+            sensorGridCount = newSensorGridCount;
+            sensorGridResetCount = UInt(std::max({densityCount, tileWordCount, blockCount}));
+            sensorCount = UInt(newSensorIndices.size());
+            muscleCount = newMuscleCount;
+            muscleResults = newMuscleResults;
+            muscleRandomStates = newMuscleRandom;
+            muscleCostFlags = newMuscleFlags;
+            muscleCostProposals = newMuscleProposals;
+            muscleCostParticles = newMuscleParticles;
+            muscleCostMetadata = newMuscleMetadata;
+            muscleCostRandomOutput = newMuscleRandomOutput;
+            muscleCostBudgetIndices = newMuscleBudgetIndices;
+            attackerCount = newAttackerCount;
+            attackerEvents = newAttackerEvents;
+            attackerResults = newAttackerResults;
+            attackerRandomStates = newAttackerRandom;
+            attackerCostFlags = newAttackerFlags;
+            attackerCostProposals = newAttackerProposals;
+            attackerCostParticles = newAttackerParticles;
+            attackerCostMetadata = newAttackerMetadata;
+            attackerCostRandomOutput = newAttackerRandomOutput;
+            attackerCostBudgetIndices = newAttackerBudgetIndices;
+            communicationSenders = newSenders;
+            communicationReceivers = newReceivers;
+            communicationRange = newCommunicationRange;
+            injectorCount = newInjectorCount;
+            geneNodeCounts = newGeneNodeCounts;
+            constructorGenes = newConstructorGenes;
+            constructorNodes = newConstructorNodes;
+            genomeStates = newGenomeStates;
+            genomeCount = UInt(sourceGenomeStates.size());
+            genomeGenes = newGenomeGenes;
+            genomeNodes = newGenomeNodes;
+            genomeEntries = newGenomeEntries;
+            genomeGeneCount = UInt(sourceGenomeGenes.size());
+            genomeNodeCount = UInt(sourceGenomeNodes.size());
+            genomeEntryCount = UInt(sourceGenomeEntries.size());
+            constructorCompleted = newConstructorCompleted;
+            constructorRemaining = newConstructorRemaining;
+            constructorRequests = newConstructorRequests;
+            creatureCapacity = UInt(newCreatureData.size());
+            injectorResults = newInjectorResults;
+            injectorOwners = newInjectorOwners;
+            injectorCloneFlags = newInjectorCloneFlags;
+            injectorBirthFlags = newInjectorBirthFlags;
+            injectorCostFlags = newInjectorCostFlags;
+            injectorCostProposals = newInjectorCostProposals;
+            injectorCostParticles = newInjectorCostParticles;
+            injectorCostMetadata = newInjectorCostMetadata;
+            injectorCostRandomOutput = newInjectorCostRandomOutput;
+            injectorCostBudgetIndices = newInjectorCostBudgetIndices;
+            injectorRandomStates = newInjectorRandomStates;
+            creatureCount = UInt(newCreatureData.size());
+            objectEnergyLocks = newObjectEnergyLocks;
+            radiationRandomStates = newRadiationRandom;
+            radiationFlags = newRadiationFlags;
+            radiationLosses = newRadiationLosses;
+            radiationProposals = newRadiationProposals;
+            radiationParticles = newRadiationParticles;
+            radiationMetadata = newRadiationMetadata;
+            radiationRandomOutput = newRadiationRandomOutput;
+            radiationBudgetIndices = newRadiationBudgetIndices;
+            for (auto const& creature : newCreatureData)
+            {
+                newMaxObjectId = std::max({newMaxObjectId, creature.id, creature.genomeId});
+            }
+            for (auto const& genome : sourceGenomeStates)
+            {
+                newMaxObjectId = std::max(newMaxObjectId, genome.id);
+            }
+            UInt maxLineageId = 0;
+            for (auto const& creature : newCreatureData)
+            {
+                maxLineageId = std::max(maxLineageId, creature.lineageId);
+            }
+            nextLineageId = maxLineageId + 1u;
+            maxObjectId = newMaxObjectId;
+            if (nextEntityId != 0 && nextEntityId <= maxObjectId)
+            {
+                nextEntityId = maxObjectId == std::numeric_limits<std::uint64_t>::max() ? 0 : maxObjectId + 1;
+            }
+            densities = newDensities;
+            sphResults = newSphResults;
+            boundaryForces = newBoundaryForces;
+            frictionPairs = newFrictionPairs;
+            frictionBatches = std::move(batches);
+            deletionFlags = newDeletionFlags;
+            removedConnections = newRemovedConnections;
+            incomingCounts = newIncomingCounts;
+            scanLevels = std::move(newScanLevels);
+            liveConnectionCount = incomingCount;
+            parameters.particleCount = UInt(source.size());
+            objectCapacity = parameters.particleCount;
+            parameters.connectionCount = UInt(sourceConnections.size());
+            parameters.fusionCandidateCapacity = candidateCapacity;
+            graphUpdateStats = {};
+        }
+
+        void uploadEnergies(std::span<EnergyParticle const> source, std::span<std::uint64_t const> ids, std::optional<std::uint64_t> firstId = {})
+        {
+            if (source.size() >= INVALID_INDEX)
+            {
+                throw std::length_error("Too many Metal energy particles");
+            }
+            if (!ids.empty() && ids.size() != source.size())
+            {
+                throw std::invalid_argument("Metal energy ID count must match the particle count");
+            }
+            std::unordered_set<std::uint64_t> uniqueIds;
+            std::vector<EnergyMetadata> metadata;
+            std::vector<RandomState> random;
+            std::uint64_t maxId = maxObjectId;
+            metadata.reserve(source.size());
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto const& particle = source[i];
+                auto id = ids.empty() ? std::uint64_t(i + 1) : ids[i];
+                if (!isFinite(particle.position) || !isFinite(particle.velocity) || !std::isfinite(particle.energy) || particle.energy < 0
+                    || particle.color >= COLOR_COUNT || !uniqueIds.insert(id).second)
+                {
+                    throw std::invalid_argument("Invalid or duplicate Metal energy particle");
+                }
+                metadata.push_back({id, INVALID_INDEX, 1});
+                random.push_back(makeRandom(randomSeed ^ id, id));
+                maxId = std::max(maxId, id);
+            }
+            auto newNextId = firstId.value_or(maxId == std::numeric_limits<std::uint64_t>::max() ? 0 : maxId + 1);
+            if (newNextId != 0 && newNextId <= maxId)
+            {
+                throw std::invalid_argument("New Metal entity IDs must exceed every uploaded energy ID");
+            }
+            auto capacity = enableEnergyMerging || enableEnergyAbsorption || enableEnergySplitting || enableRadiation || enableEnergyTransformation
+                    || hasAttackers() || hasInjectors() || hasMuscles() || enableInstantCellRemoval || sourceBirthCapacity != 0
+                ? source.size()
+                : 0;
+            if (enableEnergySplitting)
+            {
+                if (capacity >= INVALID_INDEX / 2)
+                {
+                    throw std::length_error("Metal energy splitting exceeds the index limit");
+                }
+                capacity *= 2;
+            }
+            if (enableRadiation)
+            {
+                capacity += parameters.particleCount;
+            }
+            capacity += sourceBirthCapacity;
+            if (capacity >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal energy births exceed the index limit");
+            }
+            auto newParticles = makeBuffer(std::max(capacity, source.size()) * sizeof(EnergyParticle));
+            auto newMetadata = makeBuffer(std::max(capacity, source.size()) * sizeof(EnergyMetadata));
+            auto newOutput = makeBuffer(capacity * sizeof(EnergyParticle));
+            auto newMetadataOutput = makeBuffer(capacity * sizeof(EnergyMetadata));
+            auto newLocks = makeBuffer(capacity * sizeof(UInt));
+            auto newCounts = makeBuffer(capacity * sizeof(UInt));
+            auto newMergeSuppression = makeBuffer(capacity * sizeof(UInt));
+            auto newLiveCount = makeBuffer(sizeof(UInt));
+            auto newRandomStates = makeBuffer(std::max(capacity, source.size()) * sizeof(RandomState));
+            auto newRandomOutput = makeBuffer(capacity * sizeof(RandomState));
+            auto newSplitFlags = makeBuffer(capacity * sizeof(UInt));
+            auto newSplitDirections = makeBuffer(enableEnergySplitting ? capacity * sizeof(Float2) : 0);
+            auto newChildren = makeBuffer(enableEnergySplitting ? capacity * sizeof(EnergyParticle) : 0);
+            auto newChildMetadata = makeBuffer(enableEnergySplitting ? capacity * sizeof(EnergyMetadata) : 0);
+            auto newChildRandom = makeBuffer(enableEnergySplitting ? capacity * sizeof(RandomState) : 0);
+            auto newSplitResult = makeBuffer(2 * sizeof(UInt));
+            auto newTransformationFlags = makeBuffer(enableEnergyTransformation ? capacity * sizeof(UInt) : 0);
+            auto newScanLevels = makeScanLevels(UInt(capacity));
+            if (!source.empty())
+            {
+                std::memcpy(newParticles.contents, source.data(), source.size_bytes());
+                std::memcpy(newMetadata.contents, metadata.data(), metadata.size() * sizeof(EnergyMetadata));
+                std::memcpy(newRandomStates.contents, random.data(), random.size() * sizeof(RandomState));
+            }
+            energyParticles = newParticles;
+            energyMetadata = newMetadata;
+            energyOutput = newOutput;
+            energyMetadataOutput = newMetadataOutput;
+            energyLocks = newLocks;
+            energyCounts = newCounts;
+            mergeSuppressedAbsorption = newMergeSuppression;
+            energyLiveCount = newLiveCount;
+            energyScanLevels = std::move(newScanLevels);
+            energyRandomStates = newRandomStates;
+            energyRandomOutput = newRandomOutput;
+            energySplitFlags = newSplitFlags;
+            energySplitDirections = newSplitDirections;
+            energyChildren = newChildren;
+            energyChildMetadata = newChildMetadata;
+            energyChildRandomStates = newChildRandom;
+            energySplitResult = newSplitResult;
+            transformationFlags = newTransformationFlags;
+            energyCount = UInt(source.size());
+            energyCapacity = UInt(capacity);
+            nextEntityId = newNextId;
+        }
+
+        void reserveCreatureCapacity()
+        {
+            if ((!hasInjectors() && !enableOffspringConstruction) || (!forceCellFunctionExecution && timestep % CELL_FUNCTION_INTERVAL != 0))
+            {
+                return;
+            }
+            auto required = std::uint64_t(creatureCount) + injectorCount + (enableOffspringConstruction ? parameters.particleCount : 0u);
+            if (required >= INVALID_INDEX || injectorCount > (INVALID_INDEX - 1u) / 2u)
+            {
+                throw std::length_error("Metal births exceed the creature or allocation index range");
+            }
+            if (required <= creatureCapacity)
+            {
+                return;
+            }
+            auto capacity = UInt(std::min(std::uint64_t(INVALID_INDEX - 1u), std::max(required, std::uint64_t(creatureCapacity) * 2u)));
+            auto newCreatures = makeBuffer(std::size_t(capacity) * sizeof(CreatureStateData));
+            auto newRanges = makeBuffer(std::size_t(capacity) * sizeof(IndexRange));
+            auto newCounts = makeBuffer(std::size_t(capacity) * sizeof(UInt));
+            auto newCursors = makeBuffer(std::size_t(capacity) * sizeof(UInt));
+            auto commands = makeCommandBuffer();
+            auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create the Metal creature growth encoder");
+            }
+            [blit fillBuffer:newRanges range:NSMakeRange(0, newRanges.length) value:0];
+            if (creatureCount != 0)
+            {
+                [blit copyFromBuffer:creatureStates
+                         sourceOffset:0
+                             toBuffer:newCreatures
+                    destinationOffset:0
+                                 size:std::size_t(creatureCount) * sizeof(CreatureStateData)];
+                [blit copyFromBuffer:sensorDetectionRanges
+                         sourceOffset:0
+                             toBuffer:newRanges
+                    destinationOffset:0
+                                 size:std::size_t(creatureCount) * sizeof(IndexRange)];
+            }
+            [blit endEncoding];
+            complete(commands);
+            creatureStates = newCreatures;
+            sensorDetectionRanges = newRanges;
+            sensorDetectionCounts = newCounts;
+            sensorDetectionCursors = newCursors;
+            creatureCapacity = capacity;
+        }
+
+        bool usesConnectionSlots() const { return enableFusion || enableInstantCellRemoval || enableReconnectors || enableSameCreatureConstruction; }
+
+        bool hasInjectors() const { return enableInjectors && (injectorCount != 0 || enableSameCreatureConstruction); }
+
+        bool hasAttackers() const { return enableAttackers && (attackerCount != 0 || enableSameCreatureConstruction); }
+
+        bool hasMuscles() const { return enableMuscles && (muscleCount != 0 || enableSameCreatureConstruction); }
+
+        void reserveEnergyCapacity()
+        {
+            if (!enableEnergySplitting && !enableRadiation && !hasAttackers() && !hasInjectors() && !hasMuscles() && !enableInstantCellRemoval
+                && !enableEnergyTransformation && sourceBirthCapacity == 0)
+            {
+                return;
+            }
+            auto objectLimit = std::uint64_t(parameters.particleCount) * (enableSameCreatureConstruction ? 2u : 1u);
+            auto required = std::uint64_t(energyCount) * (enableEnergySplitting ? 2 : 1) + (enableRadiation ? objectLimit : 0) + sourceBirthCapacity
+                + (hasAttackers() ? objectLimit : 0) + (hasInjectors() ? objectLimit : 0) + (hasMuscles() ? objectLimit : 0)
+                + (enableInstantCellRemoval ? objectLimit : 0);
+            if (required >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal energy splitting exceeds the index limit");
+            }
+            if (required <= energyCapacity)
+            {
+                return;
+            }
+            auto capacity = UInt(std::min(std::uint64_t(INVALID_INDEX - 1), std::max(required, std::uint64_t(energyCapacity) * 2)));
+            auto newParticles = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
+            auto newMetadata = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
+            auto newRandom = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
+            auto newOutput = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
+            auto newMetadataOutput = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
+            auto newRandomOutput = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
+            auto newChildren = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
+            auto newChildMetadata = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
+            auto newChildRandom = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
+            auto newCounts = makeBuffer(std::size_t(capacity) * sizeof(UInt));
+            auto newLocks = makeBuffer(std::size_t(capacity) * sizeof(UInt));
+            auto newSuppression = makeBuffer(std::size_t(capacity) * sizeof(UInt));
+            auto newFlags = makeBuffer(std::size_t(capacity) * sizeof(UInt));
+            auto newDirections = makeBuffer(std::size_t(capacity) * sizeof(Float2));
+            auto newTransformationFlags = makeBuffer(enableEnergyTransformation ? std::size_t(capacity) * sizeof(UInt) : 0);
+            auto newLevels = makeScanLevels(capacity);
+            auto commands = makeCommandBuffer();
+            auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create a Metal energy growth encoder");
+            }
+            if (energyCount != 0)
+            {
+                [blit copyFromBuffer:energyParticles
+                         sourceOffset:0
+                             toBuffer:newParticles
+                    destinationOffset:0
+                                 size:std::size_t(energyCount) * sizeof(EnergyParticle)];
+                [blit copyFromBuffer:energyMetadata
+                         sourceOffset:0
+                             toBuffer:newMetadata
+                    destinationOffset:0
+                                 size:std::size_t(energyCount) * sizeof(EnergyMetadata)];
+                [blit copyFromBuffer:energyRandomStates
+                         sourceOffset:0
+                             toBuffer:newRandom
+                    destinationOffset:0
+                                 size:std::size_t(energyCount) * sizeof(RandomState)];
+            }
+            [blit endEncoding];
+            complete(commands);
+            energyParticles = newParticles;
+            energyMetadata = newMetadata;
+            energyRandomStates = newRandom;
+            energyOutput = newOutput;
+            energyMetadataOutput = newMetadataOutput;
+            energyRandomOutput = newRandomOutput;
+            transformationFlags = newTransformationFlags;
+            energyChildren = newChildren;
+            energyChildMetadata = newChildMetadata;
+            energyChildRandomStates = newChildRandom;
+            energyCounts = newCounts;
+            energyLocks = newLocks;
+            mergeSuppressedAbsorption = newSuppression;
+            energySplitFlags = newFlags;
+            energySplitDirections = newDirections;
+            energyScanLevels = std::move(newLevels);
+            energyCapacity = capacity;
+        }
+
+        void reserveObjectCapacity(UInt additional)
+        {
+            auto required = std::uint64_t(parameters.particleCount) + additional;
+            if (required <= objectCapacity)
+            {
+                return;
+            }
+            auto limit = usesConnectionSlots() ? std::uint64_t((INVALID_INDEX - 1) / CONNECTION_LIMIT) : std::uint64_t(INVALID_INDEX - 1);
+            if (required > limit)
+            {
+                throw std::length_error("Metal object growth exceeds the index limit");
+            }
+            auto capacity = UInt(std::min(limit, std::max(required, std::uint64_t(objectCapacity) * 2)));
+            struct BufferReplacement
+            {
+                id<MTLBuffer> __strong* target;
+                id<MTLBuffer> replacement;
+            };
+            std::vector<BufferReplacement> replacements;
+            auto commands = makeCommandBuffer();
+            auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create a Metal object growth encoder");
+            }
+            auto grow = [&](id<MTLBuffer> __strong& buffer, std::size_t size)
+            {
+                auto replacement = makeBuffer(size);
+                [blit fillBuffer:replacement range:NSMakeRange(0, replacement.length) value:0];
+                [blit copyFromBuffer:buffer sourceOffset:0 toBuffer:replacement destinationOffset:0 size:std::min(buffer.length, replacement.length)];
+                replacements.push_back({&buffer, replacement});
+            };
+            auto count = std::size_t(capacity);
+            grow(particles, count * sizeof(Particle));
+            grow(properties, count * sizeof(ParticleProperties));
+            grow(objectEnergies, count * sizeof(ObjectEnergy));
+            grow(cellStates, count * sizeof(CellStateData));
+            if (enableConstructorPreparation)
+            {
+                grow(constructorCompleted, count * sizeof(UInt));
+            }
+            grow(neuralNetworks, count * sizeof(NeuralNetworkData));
+            grow(neuralStates, count * sizeof(NeuralStateData));
+            grow(signalCells, count * sizeof(SignalCellData));
+            grow(attackerResults, count * sizeof(AttackerResult));
+            if (hasAttackers())
+            {
+                grow(attackerEvents, count * sizeof(UInt));
+                grow(attackerRandomStates, count * sizeof(RandomState));
+                grow(attackerCostFlags, count * sizeof(UInt));
+                grow(attackerCostProposals, count * sizeof(EnergyParticle));
+                grow(attackerCostParticles, count * sizeof(EnergyParticle));
+                grow(attackerCostMetadata, count * sizeof(EnergyMetadata));
+                grow(attackerCostRandomOutput, count * sizeof(RandomState));
+                if (enableBackflow)
+                {
+                    grow(attackerCostBudgetIndices, count * sizeof(UInt));
+                }
+            }
+            grow(muscleResults, count * sizeof(MuscleResult));
+            if (hasMuscles())
+            {
+                grow(muscleRandomStates, count * sizeof(RandomState));
+                grow(muscleCostFlags, count * sizeof(UInt));
+                grow(muscleCostProposals, count * sizeof(EnergyParticle));
+                grow(muscleCostParticles, count * sizeof(EnergyParticle));
+                grow(muscleCostMetadata, count * sizeof(EnergyMetadata));
+                grow(muscleCostRandomOutput, count * sizeof(RandomState));
+                if (enableBackflow)
+                {
+                    grow(muscleCostBudgetIndices, count * sizeof(UInt));
+                }
+            }
+            grow(injectorResults, count * sizeof(InjectorResult));
+            if (hasInjectors())
+            {
+                grow(injectorOwners, count * sizeof(UInt));
+                grow(injectorCloneFlags, count * sizeof(UInt));
+                grow(injectorBirthFlags, count * sizeof(UInt));
+                grow(injectorCostFlags, count * sizeof(UInt));
+                grow(injectorCostProposals, count * sizeof(EnergyParticle));
+                grow(injectorCostParticles, count * sizeof(EnergyParticle));
+                grow(injectorCostMetadata, count * sizeof(EnergyMetadata));
+                grow(injectorCostRandomOutput, count * sizeof(RandomState));
+                grow(injectorCostBudgetIndices, count * sizeof(UInt));
+                grow(injectorRandomStates, count * sizeof(RandomState));
+            }
+            if (enableSameCreatureConstruction)
+            {
+                if (capacity > (INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT)
+                {
+                    throw std::length_error("Metal constructor sensor indexing exceeds the index limit");
+                }
+                grow(sensorIndices, count * sizeof(UInt));
+                grow(sensorDetections, count * SENSOR_TAG_LIMIT * sizeof(SensorDetectionData));
+                grow(sensorDetectionIndices, count * SENSOR_TAG_LIMIT * sizeof(UInt));
+            }
+            grow(sensorCells, count * sizeof(SensorCellData));
+            grow(muscleCells, count * sizeof(MuscleCellData));
+            if (enableVoids)
+            {
+                grow(voidExecuted, count * sizeof(UInt));
+            }
+            if (enableInstantCellRemoval)
+            {
+                grow(objectRemovalFlags, count * sizeof(UInt));
+                grow(objectSurvivorFlags, count * sizeof(UInt));
+                grow(compactedSensorFlags, count * sizeof(UInt));
+                grow(removalRandomStates, count * sizeof(RandomState));
+                grow(removalEmissionFlags, count * sizeof(UInt));
+                grow(removalProposals, count * sizeof(EnergyParticle));
+                grow(removalParticles, count * sizeof(EnergyParticle));
+                grow(removalMetadata, count * sizeof(EnergyMetadata));
+                grow(removalRandomOutput, count * sizeof(RandomState));
+                if (enableBackflow)
+                {
+                    grow(removalBudgetIndices, count * sizeof(UInt));
+                }
+            }
+            if (enableSensors)
+            {
+                grow(sensorRandomStates, count * sizeof(RandomState));
+                if (sensorCount != 0 || enableSameCreatureConstruction || hasAttackers() || hasInjectors())
+                {
+                    grow(sensorLinks, count * sizeof(UInt));
+                }
+            }
+            else if (hasAttackers() || hasInjectors())
+            {
+                grow(sensorLinks, count * sizeof(UInt));
+            }
+            if (enableNeuralSignals)
+            {
+                grow(futureNeuralActivity, count * sizeof(NeuralActivityData));
+            }
+            if (enableCellEnergyFlow)
+            {
+                grow(cellEnergyFlowProposals, count * sizeof(EnergyFlowProposal));
+            }
+            if (enableCellStates)
+            {
+                grow(futureCellStates, count * sizeof(FutureCellState));
+            }
+            grow(initialAccelerations, count * sizeof(Float2));
+            grow(updatedAccelerations, count * sizeof(Float2));
+            grow(gridEntries, count * sizeof(GridEntry));
+            if (enableDetonators && uploadedDetonators)
+            {
+                grow(detonatorActions, count * sizeof(DetonatorAction));
+            }
+            if (usesCellFunctionGrid())
+            {
+                grow(cellFunctionGridEntries, count * sizeof(GridEntry));
+            }
+            if (enableReconnectors && uploadedReconnectors)
+            {
+                grow(reconnectorTargets, count * sizeof(UInt));
+            }
+            grow(neighborCounts, count * sizeof(UInt));
+            grow(incomingRanges, count * sizeof(IndexRange));
+            grow(incomingCounts, count * sizeof(UInt));
+            grow(randomStates, count * sizeof(RandomState));
+            grow(forceDecayFlags, count * sizeof(UInt));
+            grow(densities, count * sizeof(float));
+            grow(sphResults, count * sizeof(SphResult));
+            grow(boundaryForces, count * sizeof(Float2));
+            if (enableEnergyAbsorption)
+            {
+                grow(objectEnergyLocks, count * sizeof(UInt));
+            }
+            if (enableRadiation)
+            {
+                grow(radiationRandomStates, count * sizeof(RandomState));
+                grow(radiationFlags, count * sizeof(UInt));
+                grow(radiationLosses, count * sizeof(Float2));
+                grow(radiationProposals, count * sizeof(EnergyParticle));
+                grow(radiationParticles, count * sizeof(EnergyParticle));
+                grow(radiationMetadata, count * sizeof(EnergyMetadata));
+                grow(radiationRandomOutput, count * sizeof(RandomState));
+                if (enableBackflow)
+                {
+                    grow(radiationBudgetIndices, count * sizeof(UInt));
+                }
+            }
+            if (usesConnectionSlots())
+            {
+                auto connectionCapacity = count * CONNECTION_LIMIT;
+                grow(connections, connectionCapacity * sizeof(Connection));
+                grow(angularForces, connectionCapacity * sizeof(AngularForces));
+                grow(incomingConnections, connectionCapacity * sizeof(IncomingConnection));
+                grow(deletionFlags, connectionCapacity * sizeof(UInt));
+                grow(frictionCompleted, connectionCapacity * sizeof(UInt));
+                grow(connectionLocks, count * sizeof(UInt));
+                if (enableFusion)
+                {
+                    grow(fusionCandidates, std::size_t(1000 + capacity / 2) * sizeof(FusionCandidate));
+                }
+            }
+            if (enableRigidity)
+            {
+                grow(rigidLabels, count * sizeof(UInt));
+                grow(rigidCounts, count * sizeof(UInt));
+                grow(rigidBoundaries, count * sizeof(UInt));
+                grow(rigidClusters, count * sizeof(RigidCluster));
+                grow(rigidRanges, count * sizeof(IndexRange));
+                grow(rigidMembers, count * sizeof(UInt));
+                grow(rigidTasks, count * sizeof(UInt));
+            }
+            [blit endEncoding];
+            complete(commands);
+            for (auto const& replacement : replacements)
+            {
+                *replacement.target = replacement.replacement;
+            }
+            objectCapacity = capacity;
+        }
+
+        id<MTLCommandBuffer> makeCommandBuffer()
+        {
+            auto commands = [queue commandBuffer];
+            if (commands == nil)
+            {
+                throw std::runtime_error("Could not create a Metal command buffer");
+            }
+            return commands;
+        }
+
+        template <typename Arguments>
+        void encodeArguments(
+            id<MTLCommandBuffer> commands,
+            id<MTLComputePipelineState> pipeline,
+            UInt count,
+            std::initializer_list<id<MTLBuffer>> buffers,
+            Arguments const& arguments)
+        {
+            if (count == 0)
+            {
+                return;
+            }
+            auto encoder = [commands computeCommandEncoder];
+            if (encoder == nil)
+            {
+                throw std::runtime_error("Could not create a Metal compute encoder");
+            }
+            [encoder setComputePipelineState:pipeline];
+            NSUInteger index = 0;
+            for (auto buffer : buffers)
+            {
+                [encoder setBuffer:buffer offset:0 atIndex:index++];
+            }
+            [encoder setBytes:&arguments length:sizeof(arguments) atIndex:index];
+            auto groupSize = std::min(NSUInteger(count), std::min(pipeline.maxTotalThreadsPerThreadgroup, pipeline.threadExecutionWidth * 4));
+            [encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(groupSize, 1, 1)];
+            [encoder endEncoding];
+        }
+
+        void encode(id<MTLCommandBuffer> commands, id<MTLComputePipelineState> pipeline, UInt count, std::initializer_list<id<MTLBuffer>> buffers)
+        {
+            encodeArguments(commands, pipeline, count, buffers, parameters);
+        }
+
+        std::vector<ScanLevel> makeScanLevels(UInt count)
+        {
+            std::vector<ScanLevel> result;
+            while (count > 0)
+            {
+                auto blocks = UInt((std::uint64_t(count) + scanBlockWidth - 1) / scanBlockWidth);
+                result.push_back({count, makeBuffer(std::size_t(count) * sizeof(UInt)), makeBuffer(std::size_t(blocks) * sizeof(UInt))});
+                if (blocks == 1)
+                {
+                    break;
+                }
+                count = blocks;
+            }
+            return result;
+        }
+
+        void encodePrefixScan(id<MTLCommandBuffer> commands, id<MTLBuffer> counts, std::vector<ScanLevel> const& levels)
+        {
+            for (std::size_t i = 0; i < levels.size(); ++i)
+            {
+                auto const& level = levels.at(i);
+                auto input = i == 0 ? counts : levels.at(i - 1).sums;
+                auto encoder = [commands computeCommandEncoder];
+                if (encoder == nil)
+                {
+                    throw std::runtime_error("Could not create a Metal connection scan encoder");
+                }
+                [encoder setComputePipelineState:scanPipeline];
+                [encoder setBuffer:input offset:0 atIndex:0];
+                [encoder setBuffer:level.offsets offset:0 atIndex:1];
+                [encoder setBuffer:level.sums offset:0 atIndex:2];
+                ScanParameters arguments{level.count, scanBlockWidth};
+                [encoder setBytes:&arguments length:sizeof(arguments) atIndex:3];
+                auto blocks = (std::uint64_t(level.count) + scanBlockWidth - 1) / scanBlockWidth;
+                // Scan barriers require complete threadgroups, including the padded final group.
+                [encoder dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(scanBlockWidth / 2, 1, 1)];
+                [encoder endEncoding];
+            }
+            for (auto i = levels.size(); i > 1; --i)
+            {
+                auto const& child = levels.at(i - 2);
+                auto const& parent = levels.at(i - 1);
+                encodeArguments(commands, scanAddPipeline, child.count, {child.offsets, parent.offsets}, ScanParameters{child.count, scanBlockWidth});
+            }
+        }
+
+        void encodePrefixScan(id<MTLCommandBuffer> commands, id<MTLBuffer> counts) { encodePrefixScan(commands, counts, scanLevels); }
+
+        void rebuildIncomingConnections()
+        {
+            auto commands = makeCommandBuffer();
+            encode(commands, clearIncomingPipeline, parameters.particleCount, {incomingCounts});
+            encode(commands, countIncomingPipeline, parameters.particleCount, {particles, connections, incomingCounts});
+            encodePrefixScan(commands, incomingCounts);
+            encode(commands, incomingRangePipeline, parameters.particleCount, {incomingCounts, scanLevels.front().offsets, incomingRanges});
+            encode(commands, incomingScatterPipeline, parameters.particleCount, {particles, connections, incomingCounts, incomingRanges, incomingConnections});
+            complete(commands);
+        }
+
+        void rebuildGrid(id<MTLCommandBuffer> commands)
+        {
+            encode(commands, resetGridPipeline, parameters.gridCellCount, {gridHeads, gridEntryCount});
+            encode(commands, fillGridPipeline, parameters.particleCount, {particles, gridHeads, gridEntries, gridEntryCount});
+        }
+
+        void encodeAccelerations(id<MTLCommandBuffer> commands, id<MTLBuffer> accelerations)
+        {
+            parameters.angularForces = enableAngularForces && timestep % 3 == 0 ? 1u : 0u;
+            encode(commands, accelerationPipeline, parameters.particleCount, {particles, connections, accelerations, angularForces});
+            if (parameters.angularForces != 0)
+            {
+                encode(commands, angularGatherPipeline, parameters.particleCount, {accelerations, angularForces, incomingRanges, incomingConnections});
+            }
+        }
+
+        void encodeSph(id<MTLCommandBuffer> commands)
+        {
+            rebuildGrid(commands);
+            encode(commands, sphPipeline, parameters.particleCount, {particles, properties, connections, gridHeads, gridEntries, densities, sphResults});
+        }
+
+        void encodeFluidForces(id<MTLCommandBuffer> commands)
+        {
+            encodeSph(commands);
+            if (enableFusion)
+            {
+                encode(
+                    commands,
+                    fusionDetectionPipeline,
+                    parameters.particleCount,
+                    {particles, properties, connections, gridHeads, gridEntries, layers, fusionCandidates, fusionCounters});
+            }
+            encode(commands, sphDisplacementPipeline, parameters.particleCount, {particles, sphResults});
+            encode(
+                commands,
+                boundaryPipeline,
+                parameters.particleCount,
+                {particles, properties, connections, gridHeads, gridEntries, densities, sphResults, boundaryForces});
+            encodeLayerForces(commands);
+            if (enableForceDecay)
+            {
+                encode(
+                    commands,
+                    forceDecayPipeline,
+                    parameters.particleCount,
+                    {particles, properties, sphResults, boundaryForces, layers, randomStates, forceDecayFlags});
+            }
+            encode(commands, fluidVelocityPipeline, parameters.particleCount, {particles, sphResults, boundaryForces, densities});
+        }
+
+        void encodeLayerForces(id<MTLCommandBuffer> commands)
+        {
+            if (parameters.layerCount != 0)
+            {
+                parameters.forceFieldTimestep = float(timestep);
+                encode(commands, layerForcePipeline, parameters.particleCount, {particles, properties, layers});
+            }
+        }
+
+        void encodeEnergyReach(id<MTLCommandBuffer> commands)
+        {
+            if (energyCount == 0)
+            {
+                return;
+            }
+            encode(commands, clearSolidReachPipeline, 1, {solidReach});
+            encode(commands, solidReachPipeline, parameters.particleCount, {particles, properties, connections, solidReach});
+            if (!enableFluidForces)
+            {
+                rebuildGrid(commands);
+            }
+            if (enableEnergyMerging || enableEnergyAbsorption || enableEnergySplitting || enableRadiation || enableEnergyTransformation
+                || sourceBirthCapacity != 0)
+            {
+                encodeArguments(
+                    commands,
+                    energyPreparePipeline,
+                    energyCount,
+                    {energyLocks, mergeSuppressedAbsorption, energySplitFlags},
+                    EnergyParameters{parameters, energyCount, energyCapacity});
+            }
+            if (enableEnergyAbsorption)
+            {
+                encode(commands, objectEnergyResetPipeline, parameters.particleCount, {objectEnergyLocks});
+            }
+            if (enableEnergyMerging)
+            {
+                encode(commands, energyGridResetPipeline, parameters.gridCellCount, {energyGrid});
+                encodeArguments(
+                    commands, energyGridFillPipeline, energyCount, {energyParticles, energyGrid}, EnergyParameters{parameters, energyCount, energyCapacity});
+            }
+        }
+
+        void encodeEnergyMovement(id<MTLCommandBuffer> commands)
+        {
+            encodeArguments(
+                commands,
+                energyMovementPipeline,
+                energyCount,
+                {energyParticles, particles, properties, connections, gridHeads, gridEntries, solidReach},
+                EnergyParameters{parameters, energyCount, energyCapacity});
+            if (enableEnergyMerging)
+            {
+                encodeArguments(
+                    commands,
+                    energyMergePipeline,
+                    energyCount,
+                    {energyParticles, energyMetadata, energyGrid, energyLocks, mergeSuppressedAbsorption},
+                    EnergyParameters{parameters, energyCount, energyCapacity});
+            }
+            if (enableEnergyAbsorption)
+            {
+                encodeArguments(
+                    commands,
+                    energyAbsorptionPipeline,
+                    energyCount,
+                    {energyParticles,
+                     energyMetadata,
+                     particles,
+                     properties,
+                     objectEnergies,
+                     gridHeads,
+                     gridEntries,
+                     layers,
+                     energyLocks,
+                     objectEnergyLocks,
+                     mergeSuppressedAbsorption},
+                    EnergyParameters{parameters, energyCount, energyCapacity});
+            }
+        }
+
+        void encodeEnergyCompaction(id<MTLCommandBuffer> commands)
+        {
+            if (!enableEnergyMerging && !enableEnergyAbsorption && !enableEnergySplitting && !enableRadiation && !hasAttackers() && !hasInjectors()
+                && !hasMuscles() && !enableInstantCellRemoval && !enableEnergyTransformation && sourceBirthCapacity == 0)
+            {
+                return;
+            }
+            EnergyParameters arguments{parameters, energyCount, energyCapacity};
+            if (energyCount != 0)
+            {
+                encodeArguments(commands, energyCountPipeline, energyCapacity, {energyMetadata, energyCounts, energySplitFlags, energySplitResult}, arguments);
+                encodePrefixScan(commands, energyCounts, energyScanLevels);
+                encodeArguments(
+                    commands,
+                    energyCompactPipeline,
+                    energyCount,
+                    {energyParticles,
+                     energyMetadata,
+                     energyCounts,
+                     energyScanLevels.front().offsets,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyLiveCount,
+                     energyRandomStates,
+                     energyRandomOutput,
+                     energyChildren,
+                     energyChildMetadata,
+                     energyChildRandomStates},
+                    arguments);
+            }
+            if (enableRadiation)
+            {
+                encode(
+                    commands,
+                    radiationAppendPipeline,
+                    std::max(parameters.particleCount, 1u),
+                    {radiationParticles,
+                     radiationMetadata,
+                     radiationRandomOutput,
+                     radiationResult,
+                     energyLiveCount,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyRandomOutput,
+                     energyFinalCount});
+            }
+            if (sourceBirthCapacity != 0)
+            {
+                auto arguments = makeInflowParameters();
+                encodeArguments(
+                    commands,
+                    inflowEmitPipeline,
+                    std::max(sourceBirthCapacity, 1u),
+                    {sources,
+                     inflowTasks,
+                     inflowResult,
+                     radiationResult,
+                     energySplitResult,
+                     enableRadiation ? energyFinalCount : energyLiveCount,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyRandomOutput,
+                     inflowFinalCount},
+                    arguments);
+            }
+            if (hasInjectors())
+            {
+                auto precedingCount = sourceBirthCapacity != 0 ? inflowFinalCount : (enableRadiation ? energyFinalCount : energyLiveCount);
+                encode(
+                    commands,
+                    radiationAppendPipeline,
+                    std::max(parameters.particleCount, 1u),
+                    {injectorCostParticles,
+                     injectorCostMetadata,
+                     injectorCostRandomOutput,
+                     injectorResult,
+                     precedingCount,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyRandomOutput,
+                     injectorFinalCount});
+            }
+            if (hasAttackers())
+            {
+                auto precedingCount = hasInjectors() ? injectorFinalCount
+                    : sourceBirthCapacity != 0       ? inflowFinalCount
+                                                     : (enableRadiation ? energyFinalCount : energyLiveCount);
+                encode(
+                    commands,
+                    radiationAppendPipeline,
+                    std::max(parameters.particleCount, 1u),
+                    {attackerCostParticles,
+                     attackerCostMetadata,
+                     attackerCostRandomOutput,
+                     attackerCostResult,
+                     precedingCount,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyRandomOutput,
+                     attackerFinalCount});
+            }
+            if (hasMuscles())
+            {
+                auto precedingCount = hasAttackers() ? attackerFinalCount
+                    : hasInjectors()                 ? injectorFinalCount
+                    : sourceBirthCapacity != 0       ? inflowFinalCount
+                                                     : (enableRadiation ? energyFinalCount : energyLiveCount);
+                encode(
+                    commands,
+                    radiationAppendPipeline,
+                    std::max(parameters.particleCount, 1u),
+                    {muscleCostParticles,
+                     muscleCostMetadata,
+                     muscleCostRandomOutput,
+                     muscleCostResult,
+                     precedingCount,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyRandomOutput,
+                     muscleFinalCount});
+            }
+            if (enableInstantCellRemoval)
+            {
+                auto precedingCount = hasMuscles() ? muscleFinalCount
+                    : hasAttackers()               ? attackerFinalCount
+                    : hasInjectors()               ? injectorFinalCount
+                    : sourceBirthCapacity != 0     ? inflowFinalCount
+                                                   : (enableRadiation ? energyFinalCount : energyLiveCount);
+                encode(
+                    commands,
+                    radiationAppendPipeline,
+                    std::max(parameters.particleCount, 1u),
+                    {removalParticles,
+                     removalMetadata,
+                     removalRandomOutput,
+                     removalResult,
+                     precedingCount,
+                     energyOutput,
+                     energyMetadataOutput,
+                     energyRandomOutput,
+                     removalFinalCount});
+            }
+        }
+
+        InflowParameters makeInflowParameters() const
+        {
+            InflowParameters result{parameters, frameFirstId, randomSeed, {}, sourceCount, sourceCount * COLOR_COUNT};
+            std::ranges::copy(sourceInflowRates, result.rates);
+            return result;
+        }
+
+        void encodeSourceInflow(id<MTLCommandBuffer> commands)
+        {
+            if (sourceBirthCapacity != 0)
+            {
+                encodeArguments(
+                    commands,
+                    inflowGrantPipeline,
+                    1,
+                    {sources, activeSources, budgetState, inflowTasks, inflowResult, radiationResult, energySplitResult},
+                    makeInflowParameters());
+            }
+        }
+
+        void encodeRadiation(id<MTLCommandBuffer> commands)
+        {
+            if (!enableRadiation || parameters.particleCount == 0)
+            {
+                return;
+            }
+            radiationParameters.physics = parameters;
+            radiationParameters.objectCount = parameters.particleCount;
+            radiationParameters.nextId = nextEntityId;
+            encodeArguments(
+                commands,
+                radiationProposalPipeline,
+                parameters.particleCount,
+                {particles,
+                 properties,
+                 objectEnergies,
+                 radiationRandomStates,
+                 layers,
+                 radiationFlags,
+                 radiationLosses,
+                 radiationProposals,
+                 sources,
+                 activeSources},
+                radiationParameters);
+            encodePrefixScan(commands, radiationFlags);
+            if (enableBackflow)
+            {
+                encode(commands, radiationBudgetGatherPipeline, parameters.particleCount, {radiationFlags, scanLevels.front().offsets, radiationBudgetIndices});
+                budgetParameters.objectCount = parameters.particleCount;
+                encodeArguments(
+                    commands,
+                    radiationBackflowPipeline,
+                    1,
+                    {radiationFlags, scanLevels.front().offsets, radiationBudgetIndices, radiationProposals, budgetState},
+                    budgetParameters);
+                encodePrefixScan(commands, radiationFlags);
+            }
+            encodeArguments(
+                commands,
+                radiationCommitPipeline,
+                parameters.particleCount,
+                {objectEnergies,
+                 radiationFlags,
+                 scanLevels.front().offsets,
+                 radiationLosses,
+                 radiationProposals,
+                 radiationParticles,
+                 radiationMetadata,
+                 radiationRandomOutput,
+                 radiationResult},
+                radiationParameters);
+            if (enableBackflow)
+            {
+                encode(commands, radiationBudgetRollbackPipeline, 1, {budgetState, radiationResult});
+            }
+        }
+
+        void encodeEnergySplitting(id<MTLCommandBuffer> commands)
+        {
+            if (!enableEnergySplitting || energyCount == 0)
+            {
+                return;
+            }
+            EnergySplitParameters arguments{
+                {parameters, energyCount, energyCapacity}, nextEntityId, randomSeed, energySplitProbability, radiationVelocityPerturbation, {}};
+            std::ranges::copy(particleSplitEnergy, arguments.thresholds);
+            encodeArguments(
+                commands,
+                energySplitProposalPipeline,
+                energyCapacity,
+                {energyParticles, energyMetadata, energyRandomStates, energySplitFlags, energySplitDirections},
+                arguments);
+            encodePrefixScan(commands, energySplitFlags, energyScanLevels);
+            encodeArguments(
+                commands,
+                energySplitCommitPipeline,
+                energyCount,
+                {energyParticles,
+                 energyMetadata,
+                 energySplitFlags,
+                 energyScanLevels.front().offsets,
+                 energySplitDirections,
+                 energyChildren,
+                 energyChildMetadata,
+                 energyChildRandomStates,
+                 energySplitResult,
+                 radiationResult},
+                arguments);
+        }
+
+        id<MTLCommandBuffer> encodeEnergyTransformations(id<MTLCommandBuffer> commands)
+        {
+            if (!enableEnergyTransformation || energyCount == 0)
+            {
+                return commands;
+            }
+            TransformationParameters arguments{
+                {parameters, energyCount, energyCapacity},
+                nextEntityId,
+                randomSeed,
+                {},
+                (usesConnectionSlots() ? 1u : 0u) | (enableRadiation ? 2u : 0u) | (enableRigidity ? 4u : 0u),
+                0};
+            std::ranges::copy(normalCellEnergy, arguments.thresholds);
+            encodeArguments(commands, transformationProposalPipeline, energyCapacity, {energyParticles, energyMetadata, transformationFlags}, arguments);
+            encodePrefixScan(commands, transformationFlags, energyScanLevels);
+            encodeArguments(
+                commands,
+                transformationCountPipeline,
+                1,
+                {transformationFlags,
+                 energyScanLevels.front().offsets,
+                 radiationResult,
+                 energySplitResult,
+                 inflowResult,
+                 attackerCostResult,
+                 injectorResult,
+                 transformationResult,
+                 muscleCostResult,
+                 removalResult},
+                arguments);
+            if (std::uint64_t(parameters.particleCount) + energyCount > objectCapacity)
+            {
+                complete(commands);
+                UInt count = 0;
+                std::memcpy(&count, transformationResult.contents, sizeof(count));
+                reserveObjectCapacity(count);
+                commands = makeCommandBuffer();
+            }
+            encodeArguments(
+                commands,
+                transformationCommitPipeline,
+                energyCount,
+                {energyParticles,
+                 energyMetadata,
+                 transformationFlags,
+                 energyScanLevels.front().offsets,
+                 transformationResult,
+                 particles,
+                 properties,
+                 objectEnergies,
+                 densities,
+                 initialAccelerations,
+                 updatedAccelerations,
+                 incomingRanges,
+                 randomStates,
+                 radiationRandomStates,
+                 forceDecayFlags,
+                 rigidLabels,
+                 rigidClusters,
+                 radiationResult,
+                 energySplitResult,
+                 inflowResult,
+                 cellStates,
+                 neuralStates,
+                 signalCells,
+                 sensorCells,
+                 attackerCostResult,
+                 injectorResult,
+                 muscleCells,
+                 muscleCostResult,
+                 muscleResults,
+                 removalResult},
+                arguments);
+            return commands;
+        }
+
+        void finishEnergyCompaction()
+        {
+            if ((!enableEnergyMerging && !enableEnergyAbsorption && !enableEnergySplitting && !enableRadiation && !hasAttackers() && !hasInjectors()
+                 && !hasMuscles() && !enableInstantCellRemoval && !enableEnergyTransformation && sourceBirthCapacity == 0)
+                || (energyCount == 0 && !enableRadiation && !hasAttackers() && !hasInjectors() && !hasMuscles() && !enableInstantCellRemoval
+                    && sourceBirthCapacity == 0))
+            {
+                return;
+            }
+            UInt count = 0;
+            auto finalCount = enableInstantCellRemoval ? removalFinalCount
+                : hasMuscles()                         ? muscleFinalCount
+                : hasAttackers()                       ? attackerFinalCount
+                                                       : (hasInjectors() ? injectorFinalCount
+                                                                         : (sourceBirthCapacity != 0 ? inflowFinalCount : (enableRadiation ? energyFinalCount : energyLiveCount)));
+            std::memcpy(&count, finalCount.contents, sizeof(UInt));
+            std::array<UInt, 2> split{};
+            std::memcpy(split.data(), energySplitResult.contents, sizeof(split));
+            std::array<UInt, 2> radiation{};
+            std::memcpy(radiation.data(), radiationResult.contents, sizeof(radiation));
+            std::array<UInt, 2> attackRadiation{};
+            std::memcpy(attackRadiation.data(), attackerCostResult.contents, sizeof(attackRadiation));
+            std::array<UInt, 3> removal{};
+            std::memcpy(removal.data(), removalResult.contents, sizeof(removal));
+            pendingObjectRemovals = removal.at(2);
+            std::array<UInt, 2> muscleRadiation{};
+            std::memcpy(muscleRadiation.data(), muscleCostResult.contents, sizeof(muscleRadiation));
+            std::array<UInt, 4> injection{};
+            std::memcpy(injection.data(), injectorResult.contents, sizeof(injection));
+            auto cloneCount = injection.at(1) == 0 ? injection.at(2) : 0u;
+            std::array<UInt, 2> inflow{};
+            std::memcpy(inflow.data(), inflowResult.contents, sizeof(inflow));
+            std::array<UInt, 2> transformed{};
+            std::memcpy(transformed.data(), transformationResult.contents, sizeof(transformed));
+            if (count > std::uint64_t(energyCount) + split.at(0) + radiation.at(0) + inflow.at(0) + attackRadiation.at(0) + injection.at(0)
+                        + muscleRadiation.at(0) + removal.at(0)
+                || count > energyCapacity || split.at(0) > energyCount || radiation.at(0) > parameters.particleCount || inflow.at(0) > sourceBirthCapacity
+                || attackRadiation.at(0) > parameters.particleCount || injection.at(0) > parameters.particleCount
+                || muscleRadiation.at(0) > parameters.particleCount || removal.at(0) > parameters.particleCount || removal.at(2) > parameters.particleCount
+                || creatureCount > creatureCapacity || transformed.at(0) > energyCount
+                || std::uint64_t(parameters.particleCount) + transformed.at(0) > objectCapacity)
+            {
+                throw std::runtime_error("Metal energy compaction exceeds the reserved population");
+            }
+            std::swap(energyParticles, energyOutput);
+            std::swap(energyMetadata, energyMetadataOutput);
+            std::swap(energyRandomStates, energyRandomOutput);
+            auto births = std::uint64_t(split.at(0)) + radiation.at(0) + inflow.at(0) + attackRadiation.at(0) + transformed.at(0) + injection.at(3)
+                + muscleRadiation.at(0) + removal.at(0);
+            if (transformed.at(0) != 0)
+            {
+                maxObjectId = std::max(maxObjectId, nextEntityId + births - 1);
+                parameters.particleCount += transformed.at(0);
+                scanLevels = makeScanLevels(parameters.particleCount);
+                if (usesConnectionSlots())
+                {
+                    parameters.connectionCount = parameters.particleCount * CONNECTION_LIMIT;
+                    parameters.fusionCandidateCapacity = enableFusion ? 1000 + parameters.particleCount / 2 : 0;
+                }
+            }
+            if (cloneCount != 0)
+            {
+                maxObjectId = std::max(maxObjectId, nextEntityId + births - 1u);
+            }
+            nextEntityId += births;
+            energyCount = count;
+            if (transformed.at(1) == 2)
+            {
+                pendingEntityError = 2;
+            }
+            if (split.at(1) != 0 || radiation.at(1) != 0 || inflow.at(1) != 0 || attackRadiation.at(1) != 0 || injection.at(1) != 0
+                || muscleRadiation.at(1) != 0 || removal.at(1) != 0 || transformed.at(1) != 0)
+            {
+                pendingEntityError = std::max(pendingEntityError, 1u);
+            }
+        }
+
+        void applyCellEnergyFlow()
+        {
+            energyFlowParameters.physics = parameters;
+            energyFlowParameters.timestep = timestep;
+            auto commands = makeCommandBuffer();
+            encodeArguments(
+                commands,
+                proposeCellEnergyFlowPipeline,
+                parameters.particleCount,
+                {particles, properties, connections, cellStates, objectEnergies, layers, cellEnergyFlowProposals},
+                energyFlowParameters);
+            encodeArguments(commands, commitCellEnergyFlowPipeline, parameters.particleCount, {objectEnergies, cellEnergyFlowProposals}, energyFlowParameters);
+            complete(commands);
+        }
+
+        bool executeSensors() const { return enableSensors && sensorCount != 0 && (forceCellFunctionExecution || timestep % CELL_FUNCTION_INTERVAL == 0); }
+
+        bool executeCellQueries() const
+        {
+            return ((enableSensors && sensorCount != 0) || hasAttackers() || hasInjectors())
+                && (forceCellFunctionExecution || timestep % CELL_FUNCTION_INTERVAL == 0);
+        }
+
+        void encodeSensorGrids(id<MTLCommandBuffer> commands)
+        {
+            if (!executeCellQueries())
+            {
+                return;
+            }
+            sensorParameters.grid = {parameters, energyCount, 0};
+            sensorParameters.sensorCount = sensorCount;
+            encodeArguments(commands, resetSensorGridPipeline, sensorGridResetCount, {sensorDensities, sensorTiles, sensorBlocks}, sensorParameters.grid);
+            encode(commands, resetGridPipeline, parameters.gridCellCount, {sensorHeads, sensorGridCount});
+            encodeArguments(commands, resetSensorObjectLinksPipeline, parameters.particleCount, {sensorLinks}, sensorParameters.grid);
+            encodeArguments(commands, fillSensorObjectGridPipeline, parameters.particleCount, {particles, sensorHeads, sensorLinks}, sensorParameters.grid);
+            encodeArguments(
+                commands, fillSensorSolidGridPipeline, parameters.particleCount, {particles, properties, sensorTiles, sensorBlocks}, sensorParameters.grid);
+        }
+
+        void encodeSensorDensities(id<MTLCommandBuffer> commands)
+        {
+            if (!executeSensors())
+            {
+                return;
+            }
+            encodeArguments(
+                commands, fillSensorFreeCellDensityPipeline, parameters.particleCount, {particles, properties, sensorDensities}, sensorParameters.grid);
+            encodeArguments(commands, fillSensorEnergyDensityPipeline, energyCount, {energyParticles, sensorDensities}, sensorParameters.grid);
+            if (enableRadiation)
+            {
+                encodeArguments(
+                    commands,
+                    fillSensorRadiationDensityPipeline,
+                    parameters.particleCount,
+                    {radiationParticles, radiationResult, sensorDensities},
+                    sensorParameters.grid);
+            }
+        }
+
+        void encodeSensors(id<MTLCommandBuffer> commands)
+        {
+            if (!executeSensors())
+            {
+                return;
+            }
+            auto encoder = [commands computeCommandEncoder];
+            if (encoder == nil)
+            {
+                throw std::runtime_error("Could not create the Metal sensor encoder");
+            }
+            [encoder setComputePipelineState:processSensorsPipeline];
+            UInt index = 0;
+            for (auto buffer :
+                 {particles,
+                  properties,
+                  connections,
+                  cellStates,
+                  creatureStates,
+                  sensorHeads,
+                  sensorLinks,
+                  sensorDensities,
+                  sensorTiles,
+                  sensorBlocks,
+                  sensorIndices,
+                  sensorCells,
+                  neuralStates,
+                  sensorRandomStates,
+                  sensorDetections})
+            {
+                [encoder setBuffer:buffer offset:0 atIndex:index++];
+            }
+            [encoder setBytes:&sensorParameters length:sizeof(sensorParameters) atIndex:index];
+            [encoder dispatchThreadgroups:MTLSizeMake(sensorCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(SENSOR_RAY_COUNT, 1, 1)];
+            [encoder endEncoding];
+        }
+
+        void encodeSensorDetectionIndex(id<MTLCommandBuffer> commands)
+        {
+            if (!executeCellQueries() || creatureCount == 0)
+            {
+                return;
+            }
+            SensorDetectionParameters arguments{sensorCount * SENSOR_TAG_LIMIT, creatureCount};
+            encodeArguments(commands, resetSensorDetectionCountsPipeline, creatureCount, {sensorDetectionCounts}, arguments);
+            encodeArguments(commands, countSensorDetectionsPipeline, arguments.tagCount, {sensorDetections, sensorDetectionCounts}, arguments);
+            encodePrefixScan(commands, sensorDetectionCounts, sensorDetectionScanLevels);
+            encodeArguments(
+                commands,
+                makeSensorDetectionRangesPipeline,
+                creatureCount,
+                {sensorDetectionCounts, sensorDetectionScanLevels.front().offsets, sensorDetectionRanges, sensorDetectionCursors},
+                arguments);
+            encodeArguments(
+                commands,
+                scatterSensorDetectionsPipeline,
+                arguments.tagCount,
+                {sensorDetections, sensorDetectionRanges, sensorDetectionCursors, sensorDetectionIndices},
+                arguments);
+        }
+
+        void encodeAttackers(id<MTLCommandBuffer> commands)
+        {
+            if (!hasAttackers())
+            {
+                return;
+            }
+            attackerParameters.physics = parameters;
+            attackerParameters.sourceCount = sourceCount;
+            encode(commands, resetAttackerEventsPipeline, parameters.particleCount, {attackerEvents});
+            encodeArguments(
+                commands,
+                processAttackersPipeline,
+                parameters.particleCount,
+                {particles,
+                 properties,
+                 connections,
+                 cellStates,
+                 creatureStates,
+                 signalCells,
+                 objectEnergies,
+                 neuralStates,
+                 sensorHeads,
+                 sensorLinks,
+                 layers,
+                 sensorDetections,
+                 sensorDetectionRanges,
+                 sensorDetectionIndices,
+                 attackerEvents,
+                 attackerResults,
+                 attackerRandomStates,
+                 attackerCostFlags,
+                 attackerCostProposals,
+                 sources,
+                 activeSources},
+                attackerParameters);
+            encode(commands, applyAttackerEventsPipeline, parameters.particleCount, {particles, attackerEvents, attackerResults, neuralStates});
+            encodePrefixScan(commands, attackerCostFlags);
+            if (enableBackflow)
+            {
+                encode(
+                    commands,
+                    radiationBudgetGatherPipeline,
+                    parameters.particleCount,
+                    {attackerCostFlags, scanLevels.front().offsets, attackerCostBudgetIndices});
+                budgetParameters.objectCount = parameters.particleCount;
+                encodeArguments(
+                    commands,
+                    radiationBackflowPipeline,
+                    1,
+                    {attackerCostFlags, scanLevels.front().offsets, attackerCostBudgetIndices, attackerCostProposals, budgetState},
+                    budgetParameters);
+                encodePrefixScan(commands, attackerCostFlags);
+            }
+            radiationParameters.physics = parameters;
+            radiationParameters.objectCount = parameters.particleCount;
+            radiationParameters.nextId = nextEntityId;
+            encodeArguments(
+                commands,
+                commitAttackerRadiationPipeline,
+                parameters.particleCount,
+                {attackerCostProposals,
+                 attackerCostFlags,
+                 scanLevels.front().offsets,
+                 radiationResult,
+                 energySplitResult,
+                 inflowResult,
+                 injectorResult,
+                 attackerResults,
+                 objectEnergies,
+                 attackerCostParticles,
+                 attackerCostMetadata,
+                 attackerCostRandomOutput,
+                 attackerCostResult},
+                radiationParameters);
+            if (enableBackflow)
+            {
+                encode(commands, radiationBudgetRollbackPipeline, 1, {budgetState, attackerCostResult});
+            }
+        }
+
+        void encodeMuscles(id<MTLCommandBuffer> commands)
+        {
+            if (!hasMuscles())
+            {
+                return;
+            }
+            radiationParameters.physics = parameters;
+            radiationParameters.objectCount = parameters.particleCount;
+            radiationParameters.nextId = nextEntityId;
+            muscleParameters.radiation = radiationParameters;
+            encodeArguments(
+                commands,
+                processMusclesPipeline,
+                parameters.particleCount,
+                {particles,
+                 properties,
+                 connections,
+                 cellStates,
+                 signalCells,
+                 neuralStates,
+                 objectEnergies,
+                 muscleCells,
+                 muscleResults,
+                 muscleRandomStates,
+                 muscleCostFlags,
+                 muscleCostProposals,
+                 sources,
+                 activeSources},
+                muscleParameters);
+            encodePrefixScan(commands, muscleCostFlags);
+            if (enableBackflow)
+            {
+                encode(
+                    commands, radiationBudgetGatherPipeline, parameters.particleCount, {muscleCostFlags, scanLevels.front().offsets, muscleCostBudgetIndices});
+                budgetParameters.objectCount = parameters.particleCount;
+                encodeArguments(
+                    commands,
+                    radiationBackflowPipeline,
+                    1,
+                    {muscleCostFlags, scanLevels.front().offsets, muscleCostBudgetIndices, muscleCostProposals, budgetState},
+                    budgetParameters);
+                encodePrefixScan(commands, muscleCostFlags);
+            }
+            encodeArguments(
+                commands,
+                commitMuscleRadiationPipeline,
+                parameters.particleCount,
+                {muscleCostProposals,
+                 muscleCostFlags,
+                 scanLevels.front().offsets,
+                 radiationResult,
+                 energySplitResult,
+                 inflowResult,
+                 injectorResult,
+                 muscleResults,
+                 objectEnergies,
+                 muscleCostParticles,
+                 muscleCostMetadata,
+                 muscleCostRandomOutput,
+                 muscleCostResult,
+                 attackerCostResult},
+                radiationParameters);
+            if (enableBackflow)
+            {
+                encode(commands, radiationBudgetRollbackPipeline, 1, {budgetState, muscleCostResult});
+            }
+        }
+
+        void encodeCellRemoval(id<MTLCommandBuffer> commands)
+        {
+            removalOriginalCount = parameters.particleCount;
+            if (!enableInstantCellRemoval || parameters.particleCount == 0)
+            {
+                return;
+            }
+            radiationParameters.physics = parameters;
+            radiationParameters.objectCount = parameters.particleCount;
+            radiationParameters.nextId = nextEntityId;
+            cellDecayParameters.radiation = radiationParameters;
+            encodeArguments(
+                commands,
+                proposeRemovalPipeline,
+                parameters.particleCount,
+                {particles,
+                 properties,
+                 cellStates,
+                 signalCells,
+                 objectEnergies,
+                 removalRandomStates,
+                 objectRemovalFlags,
+                 removalEmissionFlags,
+                 removalProposals,
+                 sources,
+                 activeSources,
+                 removalCount,
+                 layers},
+                cellDecayParameters);
+            encodePrefixScan(commands, removalEmissionFlags);
+            if (enableBackflow)
+            {
+                encode(
+                    commands,
+                    radiationBudgetGatherPipeline,
+                    parameters.particleCount,
+                    {removalEmissionFlags, scanLevels.front().offsets, removalBudgetIndices});
+                budgetParameters.objectCount = parameters.particleCount;
+                encodeArguments(
+                    commands,
+                    radiationBackflowPipeline,
+                    1,
+                    {removalEmissionFlags, scanLevels.front().offsets, removalBudgetIndices, removalProposals, budgetState},
+                    budgetParameters);
+                encodePrefixScan(commands, removalEmissionFlags);
+            }
+            encodeArguments(
+                commands,
+                commitRemovalPipeline,
+                parameters.particleCount,
+                {removalProposals,
+                 removalEmissionFlags,
+                 scanLevels.front().offsets,
+                 radiationResult,
+                 energySplitResult,
+                 inflowResult,
+                 injectorResult,
+                 attackerCostResult,
+                 muscleCostResult,
+                 objectRemovalFlags,
+                 cellStates,
+                 creatureStates,
+                 removalParticles,
+                 removalMetadata,
+                 removalRandomOutput,
+                 removalResult,
+                 removalCount,
+                 properties},
+                radiationParameters);
+            if (enableBackflow)
+            {
+                encode(commands, radiationBudgetRollbackPipeline, 1, {budgetState, removalResult});
+            }
+        }
+
+        void compactRemovedObjects()
+        {
+            if (pendingObjectRemovals == 0)
+            {
+                return;
+            }
+            auto originalCount = parameters.particleCount;
+            if (pendingObjectRemovals > originalCount)
+            {
+                throw std::runtime_error("Metal object removal exceeds the object population");
+            }
+            auto newCount = originalCount - pendingObjectRemovals;
+            ObjectCompactionParameters arguments{originalCount, removalOriginalCount, 0, 0};
+            auto commands = makeCommandBuffer();
+            encodeArguments(commands, survivorFlagsPipeline, originalCount, {objectRemovalFlags, objectSurvivorFlags}, arguments);
+            encodePrefixScan(commands, objectSurvivorFlags);
+            auto objectOffsets = scanLevels.front().offsets;
+            struct BufferReplacement
+            {
+                id<MTLBuffer> __strong* target;
+                id<MTLBuffer> replacement;
+            };
+            std::vector<BufferReplacement> replacements;
+            auto scatter = [&](id<MTLBuffer> __strong& buffer, std::size_t stride)
+            {
+                if (buffer.length < std::size_t(originalCount) * stride || stride % sizeof(UInt) != 0)
+                {
+                    throw std::runtime_error("Metal object compaction has an invalid plane size");
+                }
+                auto replacement = makeBuffer(buffer.length);
+                auto planeArguments = arguments;
+                planeArguments.strideWords = UInt(stride / sizeof(UInt));
+                encodeArguments(commands, scatterObjectPlanePipeline, originalCount, {buffer, replacement, objectSurvivorFlags, objectOffsets}, planeArguments);
+                replacements.push_back({&buffer, replacement});
+            };
+            scatter(properties, sizeof(ParticleProperties));
+            scatter(objectEnergies, sizeof(ObjectEnergy));
+            scatter(cellStates, sizeof(CellStateData));
+            scatter(neuralNetworks, sizeof(NeuralNetworkData));
+            scatter(neuralStates, sizeof(NeuralStateData));
+            scatter(signalCells, sizeof(SignalCellData));
+            scatter(sensorCells, sizeof(SensorCellData));
+            scatter(muscleCells, sizeof(MuscleCellData));
+            scatter(attackerResults, sizeof(AttackerResult));
+            scatter(injectorResults, sizeof(InjectorResult));
+            scatter(muscleResults, sizeof(MuscleResult));
+            scatter(randomStates, sizeof(RandomState));
+            scatter(removalRandomStates, sizeof(RandomState));
+            scatter(forceDecayFlags, sizeof(UInt));
+            scatter(densities, sizeof(float));
+            scatter(sphResults, sizeof(SphResult));
+            scatter(boundaryForces, sizeof(Float2));
+            scatter(initialAccelerations, sizeof(Float2));
+            scatter(updatedAccelerations, sizeof(Float2));
+            if (enableRadiation)
+            {
+                scatter(radiationRandomStates, sizeof(RandomState));
+            }
+            if (enableSensors)
+            {
+                scatter(sensorRandomStates, sizeof(RandomState));
+            }
+            if (hasAttackers())
+            {
+                scatter(attackerRandomStates, sizeof(RandomState));
+            }
+            if (hasInjectors())
+            {
+                scatter(injectorRandomStates, sizeof(RandomState));
+            }
+            if (hasMuscles())
+            {
+                scatter(muscleRandomStates, sizeof(RandomState));
+            }
+            auto newParticles = makeBuffer(particles.length);
+            auto newConnections = makeBuffer(connections.length);
+            auto blit = [commands blitCommandEncoder];
+            [blit fillBuffer:newConnections range:NSMakeRange(0, newConnections.length) value:0];
+            [blit endEncoding];
+            std::memset(compactedCounters.contents, 0, 8 * sizeof(UInt));
+            encodeArguments(
+                commands,
+                compactConnectionsPipeline,
+                originalCount,
+                {particles, connections, newParticles, newConnections, objectSurvivorFlags, objectOffsets, compactedCounters},
+                arguments);
+            complete(commands);
+            for (auto const& replacement : replacements)
+            {
+                *replacement.target = replacement.replacement;
+            }
+            particles = newParticles;
+            connections = newConnections;
+            parameters.particleCount = newCount;
+            parameters.connectionCount = newCount * CONNECTION_LIMIT;
+            parameters.fusionCandidateCapacity = enableFusion ? 1000 + newCount / 2 : 0;
+            scanLevels = makeScanLevels(newCount);
+            commands = makeCommandBuffer();
+            arguments = {newCount, originalCount, 0, 0};
+            encodeArguments(
+                commands,
+                countCompactedFunctionsPipeline,
+                newCount,
+                {properties, signalCells, compactedSensorFlags, compactedCounters, injectorResults, objectSurvivorFlags, objectOffsets},
+                arguments);
+            if (newCount != 0)
+            {
+                encodePrefixScan(commands, compactedSensorFlags);
+                encodeArguments(
+                    commands, indexCompactedSensorsPipeline, newCount, {compactedSensorFlags, scanLevels.front().offsets, sensorIndices}, arguments);
+            }
+            ObjectCompactionParameters tagArguments{sensorCount * SENSOR_TAG_LIMIT, 0, 0, 0};
+            encodeArguments(commands, invalidateCompactedTagsPipeline, tagArguments.count, {sensorDetections}, tagArguments);
+            complete(commands);
+            std::array<UInt, 8> counts{};
+            std::memcpy(counts.data(), compactedCounters.contents, sizeof(counts));
+            if (std::ranges::any_of(counts.begin(), counts.begin() + 6, [newCount](UInt count) { return count > newCount; })
+                || counts.at(7) > liveConnectionCount)
+            {
+                throw std::runtime_error("Metal compacted metadata exceeds the surviving population");
+            }
+            sensorCount = counts.at(0);
+            attackerCount = counts.at(1);
+            injectorCount = counts.at(2);
+            muscleCount = counts.at(3);
+            communicationSenders = counts.at(4);
+            communicationReceivers = counts.at(5);
+            communicationRange = counts.at(6);
+            graphUpdateStats.removedConnections += liveConnectionCount - counts.at(7);
+            liveConnectionCount = counts.at(7);
+            std::memset(sensorDetectionRanges.contents, 0, sensorDetectionRanges.length);
+            std::memset(sensorDetectionCounts.contents, 0, sensorDetectionCounts.length);
+            hasRigidityResult = false;
+            if (newCount != 0)
+            {
+                rebuildIncomingConnections();
+            }
+            pendingObjectRemovals = 0;
+        }
+
+        void encodeInjectors(id<MTLCommandBuffer> commands)
+        {
+            if (!hasInjectors())
+            {
+                return;
+            }
+            injectorParameters.functions.physics = parameters;
+            injectorParameters.functions.sourceCount = sourceCount;
+            injectorParameters.nextId = nextEntityId;
+            injectorParameters.randomSeed = randomSeed;
+            injectorParameters.creatureCount = creatureCount;
+            injectorParameters.creatureCapacity = creatureCapacity;
+            encode(commands, resetAttackerEventsPipeline, parameters.particleCount, {injectorOwners});
+            encodeArguments(
+                commands,
+                proposeInjectionsPipeline,
+                parameters.particleCount,
+                {particles,
+                 properties,
+                 connections,
+                 cellStates,
+                 creatureStates,
+                 signalCells,
+                 objectEnergies,
+                 neuralStates,
+                 sensorHeads,
+                 sensorLinks,
+                 layers,
+                 injectorRandomStates,
+                 injectorResults,
+                 injectorCloneFlags,
+                 injectorCostFlags,
+                 injectorCostProposals,
+                 sources,
+                 activeSources},
+                injectorParameters);
+            encodePrefixScan(commands, injectorCloneFlags);
+            encodeArguments(
+                commands,
+                indexInjectorClonesPipeline,
+                parameters.particleCount,
+                {injectorCloneFlags, scanLevels.front().offsets, injectorResults, injectorResult},
+                injectorParameters);
+            encodePrefixScan(commands, injectorCostFlags);
+            if (enableBackflow)
+            {
+                encode(
+                    commands,
+                    radiationBudgetGatherPipeline,
+                    parameters.particleCount,
+                    {injectorCostFlags, scanLevels.front().offsets, injectorCostBudgetIndices});
+                budgetParameters.objectCount = parameters.particleCount;
+                encodeArguments(
+                    commands,
+                    radiationBackflowPipeline,
+                    1,
+                    {injectorCostFlags, scanLevels.front().offsets, injectorCostBudgetIndices, injectorCostProposals, budgetState},
+                    budgetParameters);
+                encodePrefixScan(commands, injectorCostFlags);
+            }
+            encode(
+                commands,
+                indexInjectorBirthsPipeline,
+                parameters.particleCount,
+                {injectorCostFlags, scanLevels.front().offsets, injectorResults, injectorBirthFlags});
+            encodePrefixScan(commands, injectorBirthFlags);
+            encodeArguments(
+                commands,
+                commitInjectionsPipeline,
+                parameters.particleCount,
+                {injectorBirthFlags,
+                 scanLevels.front().offsets,
+                 radiationResult,
+                 energySplitResult,
+                 inflowResult,
+                 attackerCostResult,
+                 injectorResults,
+                 objectEnergies,
+                 neuralStates,
+                 creatureStates,
+                 injectorCostProposals,
+                 injectorCostParticles,
+                 injectorCostMetadata,
+                 injectorCostRandomOutput,
+                 injectorOwners,
+                 injectorResult},
+                injectorParameters);
+            if (enableBackflow)
+            {
+                encode(commands, radiationBudgetRollbackPipeline, 1, {budgetState, injectorResult});
+            }
+            encode(
+                commands,
+                applyInjectedConstructorsPipeline,
+                parameters.particleCount,
+                {properties, cellStates, creatureStates, signalCells, injectorResults, injectorOwners, injectorResult, geneNodeCounts});
+        }
+
+        void encodeCommunicationBuckets(id<MTLCommandBuffer> commands)
+        {
+            if (enableCommunication && communicationSenders != 0 && communicationReceivers != 0
+                && (forceCellFunctionExecution || timestep % CELL_FUNCTION_INTERVAL == 0))
+            {
+                cellFunctionParameters.physics = parameters;
+                cellFunctionParameters.communicationRange = communicationRange;
+                cellFunctionParameters.padding = 0;
+                encodeArguments(commands, snapshotCommunicationBucketsPipeline, parameters.particleCount, {particles, signalCells}, cellFunctionParameters);
+            }
+        }
+
+        bool executeDetonators() const
+        {
+            return enableDetonators && uploadedDetonators && parameters.particleCount != 0
+                && (forceCellFunctionExecution || timestep % CELL_FUNCTION_INTERVAL == 0);
+        }
+
+        bool usesCellFunctionGrid() const
+        {
+            return enableSameCreatureConstruction || (enableDetonators && uploadedDetonators) || (enableReconnectors && uploadedReconnectors);
+        }
+
+        bool executeReconnectors() const
+        {
+            return enableReconnectors && uploadedReconnectors && parameters.particleCount != 0
+                && (forceCellFunctionExecution || timestep % CELL_FUNCTION_INTERVAL == 0);
+        }
+
+        void encodeReconnectors(id<MTLCommandBuffer> commands)
+        {
+            if (!executeReconnectors())
+            {
+                return;
+            }
+            reconnectorParameters.physics = parameters;
+            reconnectorParameters.creatureCount = creatureCount;
+            encodeArguments(
+                commands,
+                processReconnectorsPipeline,
+                parameters.particleCount,
+                {particles,
+                 properties,
+                 connections,
+                 cellStates,
+                 creatureStates,
+                 signalCells,
+                 neuralStates,
+                 cellFunctionGridHeads,
+                 cellFunctionGridEntries,
+                 reconnectorTargets,
+                 connectionLocks,
+                 deletionFlags},
+                reconnectorParameters);
+        }
+
+        void encodeDetonatorEffects(id<MTLCommandBuffer> commands)
+        {
+            if (!executeDetonators())
+            {
+                return;
+            }
+            detonatorParameters.physics = parameters;
+            auto encoder = [commands computeCommandEncoder];
+            if (encoder == nil)
+            {
+                throw std::runtime_error("Could not create the Metal detonator encoder");
+            }
+            [encoder setComputePipelineState:applyDetonatorEffectsPipeline];
+            UInt index = 0;
+            for (auto buffer :
+                 {particles, properties, signalCells, neuralStates, cellFunctionGridHeads, cellFunctionGridEntries, detonatorActions, randomStates})
+            {
+                [encoder setBuffer:buffer offset:0 atIndex:index++];
+            }
+            [encoder setBytes:&detonatorParameters length:sizeof(detonatorParameters) atIndex:index];
+            [encoder dispatchThreadgroups:MTLSizeMake(parameters.particleCount, 1, 1) threadsPerThreadgroup:MTLSizeMake(DETONATOR_THREAD_COUNT, 1, 1)];
+            [encoder endEncoding];
+        }
+
+        void allocateConstructorGenomes(UInt ready)
+        {
+            if (!enableGenomeMutation || ready == 0)
+            {
+                return;
+            }
+            if (!std::isfinite(newLineageThreshold) || newLineageThreshold < 0)
+            {
+                throw std::invalid_argument("Invalid Metal mutation lineage threshold");
+            }
+            auto cells = static_cast<CellStateData const*>(cellStates.contents);
+            auto creatures = static_cast<CreatureStateData const*>(creatureStates.contents);
+            auto genomes = std::span(static_cast<GenomeStateData const*>(genomeStates.contents), genomeCount);
+            std::vector<bool> selected(creatureCount);
+            std::uint64_t newGenomes = genomeCount;
+            std::uint64_t newGenes = genomeGeneCount;
+            std::uint64_t newNodes = genomeNodeCount;
+            std::uint64_t newEntries = genomeEntryCount;
+            for (UInt i = 0; i < parameters.particleCount; ++i)
+            {
+                auto const& cell = cells[i];
+                if (cell.constructorReady == 0 || (cell.constructorGeneIndex != 0 && cell.constructorSeparation == 0) || cell.creatureIndex >= creatureCount
+                    || selected.at(cell.creatureIndex))
+                {
+                    continue;
+                }
+                selected.at(cell.creatureIndex) = true;
+                auto const& creature = creatures[cell.creatureIndex];
+                if (creature.mutationState != BIOLOGY_NOT_MUTATED)
+                {
+                    continue;
+                }
+                auto found = std::ranges::find(genomes, creature.genomeId, &GenomeStateData::id);
+                if (found == genomes.end() || found->geneStart != creature.geneStart || found->geneCount != creature.geneCount)
+                {
+                    throw std::runtime_error("Metal constructor refers to unknown genome metadata");
+                }
+                if (unsupportedMutationRates(found->rates) || (found->applyMetaMutations != 0 && genomeMetaMutationsActive))
+                {
+                    throw std::runtime_error("Metal active genome mutation operators are not implemented");
+                }
+                ++newGenomes;
+                newGenes += found->geneCount;
+                newNodes += found->nodeCount;
+                newEntries += found->entryCount;
+                if (found->rates.voidCell > 0 || found->rates.cellType > 0)
+                {
+                    auto ranges = static_cast<ConstructorGeneData const*>(constructorGenes.contents);
+                    auto templates = static_cast<GenomeNodeTemplate const*>(genomeNodes.contents);
+                    for (UInt gene = 0; gene < found->geneCount; ++gene)
+                    {
+                        auto range = ranges[found->geneStart + gene];
+                        for (UInt node = 0; node < range.nodeCount; ++node)
+                        {
+                            auto type = templates[range.nodeStart + node].signal.type;
+                            auto restore = found->rates.voidCell > 0 && node > 0 && node + 1u < range.nodeCount && type == SIGNAL_VOID_CELL;
+                            auto change = found->rates.cellType > 0 && type != SIGNAL_VOID_CELL && type != SIGNAL_MEMORY_CELL;
+                            if (restore || change)
+                            {
+                                newEntries += MEMORY_ENTRY_LIMIT;
+                            }
+                        }
+                    }
+                }
+            }
+            if (std::max({newGenomes, newGenes, newNodes, newEntries}) >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal genome allocation exceeds the index limit");
+            }
+            UInt64 preceding = 0;
+            for (auto buffer : {energySplitResult, radiationResult, inflowResult})
+            {
+                preceding += *static_cast<UInt const*>(buffer.contents);
+            }
+            auto first = nextEntityId != 0 && preceding <= std::numeric_limits<UInt64>::max() - nextEntityId ? nextEntityId + preceding : 0;
+            auto count = newGenomes - genomeCount;
+            if (count != 0 && (first == 0 || count - 1 > std::numeric_limits<UInt64>::max() - first))
+            {
+                throw std::runtime_error("Metal genome allocation exhausted entity IDs");
+            }
+            auto commands = makeCommandBuffer();
+            auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create the Metal genome growth encoder");
+            }
+            auto grow = [&](id<MTLBuffer> __strong& buffer, std::uint64_t required, UInt previous, std::size_t size)
+            {
+                auto bytes = std::max(std::uint64_t(size), required * size);
+                if (bytes > buffer.length)
+                {
+                    auto replacement = makeBuffer(std::size_t(bytes));
+                    if (previous != 0)
+                    {
+                        [blit copyFromBuffer:buffer sourceOffset:0 toBuffer:replacement destinationOffset:0 size:std::size_t(previous) * size];
+                    }
+                    buffer = replacement;
+                }
+            };
+            grow(genomeStates, newGenomes, genomeCount, sizeof(GenomeStateData));
+            grow(constructorGenes, newGenes, genomeGeneCount, sizeof(ConstructorGeneData));
+            grow(geneNodeCounts, newGenes, genomeGeneCount, sizeof(UInt));
+            grow(genomeGenes, newGenes, genomeGeneCount, sizeof(GenomeGeneData));
+            grow(constructorNodes, newNodes, genomeNodeCount, sizeof(ConstructorNodeData));
+            grow(genomeNodes, newNodes, genomeNodeCount, sizeof(GenomeNodeTemplate));
+            grow(genomeEntries, newEntries, genomeEntryCount, sizeof(SignalEntryData));
+            [blit endEncoding];
+            GenomeAllocationParameters arguments{
+                parameters.particleCount,
+                creatureCount,
+                genomeCount,
+                UInt(newGenomes),
+                genomeGeneCount,
+                UInt(newGenes),
+                genomeNodeCount,
+                UInt(newNodes),
+                genomeEntryCount,
+                UInt(newEntries),
+                first,
+                newLineageThreshold,
+                nextLineageId,
+                {}};
+            std::ranges::copy(customizationTransitions, arguments.customizationTransitions);
+            std::memset(genomeAllocationResult.contents, 0, 8 * sizeof(UInt));
+            auto graphScratch = makeBuffer(std::max(std::size_t(1), std::size_t(newGenes) * 3 + std::size_t(newNodes)) * sizeof(UInt));
+            auto mutableEntries = makeBuffer(std::max(std::uint64_t(1), newEntries - genomeEntryCount) * sizeof(SignalEntryData));
+            encodeArguments(
+                commands,
+                mutateConstructorGenomesPipeline,
+                1,
+                {cellStates,
+                 creatureStates,
+                 constructorGenes,
+                 constructorNodes,
+                 geneNodeCounts,
+                 genomeGenes,
+                 genomeNodes,
+                 genomeEntries,
+                 genomeStates,
+                 genomeAllocationResult,
+                 randomStates,
+                 graphScratch,
+                 mutableEntries},
+                arguments);
+            std::vector<float> previousMutations;
+            if (collectStatistics)
+            {
+                previousMutations.reserve(creatureCount);
+                for (UInt i = 0; i < creatureCount; ++i)
+                {
+                    previousMutations.push_back(creatures[i].accumulatedMutations);
+                }
+            }
+            complete(commands);
+            if (collectStatistics)
+            {
+                for (UInt i = 0; i < creatureCount; ++i)
+                {
+                    auto delta = creatures[i].accumulatedMutations - previousMutations.at(i);
+                    auto& totals = lineageEventTotals[creatures[i].lineageId];
+                    totals.lineageId = creatures[i].lineageId;
+                    totals.totalMutations += delta;
+                }
+            }
+            std::array<UInt, 8> result{};
+            std::memcpy(result.data(), genomeAllocationResult.contents, sizeof(result));
+            if (result.at(4) != 0)
+            {
+                throw std::runtime_error("Metal genome allocation failed with error " + std::to_string(result.at(4)));
+            }
+            nextLineageId += result.at(5);
+            genomeCount += result.at(0);
+            genomeGeneCount += result.at(1);
+            genomeNodeCount += result.at(2);
+            genomeEntryCount += result.at(3);
+            if (result.at(0) != 0)
+            {
+                maxObjectId = std::max(maxObjectId, first + result.at(0) - 1u);
+                nextEntityId += result.at(0);
+            }
+        }
+
+        void constructCells(UInt ready, UInt memoryCount)
+        {
+            if (ready == 0)
+            {
+                return;
+            }
+            reserveObjectCapacity(ready);
+            auto requiredEntries = std::uint64_t(signalEntryCount) + std::uint64_t(memoryCount) * MEMORY_ENTRY_LIMIT;
+            if (requiredEntries >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal constructor memory exceeds the index limit");
+            }
+            if (requiredEntries * sizeof(SignalEntryData) > signalEntries.length)
+            {
+                auto replacement = makeBuffer(std::size_t(requiredEntries) * sizeof(SignalEntryData));
+                auto growth = makeCommandBuffer();
+                auto blit = [growth blitCommandEncoder];
+                if (blit == nil)
+                {
+                    throw std::runtime_error("Could not create a Metal constructor memory growth encoder");
+                }
+                if (signalEntryCount != 0)
+                {
+                    [blit copyFromBuffer:signalEntries
+                             sourceOffset:0
+                                 toBuffer:replacement
+                        destinationOffset:0
+                                     size:std::size_t(signalEntryCount) * sizeof(SignalEntryData)];
+                }
+                [blit endEncoding];
+                complete(growth);
+                signalEntries = replacement;
+            }
+            UInt64 preceding = 0;
+            for (auto buffer : {energySplitResult, radiationResult, inflowResult})
+            {
+                preceding += *static_cast<UInt const*>(buffer.contents);
+            }
+            auto first = nextEntityId != 0 && preceding <= std::numeric_limits<UInt64>::max() - nextEntityId ? nextEntityId + preceding : 0;
+            ConstructorBirthParameters arguments{};
+            arguments.functions = constructorParameters;
+            arguments.firstId = first;
+            arguments.randomSeed = randomSeed;
+            std::ranges::copy(constructorConnectingDistance, arguments.connectingDistance);
+            arguments.objectCapacity = objectCapacity;
+            arguments.entryStart = signalEntryCount;
+            arguments.entryCapacity = UInt(requiredEntries);
+            arguments.sensorCount = sensorCount;
+            arguments.creatureCapacity = creatureCapacity;
+            arguments.featureFlags = (enableRadiation ? UInt(BIRTH_RADIATION) : 0u) | (enableSensors ? UInt(BIRTH_SENSORS) : 0u)
+                | (hasAttackers() ? UInt(BIRTH_ATTACKERS) : 0u) | (hasInjectors() ? UInt(BIRTH_INJECTORS) : 0u) | (hasMuscles() ? UInt(BIRTH_MUSCLES) : 0u)
+                | (enableInstantCellRemoval ? UInt(BIRTH_REMOVAL) : 0u) | (enableVoids ? UInt(BIRTH_VOIDS) : 0u)
+                | (enableReconnectors && uploadedReconnectors ? UInt(BIRTH_RECONNECTORS) : 0u);
+            std::memset(constructorBirthResult.contents, 0, sizeof(constructorBirthCounts));
+            auto commands = makeCommandBuffer();
+            encodeArguments(
+                commands,
+                constructSameCreatureCellsPipeline,
+                1,
+                {particles,
+                 properties,
+                 connections,
+                 cellStates,
+                 creatureStates,
+                 objectEnergies,
+                 neuralNetworks,
+                 neuralStates,
+                 signalCells,
+                 signalEntries,
+                 sensorCells,
+                 muscleCells,
+                 randomStates,
+                 constructorGenes,
+                 genomeGenes,
+                 genomeNodes,
+                 genomeEntries,
+                 cellFunctionGridHeads,
+                 cellFunctionGridEntries,
+                 deletionFlags,
+                 constructorBirthResult,
+                 addedConnections,
+                 sensorIndices,
+                 sensorDetections,
+                 constructorRequests},
+                arguments);
+            complete(commands);
+            std::memcpy(constructorBirthCounts.data(), constructorBirthResult.contents, sizeof(constructorBirthCounts));
+            constructorBirthError = constructorBirthCounts.at(2);
+            auto consumed = constructorBirthCounts.at(13);
+            if (consumed != 0)
+            {
+                maxObjectId = std::max(maxObjectId, first + consumed - 1u);
+                nextEntityId += consumed;
+            }
+            signalEntryCount += constructorBirthCounts.at(1);
+            if (collectStatistics)
+            {
+                auto creatures = static_cast<CreatureStateData const*>(creatureStates.contents);
+                for (UInt i = creatureCount; i < creatureCount + constructorBirthCounts.at(10); ++i)
+                {
+                    auto& totals = lineageEventTotals[creatures[i].lineageId];
+                    totals.lineageId = creatures[i].lineageId;
+                    ++totals.numCreatedCreatures;
+                }
+            }
+            creatureCount += constructorBirthCounts.at(10);
+            sensorDetectionScanLevels = makeScanLevels(creatureCount);
+            commands = makeCommandBuffer();
+            encodeArguments(
+                commands,
+                initializeConstructorBirthStatePipeline,
+                constructorBirthCounts.at(0),
+                {objectEnergies,
+                 signalCells,
+                 randomStates,
+                 removalRandomStates,
+                 radiationRandomStates,
+                 sensorRandomStates,
+                 attackerRandomStates,
+                 injectorRandomStates,
+                 muscleRandomStates,
+                 attackerResults,
+                 injectorResults,
+                 muscleResults,
+                 densities,
+                 sphResults,
+                 boundaryForces,
+                 initialAccelerations,
+                 updatedAccelerations,
+                 forceDecayFlags,
+                 connectionLocks,
+                 voidExecuted,
+                 reconnectorTargets},
+                arguments);
+            complete(commands);
+        }
+
+        void publishConstructedCells()
+        {
+            parameters.particleCount += constructorBirthCounts.at(0);
+            parameters.connectionCount = parameters.particleCount * CONNECTION_LIMIT;
+            parameters.fusionCandidateCapacity = enableFusion ? 1000 + parameters.particleCount / 2 : 0;
+            scanLevels = makeScanLevels(parameters.particleCount);
+            sensorCount += constructorBirthCounts.at(3);
+            attackerCount += constructorBirthCounts.at(4);
+            injectorCount += constructorBirthCounts.at(5);
+            muscleCount += constructorBirthCounts.at(6);
+            communicationSenders += constructorBirthCounts.at(7);
+            communicationReceivers += constructorBirthCounts.at(8);
+            communicationRange = std::max(communicationRange, constructorBirthCounts.at(9));
+        }
+
+        id<MTLCommandBuffer> encodeConstructorPreparation(id<MTLCommandBuffer> commands)
+        {
+            if (!enableConstructorPreparation || parameters.particleCount == 0)
+            {
+                return commands;
+            }
+            constructorParameters.biology = {parameters, timestep, creatureCount, 0};
+            std::memset(constructorRequests.contents, 0, CONSTRUCTOR_REQUEST_COUNT * sizeof(UInt));
+            encode(commands, resetConstructorPreparationPipeline, parameters.particleCount, {cellStates, constructorCompleted});
+            auto previous = parameters.particleCount;
+            for (;;)
+            {
+                encode(commands, clearFrictionPipeline, 1, {constructorRemaining});
+                encodeArguments(
+                    commands,
+                    prepareConstructorsPipeline,
+                    parameters.particleCount,
+                    {particles,
+                     properties,
+                     connections,
+                     cellStates,
+                     creatureStates,
+                     objectEnergies,
+                     neuralStates,
+                     constructorGenes,
+                     constructorNodes,
+                     constructorCompleted,
+                     constructorRemaining,
+                     constructorRequests,
+                     genomeNodes},
+                    constructorParameters);
+                complete(commands);
+                UInt remaining = 0;
+                std::memcpy(&remaining, constructorRemaining.contents, sizeof(UInt));
+                if (remaining == 0)
+                {
+                    break;
+                }
+                if (remaining >= previous)
+                {
+                    throw std::runtime_error("Metal constructor inflow claims failed to make progress");
+                }
+                previous = remaining;
+                commands = makeCommandBuffer();
+            }
+            std::array<UInt, CONSTRUCTOR_REQUEST_COUNT> requests{};
+            std::memcpy(requests.data(), constructorRequests.contents, sizeof(requests));
+            if (enableSameCreatureConstruction)
+            {
+                if (requests.at(CONSTRUCTOR_UNSUPPORTED_COUNT) != 0)
+                {
+                    throw std::runtime_error("Metal offspring construction requires enabled cloning and an already mutated parent genome");
+                }
+                allocateConstructorGenomes(requests.at(CONSTRUCTOR_READY_COUNT));
+                if (enableGenomeMutation && requests.at(CONSTRUCTOR_READY_COUNT) != 0)
+                {
+                    static_cast<UInt*>(constructorRequests.contents)[CONSTRUCTOR_READY_MEMORY_COUNT] = 0;
+                    auto capacity = makeCommandBuffer();
+                    encodeArguments(
+                        capacity,
+                        countConstructorBirthMemoryPipeline,
+                        parameters.particleCount,
+                        {particles, connections, properties, objectEnergies, cellStates, creatureStates, constructorGenes, genomeNodes, constructorRequests},
+                        constructorParameters);
+                    complete(capacity);
+                    std::memcpy(requests.data(), constructorRequests.contents, sizeof(requests));
+                }
+                constructCells(requests.at(CONSTRUCTOR_READY_COUNT), requests.at(CONSTRUCTOR_READY_MEMORY_COUNT));
+                std::memcpy(requests.data(), constructorRequests.contents, sizeof(requests));
+            }
+            double total = 0;
+            for (UInt color = 0; color < COLOR_COUNT; ++color)
+            {
+                total += float(requests.at(color)) * constructorParameters.inflowRates[color];
+            }
+            auto ledger = static_cast<BudgetState*>(budgetState.contents);
+            auto pool = std::bit_cast<double>(ledger->energy);
+            auto unlimited = pool == double(std::numeric_limits<float>::max());
+            auto factor = total > 0 && pool > 0 ? (unlimited ? 1.0 : std::min(1.0, pool / total)) : 0.0;
+            auto grants = constructorParameters;
+            for (UInt color = 0; color < COLOR_COUNT; ++color)
+            {
+                grants.inflowRates[color] = float(double(constructorParameters.inflowRates[color]) * factor);
+            }
+            if (factor > 0 && !unlimited)
+            {
+                ledger->energy = std::bit_cast<UInt64>(std::max(0.0, pool - total));
+            }
+            commands = makeCommandBuffer();
+            encodeArguments(commands, provideConstructorInflowPipeline, parameters.particleCount, {cellStates, properties}, grants);
+            return commands;
+        }
+
+        id<MTLCommandBuffer> encodeCellFunctions(id<MTLCommandBuffer> commands)
+        {
+            if (!forceCellFunctionExecution && timestep % CELL_FUNCTION_INTERVAL != 0)
+            {
+                return commands;
+            }
+            cellFunctionParameters.physics = parameters;
+            cellFunctionParameters.communicationRange = communicationRange;
+            cellFunctionParameters.padding = 0;
+            auto detailedFunctions = !configuration.previewSimulation || configuration.detailedPreviewSimulation;
+            if (enableNeuralSignals && detailedFunctions)
+            {
+                encodeArguments(
+                    commands,
+                    calculateNeuralSignalsPipeline,
+                    parameters.particleCount,
+                    {particles, properties, connections, cellStates, objectEnergies, neuralNetworks, neuralStates, futureNeuralActivity},
+                    cellFunctionParameters);
+                encodeArguments(
+                    commands,
+                    applyNeuralSignalsPipeline,
+                    parameters.particleCount,
+                    {properties, cellStates, neuralStates, futureNeuralActivity},
+                    cellFunctionParameters);
+            }
+            if (executeDetonators())
+            {
+                detonatorParameters.physics = parameters;
+                encodeArguments(
+                    commands,
+                    collectDetonatorsPipeline,
+                    parameters.particleCount,
+                    {properties, cellStates, signalCells, neuralStates, detonatorActions},
+                    detonatorParameters);
+            }
+            if (enableCellEvents)
+            {
+                encodeArguments(commands, updateCellEventsPipeline, parameters.particleCount, {particles, properties, neuralStates}, cellFunctionParameters);
+            }
+            if (enableSignalCellFunctions && detailedFunctions)
+            {
+                encodeArguments(
+                    commands, processGeneratorsPipeline, parameters.particleCount, {properties, cellStates, signalCells, neuralStates}, cellFunctionParameters);
+            }
+            commands = encodeConstructorPreparation(commands);
+            encodeInjectors(commands);
+            if (hasInjectors())
+            {
+                complete(commands);
+                std::array<UInt, 4> counts{};
+                std::memcpy(counts.data(), injectorResult.contents, sizeof(counts));
+                auto added = counts.at(1) == 0 ? counts.at(2) : 0u;
+                if (std::uint64_t(creatureCount) + added > creatureCapacity)
+                {
+                    throw std::runtime_error("Metal injection exceeds reserved creature storage");
+                }
+                if (added != 0)
+                {
+                    creatureCount += added;
+                    sensorDetectionScanLevels = makeScanLevels(creatureCount);
+                }
+                commands = makeCommandBuffer();
+            }
+            encodeSensors(commands);
+            encodeSensorDetectionIndex(commands);
+            encodeAttackers(commands);
+            if (enableDepots)
+            {
+                encodeArguments(
+                    commands,
+                    processDepotsPipeline,
+                    parameters.particleCount,
+                    {properties, cellStates, signalCells, objectEnergies, neuralStates},
+                    cellFunctionParameters);
+            }
+            if (detailedFunctions)
+            {
+                encodeMuscles(commands);
+            }
+            if (collectStatistics && (hasAttackers() || hasMuscles()))
+            {
+                complete(commands);
+                auto cells = static_cast<CellStateData const*>(cellStates.contents);
+                auto creatures = static_cast<CreatureStateData const*>(creatureStates.contents);
+                auto attacks = static_cast<AttackerResult const*>(attackerResults.contents);
+                auto muscles = static_cast<MuscleResult const*>(muscleResults.contents);
+                for (UInt i = 0; i < parameters.particleCount; ++i)
+                {
+                    if (cells[i].creatureIndex >= creatureCount)
+                    {
+                        continue;
+                    }
+                    auto attackedEnergy = hasAttackers() ? attacks[i].transferredEnergy : 0.0f;
+                    auto activity = hasMuscles() && detailedFunctions ? muscles[i].activity : 0.0f;
+                    if (attackedEnergy != 0 || activity != 0)
+                    {
+                        auto lineageId = creatures[cells[i].creatureIndex].lineageId;
+                        auto& totals = lineageEventTotals[lineageId];
+                        totals.lineageId = lineageId;
+                        totals.totalAttackedEnergy += attackedEnergy;
+                        totals.totalMuscleActivity += activity;
+                    }
+                }
+                commands = makeCommandBuffer();
+            }
+            encodeReconnectors(commands);
+            encodeDetonatorEffects(commands);
+            if (enableDigestorConversion)
+            {
+                encodeArguments(
+                    commands, convertDigestorEnergyPipeline, parameters.particleCount, {properties, cellStates, objectEnergies}, cellFunctionParameters);
+            }
+            if (enableSignalCellFunctions && !configuration.previewSimulation)
+            {
+                encodeArguments(
+                    commands,
+                    processMemoryCellsPipeline,
+                    parameters.particleCount,
+                    {properties, cellStates, signalCells, signalEntries, neuralStates},
+                    cellFunctionParameters);
+            }
+            if (enableCommunication && communicationSenders != 0 && communicationReceivers != 0)
+            {
+                rebuildGrid(commands);
+                encodeArguments(
+                    commands,
+                    receiveCommunicationSignalsPipeline,
+                    parameters.particleCount,
+                    {particles, properties, connections, cellStates, creatureStates, signalCells, neuralStates, gridHeads, gridEntries},
+                    cellFunctionParameters);
+            }
+            if (enableVoids && detailedFunctions)
+            {
+                encodeArguments(
+                    commands,
+                    processVoidsPipeline,
+                    parameters.particleCount,
+                    {particles, properties, connections, cellStates, signalCells, objectEnergies, voidExecuted},
+                    cellFunctionParameters);
+                encodeArguments(
+                    commands,
+                    restoreVoidMusclesPipeline,
+                    parameters.particleCount,
+                    {particles, properties, connections, signalCells, muscleCells, voidExecuted},
+                    cellFunctionParameters);
+            }
+            if (constructorBirthCounts.at(0) != 0)
+            {
+                complete(commands);
+                publishConstructedCells();
+                commands = makeCommandBuffer();
+            }
+            return commands;
+        }
+
+        void encodeCellBiology(id<MTLCommandBuffer> commands)
+        {
+            if (!enableCellStates || parameters.particleCount == 0)
+            {
+                return;
+            }
+            BiologyParameters arguments{parameters, timestep, creatureCount, 0};
+            if (timestep % BIOLOGY_UPDATE_INTERVAL == 0)
+            {
+                encodeArguments(commands, prepareCreatureHeadsPipeline, creatureCount, {creatureStates}, arguments);
+                encodeArguments(
+                    commands,
+                    confirmConstructorOffspringPipeline,
+                    parameters.particleCount,
+                    {particles, properties, connections, objectEnergies, cellStates, creatureStates},
+                    arguments);
+            }
+            encodeArguments(
+                commands,
+                proposeCellStatesPipeline,
+                parameters.particleCount,
+                {particles, properties, connections, cellStates, creatureStates, futureCellStates, signalCells, muscleCells},
+                arguments);
+            if (timestep % BIOLOGY_UPDATE_INTERVAL == 0)
+            {
+                encodeArguments(commands, advanceCreatureHeadsPipeline, creatureCount, {creatureStates}, arguments);
+            }
+            encodeArguments(
+                commands,
+                applyCellStatesPipeline,
+                parameters.particleCount,
+                {properties, cellStates, futureCellStates, creatureStates, objectEnergies},
+                arguments);
+            encodeArguments(commands, applyCellHeadsPipeline, parameters.particleCount, {properties, cellStates, futureCellStates, creatureStates}, arguments);
+        }
+
+        void encodeFriction(id<MTLCommandBuffer> commands)
+        {
+            if (!usesConnectionSlots() && timestep % 3 == 0)
+            {
+                for (auto const& batch : frictionBatches)
+                {
+                    parameters.frictionPairStart = batch.start;
+                    parameters.frictionPairCount = batch.count;
+                    encode(commands, innerFrictionPipeline, batch.count, {particles, frictionPairs, connections});
+                }
+            }
+            if (parameters.friction != 0 || parameters.layerCount != 0)
+            {
+                encode(commands, frictionPipeline, parameters.particleCount, {particles, layers});
+            }
+        }
+
+        void applyDynamicInnerFriction()
+        {
+            std::memset(frictionCompleted.contents, 0, std::size_t(parameters.connectionCount) * sizeof(UInt));
+            auto previousRemaining = parameters.connectionCount;
+            for (;;)
+            {
+                auto commands = makeCommandBuffer();
+                for (UInt i = 0; i < 8; ++i)
+                {
+                    encode(commands, clearFrictionPipeline, 1, {frictionRemaining});
+                    encode(
+                        commands,
+                        dynamicFrictionPipeline,
+                        parameters.connectionCount,
+                        {particles, connections, connectionLocks, frictionCompleted, frictionRemaining});
+                }
+                complete(commands);
+                graphUpdateStats.frictionDispatches += 8;
+                UInt remaining = 0;
+                std::memcpy(&remaining, frictionRemaining.contents, sizeof(UInt));
+                if (remaining == 0)
+                {
+                    return;
+                }
+                if (remaining >= previousRemaining)
+                {
+                    throw std::runtime_error("Metal dynamic friction failed to make progress");
+                }
+                previousRemaining = remaining;
+            }
+        }
+
+        void encodeRigidGroups(id<MTLCommandBuffer> commands, id<MTLComputePipelineState> pipeline, std::initializer_list<id<MTLBuffer>> buffers)
+        {
+            auto encoder = [commands computeCommandEncoder];
+            if (encoder == nil)
+            {
+                throw std::runtime_error("Could not create a Metal rigidity reduction encoder");
+            }
+            [encoder setComputePipelineState:pipeline];
+            NSUInteger index = 0;
+            for (auto buffer : buffers)
+            {
+                [encoder setBuffer:buffer offset:0 atIndex:index++];
+            }
+            [encoder setBytes:&parameters length:sizeof(parameters) atIndex:index];
+            [encoder dispatchThreadgroupsWithIndirectBuffer:rigidIndirectArguments
+                                       indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(rigidityGroupWidth, 1, 1)];
+            [encoder endEncoding];
+        }
+
+        void encodeRigidity(id<MTLCommandBuffer> commands)
+        {
+            if (!enableRigidity || timestep % 3 != 0 || parameters.particleCount == 0)
+            {
+                return;
+            }
+            encode(
+                commands,
+                rigidityInitPipeline,
+                parameters.particleCount,
+                {properties, rigidLabels, rigidCounts, rigidBoundaries, rigidClusters, rigidIndirectArguments});
+            for (UInt i = 0; i < 3; ++i)
+            {
+                encode(commands, rigidityPropagationPipeline, parameters.particleCount, {particles, properties, connections, rigidLabels});
+            }
+            encode(commands, rigidityCountPipeline, parameters.particleCount, {particles, rigidLabels, rigidCounts, rigidBoundaries});
+            encodePrefixScan(commands, rigidCounts);
+            encode(commands, incomingRangePipeline, parameters.particleCount, {rigidCounts, scanLevels.front().offsets, rigidRanges});
+            encode(commands, rigidityScatterPipeline, parameters.particleCount, {rigidLabels, rigidCounts, rigidRanges, rigidMembers});
+            encode(commands, rigidityTasksPipeline, parameters.particleCount, {rigidRanges, rigidTasks, rigidIndirectArguments});
+            encode(commands, rigiditySmallPipeline, parameters.particleCount, {particles, rigidRanges, rigidMembers, rigidBoundaries, rigidClusters});
+            encodeRigidGroups(commands, rigidityMeansPipeline, {particles, rigidRanges, rigidMembers, rigidTasks, rigidBoundaries, rigidClusters});
+            encodeRigidGroups(commands, rigidityAngularPipeline, {particles, rigidRanges, rigidMembers, rigidTasks, rigidClusters});
+            encode(commands, rigidityApplyPipeline, parameters.particleCount, {particles, rigidLabels, rigidClusters, layers});
+            hasRigidityResult = true;
+            lastRigidityTimestep = timestep;
+        }
+
+        void complete(id<MTLCommandBuffer> commands)
+        {
+            [commands commit];
+            [commands waitUntilCompleted];
+            if (commands.status != MTLCommandBufferStatusCompleted)
+            {
+                throw metalError("Execute Metal physics kernels", commands.error);
+            }
+        }
+    };
+
+    MetalPhysics::MetalPhysics(PhysicsSettings const& settings)
+    {
+        @autoreleasepool
+        {
+            _impl = std::make_unique<Impl>(settings);
+        }
+    }
+
+    MetalPhysics::~MetalPhysics() = default;
+
+    std::string MetalPhysics::getDeviceName() const
+    {
+        return _impl->device.name.UTF8String;
+    }
+
+    std::string MetalPhysics::getDefaultDeviceName()
+    {
+        @autoreleasepool
+        {
+            auto device = MTLCreateSystemDefaultDevice();
+            if (device == nil)
+            {
+                throw std::runtime_error("No Metal device is available");
+            }
+            return device.name.UTF8String;
+        }
+    }
+
+    void MetalPhysics::updateSettings(PhysicsSettings const& settings)
+    {
+        @autoreleasepool
+        {
+            _impl->updateSettings(settings);
+        }
+    }
+
+    void MetalPhysics::setTimestep(std::uint64_t value)
+    {
+        _impl->timestep = value;
+    }
+
+    std::vector<LineageEventTotals> MetalPhysics::getLineageEventTotals() const
+    {
+        std::vector<LineageEventTotals> result;
+        result.reserve(_impl->lineageEventTotals.size());
+        for (auto const& [lineageId, totals] : _impl->lineageEventTotals)
+        {
+            result.push_back(totals);
+        }
+        std::ranges::sort(result, {}, &LineageEventTotals::lineageId);
+        return result;
+    }
+
+    std::uint64_t MetalPhysics::getTimestep() const
+    {
+        return _impl->timestep;
+    }
+
+    void MetalPhysics::setParticles(
+        std::span<Particle const> particles,
+        std::span<Connection const> connections,
+        std::span<ParticleProperties const> properties,
+        std::span<ObjectEnergy const> objectEnergies,
+        std::span<CellStateData const> cellStates,
+        std::span<CreatureStateData const> creatureStates,
+        std::span<NeuralNetworkData const> neuralNetworks,
+        std::span<NeuralStateData const> neuralStates,
+        std::span<SignalCellData const> signalCells,
+        std::span<SignalEntryData const> signalEntries,
+        std::span<SensorCellData const> sensorCells,
+        std::span<UInt const> geneNodeCounts,
+        std::span<MuscleCellData const> muscleCells,
+        std::span<ConstructorGeneData const> constructorGenes,
+        std::span<ConstructorNodeData const> constructorNodes,
+        std::span<GenomeGeneData const> genomeGenes,
+        std::span<GenomeNodeTemplate const> genomeNodes,
+        std::span<SignalEntryData const> genomeEntries,
+        std::span<GenomeStateData const> genomeStates,
+        std::span<std::uint64_t const> objectIds)
+    {
+        @autoreleasepool
+        {
+            _impl->upload(
+                particles,
+                connections,
+                properties,
+                objectEnergies,
+                cellStates,
+                creatureStates,
+                neuralNetworks,
+                neuralStates,
+                signalCells,
+                signalEntries,
+                sensorCells,
+                geneNodeCounts,
+                muscleCells,
+                constructorGenes,
+                constructorNodes,
+                genomeGenes,
+                genomeNodes,
+                genomeEntries,
+                genomeStates,
+                objectIds);
+        }
+    }
+
+    void MetalPhysics::step(UInt numSteps)
+    {
+        if (_impl->parameters.particleCount == 0 && _impl->parameters.layerCount == 0 && _impl->energyCount == 0 && _impl->sourceCount == 0)
+        {
+            _impl->timestep += numSteps;
+            return;
+        }
+        for (UInt i = 0; i < numSteps; ++i)
+        {
+            @autoreleasepool
+            {
+                auto& state = *_impl;
+                state.frameFirstId = state.nextEntityId;
+                state.constructorBirthCounts = {};
+                state.constructorBirthError = 0;
+                state.reserveCreatureCapacity();
+                state.reserveEnergyCapacity();
+                std::memset(state.energySplitResult.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.radiationResult.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.inflowResult.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.transformationResult.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.attackerCostResult.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.muscleCostResult.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.removalResult.contents, 0, 3 * sizeof(UInt));
+                std::memset(state.removalCount.contents, 0, sizeof(UInt));
+                state.pendingObjectRemovals = 0;
+                state.pendingEntityError = 0;
+                std::memset(state.injectorResult.contents, 0, 4 * sizeof(UInt));
+                std::memset(state.energyLiveCount.contents, 0, sizeof(UInt));
+                state.graphUpdateStats = {};
+                std::memset(state.fusionCounters.contents, 0, 2 * sizeof(UInt));
+                std::memset(state.addedConnections.contents, 0, sizeof(UInt));
+                if (state.usesConnectionSlots())
+                {
+                    std::memset(state.connectionLocks.contents, 0, std::size_t(state.parameters.particleCount) * sizeof(UInt));
+                }
+                auto commands = state.makeCommandBuffer();
+                if (state.usesCellFunctionGrid())
+                {
+                    state.encode(commands, state.resetGridPipeline, state.parameters.gridCellCount, {state.cellFunctionGridHeads, state.cellFunctionGridCount});
+                    state.encode(
+                        commands,
+                        state.fillGridPipeline,
+                        state.parameters.particleCount,
+                        {state.particles, state.cellFunctionGridHeads, state.cellFunctionGridEntries, state.cellFunctionGridCount});
+                }
+                state.encodeCommunicationBuckets(commands);
+                state.encodeSensorGrids(commands);
+                state.encodeArguments(
+                    commands,
+                    state.sourceActivePipeline,
+                    state.sourceCount,
+                    {state.sources, state.layers, state.activeSources},
+                    SourceParameters{state.parameters, state.sourceCount, 0});
+                state.encodeRadiation(commands);
+                state.encodeEnergyReach(commands);
+                if (state.enableFluidForces)
+                {
+                    state.encodeFluidForces(commands);
+                }
+                else
+                {
+                    state.encodeLayerForces(commands);
+                }
+                state.encodeSensorDensities(commands);
+                state.encodeEnergyMovement(commands);
+                state.encodeAccelerations(commands, state.initialAccelerations);
+                state.encode(commands, state.positionPipeline, state.parameters.particleCount, {state.particles, state.initialAccelerations});
+                state.encodeEnergySplitting(commands);
+                auto updateConnections = state.enableFusion || state.executeReconnectors() || state.enableSameCreatureConstruction
+                    ? state.parameters.particleCount != 0
+                    : (state.enableBondBreaking || state.enableForceDecay) && state.liveConnectionCount != 0;
+                if (updateConnections)
+                {
+                    std::memset(state.removedConnections.contents, 0, sizeof(UInt));
+                    state.encode(
+                        commands,
+                        state.markDeletionPipeline,
+                        state.parameters.particleCount,
+                        {state.particles, state.connections, state.properties, state.deletionFlags, state.forceDecayFlags});
+                }
+                state.encodeAccelerations(commands, state.updatedAccelerations);
+                state.encode(
+                    commands,
+                    state.velocityPipeline,
+                    state.parameters.particleCount,
+                    {state.particles, state.initialAccelerations, state.updatedAccelerations});
+                if (state.enableCellEnergyFlow && (!state.configuration.previewSimulation || state.configuration.detailedPreviewSimulation)
+                    && state.parameters.particleCount != 0 && state.liveConnectionCount != 0)
+                {
+                    state.complete(commands);
+                    state.applyCellEnergyFlow();
+                    commands = state.makeCommandBuffer();
+                }
+                state.encodeSourceInflow(commands);
+                if (state.enableCellAging)
+                {
+                    state.agingParameters.physics = state.parameters;
+                    state.encodeArguments(
+                        commands,
+                        state.agePipeline,
+                        state.parameters.particleCount,
+                        {state.particles, state.properties, state.objectEnergies, state.layers, state.cellStates},
+                        state.agingParameters);
+                }
+                state.encodeCellBiology(commands);
+                commands = state.encodeCellFunctions(commands);
+                if (state.usesConnectionSlots() && state.parameters.innerFriction != 0 && state.timestep % 3 == 0
+                    && (state.liveConnectionCount != 0 || state.constructorBirthCounts.at(0) != 0))
+                {
+                    state.complete(commands);
+                    state.applyDynamicInnerFriction();
+                    commands = state.makeCommandBuffer();
+                }
+                state.encodeFriction(commands);
+                state.encodeRigidity(commands);
+                if (state.enableFusion && state.enableFluidForces)
+                {
+                    state.encode(
+                        commands,
+                        state.fusionCommitPipeline,
+                        state.parameters.fusionCandidateCapacity,
+                        {state.particles,
+                         state.connections,
+                         state.deletionFlags,
+                         state.connectionLocks,
+                         state.fusionCandidates,
+                         state.fusionCounters,
+                         state.addedConnections});
+                }
+                if (state.executeReconnectors())
+                {
+                    state.encode(
+                        commands,
+                        state.commitReconnectorPairsPipeline,
+                        state.parameters.particleCount,
+                        {state.particles, state.connections, state.deletionFlags, state.connectionLocks, state.reconnectorTargets, state.addedConnections});
+                }
+                if (updateConnections)
+                {
+                    state.encode(
+                        commands,
+                        state.commitDeletionPipeline,
+                        state.parameters.particleCount,
+                        {state.particles, state.connections, state.deletionFlags, state.removedConnections});
+                }
+                state.encodeCellRemoval(commands);
+                state.encode(commands, state.layerAdvancePipeline, state.parameters.layerCount, {state.layers});
+                commands = state.encodeEnergyTransformations(commands);
+                state.encodeEnergyCompaction(commands);
+                state.encodeArguments(
+                    commands, state.sourceAdvancePipeline, state.sourceCount, {state.sources}, SourceParameters{state.parameters, state.sourceCount, 0});
+                state.complete(commands);
+                auto& pool = *static_cast<BudgetState*>(state.budgetState.contents);
+                pool.energy = budgetFromFloat(budgetToFloat(pool.energy));
+                state.finishEnergyCompaction();
+                if (updateConnections)
+                {
+                    UInt removed = 0;
+                    UInt added = 0;
+                    std::memcpy(&removed, state.removedConnections.contents, sizeof(UInt));
+                    std::memcpy(&added, state.addedConnections.contents, sizeof(UInt));
+                    std::array<UInt, 2> fusionCounts{};
+                    std::memcpy(fusionCounts.data(), state.fusionCounters.contents, sizeof(fusionCounts));
+                    state.graphUpdateStats.addedConnections = added;
+                    state.graphUpdateStats.removedConnections = removed;
+                    state.graphUpdateStats.fusionCandidates = fusionCounts.at(0);
+                    state.graphUpdateStats.candidateOverflow = fusionCounts.at(1) != 0;
+                    if (std::uint64_t(state.liveConnectionCount) + added > state.parameters.connectionCount
+                        || removed > std::uint64_t(state.liveConnectionCount) + added)
+                    {
+                        throw std::runtime_error("Metal graph updates exceed the allocated connection storage");
+                    }
+                    if (removed != 0 || added != 0)
+                    {
+                        state.rebuildIncomingConnections();
+                        state.liveConnectionCount = state.liveConnectionCount + added - removed;
+                    }
+                }
+                state.compactRemovedObjects();
+                if (state.pendingEntityError == 2)
+                {
+                    throw std::length_error("Metal object growth exceeds the index limit");
+                }
+                if (state.pendingEntityError != 0)
+                {
+                    throw std::overflow_error("Metal energy particle IDs are exhausted");
+                }
+                if (state.constructorBirthError != 0)
+                {
+                    throw std::runtime_error("Metal constructor birth failed with error " + std::to_string(state.constructorBirthError));
+                }
+                ++state.timestep;
+            }
+        }
+    }
+
+    void MetalPhysics::setEnergyParticles(std::span<EnergyParticle const> particles, std::span<std::uint64_t const> ids, std::optional<std::uint64_t> nextId)
+    {
+        @autoreleasepool
+        {
+            _impl->uploadEnergies(particles, ids, nextId);
+        }
+    }
+
+    std::vector<std::uint64_t> MetalPhysics::getEnergyIds() const
+    {
+        std::vector<std::uint64_t> result;
+        auto metadata = static_cast<EnergyMetadata const*>(_impl->energyMetadata.contents);
+        for (UInt i = 0; i < _impl->energyCount; ++i)
+        {
+            result.push_back(metadata[i].id);
+        }
+        return result;
+    }
+
+    std::vector<EnergyParticle> MetalPhysics::getEnergyParticles() const
+    {
+        std::vector<EnergyParticle> result(_impl->energyCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->energyParticles.contents, result.size() * sizeof(EnergyParticle));
+        }
+        return result;
+    }
+
+    float MetalPhysics::getExternalEnergy() const
+    {
+        return budgetToFloat(static_cast<BudgetState const*>(_impl->budgetState.contents)->energy);
+    }
+
+    std::vector<ObjectEnergy> MetalPhysics::getObjectEnergies() const
+    {
+        std::vector<ObjectEnergy> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->objectEnergies.contents, result.size() * sizeof(ObjectEnergy));
+        }
+        return result;
+    }
+
+    std::vector<Particle> MetalPhysics::getParticles() const
+    {
+        std::vector<Particle> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->particles.contents, result.size() * sizeof(Particle));
+        }
+        return result;
+    }
+
+    std::vector<ParticleProperties> MetalPhysics::getParticleProperties() const
+    {
+        std::vector<ParticleProperties> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->properties.contents, result.size() * sizeof(ParticleProperties));
+        }
+        return result;
+    }
+
+    std::vector<std::uint64_t> MetalPhysics::getObjectIds() const
+    {
+        std::vector<std::uint64_t> result;
+        auto energies = static_cast<ObjectEnergy const*>(_impl->objectEnergies.contents);
+        for (UInt i = 0; i < _impl->parameters.particleCount; ++i)
+        {
+            result.push_back(energies[i].id);
+        }
+        return result;
+    }
+
+    std::vector<CellStateData> MetalPhysics::getCellStates() const
+    {
+        std::vector<CellStateData> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->cellStates.contents, result.size() * sizeof(CellStateData));
+        }
+        return result;
+    }
+
+    std::vector<CreatureStateData> MetalPhysics::getCreatureStates() const
+    {
+        std::vector<CreatureStateData> result(_impl->creatureCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->creatureStates.contents, result.size() * sizeof(CreatureStateData));
+        }
+        return result;
+    }
+
+    std::vector<NeuralStateData> MetalPhysics::getNeuralStates() const
+    {
+        std::vector<NeuralStateData> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->neuralStates.contents, result.size() * sizeof(NeuralStateData));
+        }
+        return result;
+    }
+
+    std::vector<SignalCellData> MetalPhysics::getSignalCells() const
+    {
+        std::vector<SignalCellData> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->signalCells.contents, result.size() * sizeof(SignalCellData));
+        }
+        return result;
+    }
+
+    std::vector<SignalEntryData> MetalPhysics::getSignalEntries() const
+    {
+        std::vector<SignalEntryData> result(_impl->signalEntryCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->signalEntries.contents, result.size() * sizeof(SignalEntryData));
+        }
+        return result;
+    }
+
+    std::vector<MuscleResult> MetalPhysics::getMuscleResults() const
+    {
+        std::vector<MuscleResult> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->muscleResults.contents, result.size() * sizeof(MuscleResult));
+        }
+        return result;
+    }
+
+    std::vector<MuscleCellData> MetalPhysics::getMuscleCells() const
+    {
+        std::vector<MuscleCellData> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->muscleCells.contents, result.size() * sizeof(MuscleCellData));
+        }
+        return result;
+    }
+
+    std::vector<NeuralNetworkData> MetalPhysics::getNeuralNetworks() const
+    {
+        std::vector<NeuralNetworkData> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->neuralNetworks.contents, result.size() * sizeof(NeuralNetworkData));
+        }
+        return result;
+    }
+
+    std::vector<GenomeStateData> MetalPhysics::getGenomeStates() const
+    {
+        std::vector<GenomeStateData> result(_impl->genomeCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->genomeStates.contents, result.size() * sizeof(GenomeStateData));
+        }
+        return result;
+    }
+
+    std::vector<GenomeGeneData> MetalPhysics::getGenomeGenes() const
+    {
+        std::vector<GenomeGeneData> result(_impl->genomeGeneCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->genomeGenes.contents, result.size() * sizeof(GenomeGeneData));
+        }
+        return result;
+    }
+
+    std::vector<GenomeNodeTemplate> MetalPhysics::getGenomeNodes() const
+    {
+        std::vector<GenomeNodeTemplate> result(_impl->genomeNodeCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->genomeNodes.contents, result.size() * sizeof(GenomeNodeTemplate));
+        }
+        return result;
+    }
+
+    std::vector<SignalEntryData> MetalPhysics::getGenomeEntries() const
+    {
+        std::vector<SignalEntryData> result(_impl->genomeEntryCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->genomeEntries.contents, result.size() * sizeof(SignalEntryData));
+        }
+        return result;
+    }
+
+    std::vector<SensorCellData> MetalPhysics::getSensorCells() const
+    {
+        std::vector<SensorCellData> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->sensorCells.contents, result.size() * sizeof(SensorCellData));
+        }
+        return result;
+    }
+
+    std::vector<SensorDetectionData> MetalPhysics::getSensorDetections() const
+    {
+        std::vector<SensorDetectionData> result(std::size_t(_impl->sensorCount) * SENSOR_TAG_LIMIT);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->sensorDetections.contents, result.size() * sizeof(SensorDetectionData));
+        }
+        return result;
+    }
+
+    SensorDetectionAnalysis MetalPhysics::analyzeSensorDetections() const
+    {
+        SensorDetectionAnalysis result;
+        result.ranges.resize(_impl->creatureCount);
+        if (!result.ranges.empty())
+        {
+            std::memcpy(result.ranges.data(), _impl->sensorDetectionRanges.contents, result.ranges.size() * sizeof(IndexRange));
+            auto last = result.ranges.back();
+            auto count = std::uint64_t(last.start) + last.count;
+            if (count > std::uint64_t(_impl->sensorCount) * SENSOR_TAG_LIMIT)
+            {
+                throw std::runtime_error("Metal sensor detection index exceeds its reserved population");
+            }
+            result.indices.resize(std::size_t(count));
+            if (!result.indices.empty())
+            {
+                std::memcpy(result.indices.data(), _impl->sensorDetectionIndices.contents, result.indices.size() * sizeof(UInt));
+            }
+        }
+        return result;
+    }
+
+    std::vector<AttackerResult> MetalPhysics::getAttackerResults() const
+    {
+        std::vector<AttackerResult> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->attackerResults.contents, result.size() * sizeof(AttackerResult));
+        }
+        return result;
+    }
+
+    std::vector<InjectorResult> MetalPhysics::getInjectorResults() const
+    {
+        std::vector<InjectorResult> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->injectorResults.contents, result.size() * sizeof(InjectorResult));
+        }
+        return result;
+    }
+
+    std::vector<Float2> MetalPhysics::getLayerPositions() const
+    {
+        std::vector<Float2> result;
+        auto layers = static_cast<Layer const*>(_impl->layers.contents);
+        for (UInt i = 0; i < _impl->parameters.layerCount; ++i)
+        {
+            result.push_back(layers[i].position);
+        }
+        return result;
+    }
+
+    std::vector<Float2> MetalPhysics::getSourcePositions() const
+    {
+        std::vector<Float2> result;
+        auto sources = static_cast<RadiationSource const*>(_impl->sources.contents);
+        for (UInt i = 0; i < _impl->sourceCount; ++i)
+        {
+            result.push_back(sources[i].position);
+        }
+        return result;
+    }
+
+    std::vector<UInt> MetalPhysics::getActiveSourceFlags() const
+    {
+        std::vector<UInt> result(_impl->sourceCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->activeSources.contents, result.size() * sizeof(UInt));
+        }
+        return result;
+    }
+
+    std::vector<UInt> MetalPhysics::getForceDecayFlags() const
+    {
+        std::vector<UInt> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->forceDecayFlags.contents, result.size() * sizeof(UInt));
+        }
+        return result;
+    }
+
+    GraphUpdateStats MetalPhysics::getGraphUpdateStats() const
+    {
+        return _impl->graphUpdateStats;
+    }
+
+    RigidityAnalysis MetalPhysics::getRigidityAnalysis() const
+    {
+        RigidityAnalysis result;
+        if (!_impl->hasRigidityResult)
+        {
+            return result;
+        }
+        result.timestep = _impl->lastRigidityTimestep;
+        result.labels.resize(_impl->parameters.particleCount);
+        result.clusters.resize(_impl->parameters.particleCount);
+        std::memcpy(result.labels.data(), _impl->rigidLabels.contents, result.labels.size() * sizeof(UInt));
+        std::memcpy(result.clusters.data(), _impl->rigidClusters.contents, result.clusters.size() * sizeof(RigidCluster));
+        for (UInt i = 0; i < result.clusters.size(); ++i)
+        {
+            if (result.clusters.at(i).count != 0)
+            {
+                result.activeClusters.push_back(i);
+            }
+        }
+        return result;
+    }
+
+    std::vector<Connection> MetalPhysics::getConnectionStorage() const
+    {
+        std::vector<Connection> result(_impl->parameters.connectionCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->connections.contents, result.size() * sizeof(Connection));
+        }
+        return result;
+    }
+
+    ConnectionAnalysis MetalPhysics::analyzeConnections() const
+    {
+        ConnectionAnalysis result;
+        result.incomingRanges.resize(_impl->parameters.particleCount);
+        result.incoming.resize(_impl->liveConnectionCount);
+        if (!result.incomingRanges.empty())
+        {
+            std::memcpy(result.incomingRanges.data(), _impl->incomingRanges.contents, result.incomingRanges.size() * sizeof(IndexRange));
+        }
+        if (!result.incoming.empty())
+        {
+            std::memcpy(result.incoming.data(), _impl->incomingConnections.contents, result.incoming.size() * sizeof(IncomingConnection));
+        }
+        return result;
+    }
+
+    std::vector<Float2> MetalPhysics::getVerletAccelerations()
+    {
+        std::vector<Float2> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            @autoreleasepool
+            {
+                auto commands = _impl->makeCommandBuffer();
+                _impl->encodeAccelerations(commands, _impl->initialAccelerations);
+                _impl->complete(commands);
+                std::memcpy(result.data(), _impl->initialAccelerations.contents, result.size() * sizeof(Float2));
+            }
+        }
+        return result;
+    }
+
+    std::vector<float> MetalPhysics::getDensities() const
+    {
+        std::vector<float> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            std::memcpy(result.data(), _impl->densities.contents, result.size() * sizeof(float));
+        }
+        return result;
+    }
+
+    std::vector<SphResult> MetalPhysics::analyzeSph()
+    {
+        std::vector<SphResult> result(_impl->parameters.particleCount);
+        if (!result.empty())
+        {
+            @autoreleasepool
+            {
+                auto commands = _impl->makeCommandBuffer();
+                _impl->encodeSph(commands);
+                _impl->complete(commands);
+                std::memcpy(result.data(), _impl->sphResults.contents, result.size() * sizeof(SphResult));
+            }
+        }
+        return result;
+    }
+
+    GridAnalysis MetalPhysics::analyzeGrid()
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto commands = state.makeCommandBuffer();
+            state.rebuildGrid(commands);
+            state.encode(
+                commands, state.neighborPipeline, state.parameters.particleCount, {state.particles, state.gridHeads, state.gridEntries, state.neighborCounts});
+            state.complete(commands);
+            GridAnalysis result;
+            std::memcpy(&result.entryCount, state.gridEntryCount.contents, sizeof(UInt));
+            result.neighborCounts.resize(state.parameters.particleCount);
+            if (!result.neighborCounts.empty())
+            {
+                std::memcpy(result.neighborCounts.data(), state.neighborCounts.contents, result.neighborCounts.size() * sizeof(UInt));
+            }
+            return result;
+        }
+    }
+}

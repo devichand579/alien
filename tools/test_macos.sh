@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repoRoot="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+buildDir="${ALIEN_MACOS_BUILD_DIR:-$repoRoot/build-agent-macos}"
+
+if [[ "$(uname -s)" != Darwin ]]; then
+    printf '%s\n' 'This test launcher requires macOS.' >&2
+    exit 1
+fi
+
+if [[ ! -x "$buildDir/alien" || ! -x "$buildDir/RenderingTests" ]]; then
+    printf '%s\n' 'Build the experimental desktop targets first:' \
+        '  cmake --preset macos-desktop-agent' \
+        '  cmake --build --preset macos-desktop-agent -j 8' >&2
+    exit 1
+fi
+
+loaderDir="$buildDir/vcpkg_installed/arm64-macos15/lib"
+if [[ -d "$loaderDir" ]]; then
+    export DYLD_LIBRARY_PATH="$loaderDir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+fi
+
+if [[ -z "${VK_DRIVER_FILES:-}" && -z "${VK_ICD_FILENAMES:-}" ]]; then
+    localDriver="$repoRoot/build-agent-deps/moltenvk-1.4.2/MoltenVK/MoltenVK/dynamic/dylib/macOS/MoltenVK_icd.json"
+    if [[ -f "$localDriver" ]]; then
+        export VK_DRIVER_FILES="$localDriver"
+    fi
+fi
+
+case "${1:-}" in
+    --gui)
+        shift
+        printf '%s\n' 'Starting the experimental desktop app. Editing and dragging operations are still being migrated.' \
+            'The first launch downloads a startup simulation. F1 toggles the documentation window.'
+        cd "$buildDir"
+        exec "$buildDir/alien" --no-interop "$@"
+        ;;
+    '')
+        export MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}"
+        export MTL_SHADER_VALIDATION="${MTL_SHADER_VALIDATION:-1}"
+        export ALIEN_RENDER_TEST_OUTPUT_DIR="${ALIEN_RENDER_TEST_OUTPUT_DIR:-$buildDir/metal-rendered-scenes}"
+        ctest --test-dir "$buildDir" \
+            -R '^(MetalCliIntegration|MetalGeometryTests|MetalGeometryTransferTests|MetalSelectionTests|MetalSelectionFacadeTests|RenderingTests)$' --output-on-failure
+        printf '\nRendered test images: %s\n' "$ALIEN_RENDER_TEST_OUTPUT_DIR"
+        ;;
+    *)
+        printf '%s\n' 'Usage: tools/test_macos.sh [--gui]' >&2
+        exit 2
+        ;;
+esac

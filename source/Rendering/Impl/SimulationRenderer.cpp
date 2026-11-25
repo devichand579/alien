@@ -1,5 +1,7 @@
 #include "SimulationRenderer.h"
 
+#include <Base/Views.h>
+
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -154,8 +156,12 @@ PictureData SimulationRenderer::renderPictureInternal(RenderView const& view)
 
     PictureData result{.resolution = resolution, .pixels = std::vector<uint8_t>(static_cast<size_t>(resolution.x) * resolution.y * PictureData::NumChannels)};
     auto rgbaPixels = std::span(static_cast<uint8_t const*>(readbackBuffer.mapped), static_cast<size_t>(resolution.x) * resolution.y * 4);
-    for (auto const& [rgba, rgb] : std::views::zip(rgbaPixels | std::views::chunk(4), result.pixels | std::views::chunk(PictureData::NumChannels))) {
-        std::ranges::copy(rgba | std::views::take(PictureData::NumChannels), rgb.begin());
+    for (size_t i = 0; i < result.pixels.size() / PictureData::NumChannels; ++i)
+    {
+        for (size_t channel = 0; channel < PictureData::NumChannels; ++channel)
+        {
+            result.pixels.at(i * PictureData::NumChannels + channel) = rgbaPixels[i * 4 + channel];
+        }
     }
 
     // The render graph provides the rows bottom-up as OpenGL did
@@ -516,7 +522,7 @@ namespace
         RenderBlock particleBlock;
         RenderBlock downscaleBlock;
         RenderBlock upscaleBlock;
-        for (auto const& [index, selection] : std::views::enumerate(selections)) {
+        for (auto const& [index, selection] : Views::enumerate(selections)) {
             auto layer = toInt(index);
             particleBlock.emplace_back(RenderSequence().steps({createFluidParticleStep(selection, true), createModuloCopyStep()}));
             downscaleBlock.emplace_back(RenderSequence().repetitions(1).steps(readOutput(

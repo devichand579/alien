@@ -121,6 +121,9 @@ Plenty of examples can be found on the [YouTube channel](https://youtube.com/cha
 
 ### Supported platforms
 
+An experimental Apple Silicon port is in progress, including a native Metal CLI, a desktop build, and GPU renderer tests. See the [macOS migration guide](docs/macos-migration.md) for builds and remaining work.
+The complete application does not yet run on macOS.
+
 |                    | NVIDIA GPU (CUDA)                   | AMD GPU (HIP or SCALE)              |
 | ------------------ | ----------------------------------- | ----------------------------------- |
 | **Windows**        | nightly build or build from sources | nightly build or build from sources |

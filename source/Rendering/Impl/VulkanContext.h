@@ -129,6 +129,7 @@ public:
 
     // Whether acceleration structures and ray queries are available, i.e. whether the GPU has ray tracing hardware
     bool isRayTracingSupported() const;
+    bool isGeometryShaderSupported() const;
     VkDeviceSize getAccelerationStructureScratchAlignment() const;
 
     // Buffers with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT get memory that provides a device address
@@ -185,6 +186,7 @@ private:
     VkPhysicalDeviceMemoryProperties _memoryProperties = {};
     bool _memorySharingSupported = false;
     bool _largePointsSupported = false;
+    bool _geometryShaderSupported = false;
     bool _rayTracingSupported = false;
     VkDeviceSize _accelerationStructureScratchAlignment = 256;
     VkDevice _device = VK_NULL_HANDLE;

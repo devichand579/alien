@@ -46,7 +46,12 @@ void SimulationView::resize(IntVector2D const& size)
 void SimulationView::draw()
 {
     if (_renderSimulation) {
-        _RenderingFacade::get()->drawSimulation(createRenderView());
+        auto view = createRenderView();
+        auto const framebufferScale = ImGui::GetIO().DisplayFramebufferScale;
+        view.viewSize = {toInt(toFloat(view.viewSize.x) * framebufferScale.x), toInt(toFloat(view.viewSize.y) * framebufferScale.y)};
+        view.zoomFactor *= framebufferScale.x;
+        view.renderScale *= framebufferScale.x;
+        _RenderingFacade::get()->drawSimulation(view);
 
         if (_SimulationFacade::get()->getSimulationParameters().markReferenceDomain.value) {
             markReferenceDomain();

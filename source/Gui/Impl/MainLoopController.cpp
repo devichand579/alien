@@ -100,6 +100,18 @@ void MainLoopController::setup()
 void MainLoopController::process()
 {
     glfwPollEvents();
+    if (glfwWindowShouldClose(WindowController::get().getWindowData().window))
+    {
+        if (_programState == ProgramState::FirstTick || _programState == ProgramState::LoadingScreen)
+        {
+            _programState = ProgramState::Finished;
+            return;
+        }
+        if (_programState == ProgramState::FadeOutLoadingScreen || _programState == ProgramState::FadeInUI || _programState == ProgramState::OperatingMode)
+        {
+            scheduleClosing();
+        }
+    }
     _SimulationFacade::get()->checkAndThrowException();
 
     if (ConsoleModeController::get().isActive()) {
@@ -332,10 +344,6 @@ void MainLoopController::processOperatingMode()
 
     auto parameters = _SimulationFacade::get()->getSimulationParameters();
     WindowController::get().updateWindowTitle(parameters.projectName.value);
-
-    if (glfwWindowShouldClose(WindowController::get().getWindowData().window)) {
-        scheduleClosing();
-    }
 }
 
 void MainLoopController::processScheduleExit()

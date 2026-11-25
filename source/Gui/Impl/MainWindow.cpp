@@ -96,7 +96,7 @@ namespace
         throw std::runtime_error(message);
     }
 
-    void framebufferSizeCallback(GLFWwindow* window, int width, int height)
+    void windowSizeCallback(GLFWwindow* window, int width, int height)
     {
         if (width > 0 && height > 0) {
             SimulationView::get().resize({width, height});
@@ -222,7 +222,7 @@ void _MainWindow::initGlfwAndRendering()
     _RenderingFacade::get()->setWindowHints();
     WindowController::get().setup();
     auto windowData = WindowController::get().getWindowData();
-    glfwSetFramebufferSizeCallback(windowData.window, framebufferSizeCallback);
+    glfwSetWindowSizeCallback(windowData.window, windowSizeCallback);
 
     ImGui::CreateContext();
     ImPlot::CreateContext();

@@ -1,0 +1,1125 @@
+#include <Engine/Interface/SimulationWorker.h>
+
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <unordered_set>
+
+#include <Base/GlobalSettings.h>
+#include <Engine/Interface/PreviewSimulationSettings.h>
+#include <Engine/Interface/SimulationGeometryExtractor.h>
+#include <Engine/Interface/SimulationParameterChanges.h>
+#include <Engine/Interface/SimulationSelection.h>
+#include <Engine/Interface/StatisticsHistoryService.h>
+
+#include "MetalPhysics.h"
+#include "MetalPhysicsSettingsConverter.h"
+#include "MetalSceneConverter.h"
+#include "MetalStatisticsCollector.h"
+
+namespace AlienMetal
+{
+    namespace
+    {
+        [[noreturn]] void unsupported(char const* operation)
+        {
+            throw std::runtime_error(std::string("The Metal backend does not yet implement ") + operation);
+        }
+    }
+
+    class MetalSimulationWorker : public SimulationWorker
+    {
+    public:
+        void newSimulation(uint64_t timestep, SettingsForSimulation const& _settings) override;
+        void clear() override;
+        std::string getGpuName() const override;
+        GpuUuid getGpuUuid() const override;
+        bool isRenderingInteropWorking(GeometryBuffers const& geometryBuffers) const override;
+        void tryCopyBuffersToRenderer(GeometryBuffers const& geometryBuffers, GeometryRequest const& request) override;
+        bool isSyncSimulationWithRendering() const override;
+        void setSyncSimulationWithRendering(bool value) override;
+        int getSyncSimulationWithRenderingRatio() const override;
+        void setSyncSimulationWithRenderingRatio(int value) override;
+        ContentDesc getSimulationData(IntVector2D const& rectUpperLeft, IntVector2D const& rectLowerRight) override;
+        ContentDesc getSelectedSimulationData(bool includeClusters) override;
+        ContentDesc getInspectedSimulationData(std::vector<uint64_t> objectsIds) override;
+        StatisticsHistory const& getStatisticsHistory() const override;
+        void setStatisticsHistory(StatisticsHistoryData const& data) override;
+        StatisticsEntry getStatisticsEntry() const override;
+        void addAndSelectSimulationData(ContentDesc&& dataToUpdate) override;
+        void setSimulationData(ContentDesc const& dataToUpdate) override;
+        void removeSelectedObjects(bool includeClusters) override;
+        void relaxSelectedObjects(bool includeClusters) override;
+        void uniformVelocitiesForSelectedObjects(bool includeClusters) override;
+        void makeSticky(bool includeClusters) override;
+        void removeStickiness(bool includeClusters) override;
+        void setStatic(bool value, bool includeClusters) override;
+        void changeCell(ExtendedObjectDesc const& changedCell) override;
+        void changeParticle(EnergyDesc const& changedParticle) override;
+        int injectGenomeToSelectedCreatures(GenomeDesc const& genome) override;
+        void calcTimesteps(uint64_t timesteps) override;
+        void applyCataclysm(int power) override;
+        void beginShutdown() override;
+        void endShutdown() override;
+        int getTpsRestriction() const override;
+        void setTpsRestriction(int value) override;
+        float getTps() const override;
+        uint64_t getCurrentTimestep() const override;
+        void setCurrentTimestep(uint64_t value) override;
+        SimulationParameters getSimulationParameters() const override;
+        void setSimulationParameters(SimulationParameters const& parameters, SimulationParametersUpdateConfig const& updateConfig) override;
+        void setDebugMode(bool value) override;
+        void applyForce_async(RealVector2D const& start, RealVector2D const& end, RealVector2D const& force, float radius) override;
+        void switchSelection(RealVector2D const& pos, float radius) override;
+        void swapSelection(RealVector2D const& pos, float radius) override;
+        SelectionShallowData getSelectionShallowData() override;
+        void setSelection(RealVector2D const& startPos, RealVector2D const& endPos) override;
+        void removeSelection() override;
+        void updateSelection() override;
+        void shallowUpdateSelectedObjects(ShallowUpdateSelectionData const& updateData) override;
+        void colorSelectedObjects(unsigned char color, bool includeClusters) override;
+        void reconnectSelectedObjects() override;
+        void glueSelectedObjects(bool includeClusters) override;
+        void cutConnections(RealVector2D const& start, RealVector2D const& end, bool onlySelected, bool includeClusters) override;
+        void setDetached(bool value) override;
+        void runThreadLoop() override;
+        void checkAndThrowException() const override;
+        void runSimulation() override;
+        void pauseSimulation() override;
+        bool isSimulationRunning() const override;
+        ContentDesc getPreviewData() override;
+        void setPreviewData(ContentDesc const& description) override;
+        void calcTimestepsForPreview(std::chrono::milliseconds const& duration, bool detailSimulation) override;
+        void calcTimestepsForPreview(int numSteps, bool detailSimulation) override;
+        uint64_t getCurrentTimestepForPreview() override;
+        void setCurrentTimestepForPreview(uint64_t timestep) override;
+        void testOnly_mutate(uint64_t objectId) override;
+        void testOnly_voidUnreachableNodes(uint64_t objectId) override;
+        void testOnly_removeUnusedGenes(uint64_t objectId) override;
+        void testOnly_removeGeneCycles(uint64_t objectId) override;
+        void testOnly_limitGenesWithSeparation(uint64_t objectId) override;
+        void testOnly_createConnection(uint64_t objectId1, uint64_t objectId2) override;
+        void testOnly_createConnectionWithAbsAngle(
+            uint64_t objectId1,
+            uint64_t objectId2,
+            float desiredDistance,
+            float desiredAbsAngle1,
+            float desiredAbsAngle2) override;
+        void testOnly_cleanupAfterTimestep() override;
+        void testOnly_cleanupAfterDataManipulation() override;
+        void testOnly_resizeArrays(ArraySizesForGpuEntities const& sizeDelta) override;
+        bool testOnly_isDataValid() override;
+        void testOnly_calcTimestepWithCellFunctions() override;
+        void testOnly_calcTimestepWithCellFunctionsForPreview(bool detailSimulation) override;
+        void testOnly_zeroTransferData() override;
+        void testOnly_syncNumberGenerator() override;
+
+    private:
+        static PhysicsSettings makeSettings(SettingsForSimulation const& settings, uint64_t timestep)
+        {
+            auto result = MetalPhysicsSettingsConverter::convert({settings.worldSizeX, settings.worldSizeY}, settings.simulationParameters, timestep);
+            result.enableGenomeMutation = true;
+            result.collectStatistics = true;
+            return result;
+        }
+
+        static PhysicsSettings makePreviewSettings(uint64_t timestep, bool detail, bool force)
+        {
+            auto settings = createPreviewSimulationSettings();
+            auto result = MetalPhysicsSettingsConverter::convert({settings.worldSizeX, settings.worldSizeY}, settings.simulationParameters, timestep);
+            result.enableGenomeMutation = true;
+            result.previewConstructorPreparation = true;
+            result.previewSimulation = true;
+            result.detailedPreviewSimulation = detail;
+            result.forceCellFunctionExecution = force;
+            result.previewCellDecay = true;
+            result.enableSensors = false;
+            result.enableAttackers = false;
+            result.enableInjectors = false;
+            result.enableDepots = false;
+            result.enableCommunication = false;
+            result.enableReconnectors = false;
+            result.enableDetonators = false;
+            result.enableDigestorConversion = false;
+            return result;
+        }
+
+        static void uploadScene(MetalPhysics& physics, SceneBuffers const& buffers)
+        {
+            physics.setParticles(
+                buffers.particles,
+                buffers.connections,
+                buffers.properties,
+                buffers.objectEnergies,
+                buffers.cellStates,
+                buffers.creatureStates,
+                buffers.neuralNetworks,
+                buffers.neuralStates,
+                buffers.signalCells,
+                buffers.signalEntries,
+                buffers.sensorCells,
+                buffers.geneNodeCounts,
+                buffers.muscleCells,
+                buffers.constructorGenes,
+                buffers.constructorNodes,
+                buffers.genomeGenes,
+                buffers.genomeNodes,
+                buffers.genomeEntries,
+                buffers.genomeStates,
+                buffers.objectIds);
+            physics.setEnergyParticles(buffers.energies, buffers.energyIds, buffers.nextEntityId);
+        }
+
+        static void updateScene(MetalPhysics const& physics, ContentDesc& description)
+        {
+            MetalSceneConverter::updateScene(
+                description,
+                physics.getParticles(),
+                physics.getConnectionStorage(),
+                physics.getParticleProperties(),
+                physics.getObjectEnergies(),
+                physics.getEnergyParticles(),
+                physics.getEnergyIds(),
+                physics.getCellStates(),
+                physics.getCreatureStates(),
+                physics.getNeuralStates(),
+                physics.getSignalCells(),
+                physics.getSignalEntries(),
+                physics.getSensorCells(),
+                physics.getMuscleCells(),
+                true,
+                physics.getGenomeStates(),
+                physics.getGenomeNodes(),
+                physics.getNeuralNetworks(),
+                physics.getGenomeGenes(),
+                physics.getGenomeEntries());
+        }
+
+        void preparePreview(bool detail, bool force)
+        {
+            requireSimulation();
+            if (_previewException)
+            {
+                std::rethrow_exception(_previewException);
+            }
+            if (!_previewPhysics)
+            {
+                _previewPhysics = std::make_unique<MetalPhysics>(makePreviewSettings(_previewTimestep, detail, force));
+                _previewDetailed = detail;
+                _previewForced = force;
+            }
+            else if (_previewDetailed != detail || _previewForced != force)
+            {
+                _previewPhysics->updateSettings(makePreviewSettings(_previewTimestep, detail, force));
+                _previewDetailed = detail;
+                _previewForced = force;
+            }
+        }
+
+        void stepPreview()
+        {
+            if (_previewTimestep == std::numeric_limits<uint64_t>::max())
+            {
+                throw std::overflow_error("The Metal preview timestep is exhausted");
+            }
+            try
+            {
+                _previewPhysics->step();
+                _previewTimestep = _previewPhysics->getTimestep();
+            }
+            catch (...)
+            {
+                _previewException = std::current_exception();
+                throw;
+            }
+        }
+
+        void refreshPreview()
+        {
+            try
+            {
+                updateScene(*_previewPhysics, _previewDescription);
+            }
+            catch (...)
+            {
+                _previewException = std::current_exception();
+                throw;
+            }
+        }
+
+        void requireSimulation() const
+        {
+            if (_exception)
+            {
+                std::rethrow_exception(_exception);
+            }
+            if (!_physics || _shutdown)
+            {
+                throw std::logic_error("No Metal simulation is open");
+            }
+        }
+
+        SimulationParameters currentParameters() const
+        {
+            auto result = _settingsForSimulation.simulationParameters;
+            result.externalEnergy.value = _physics->getExternalEnergy();
+            auto layers = _physics->getLayerPositions();
+            for (size_t i = 0; i < layers.size(); ++i)
+            {
+                auto position = layers.at(i);
+                result.layerPosition.layerValues[i] = {position.x, position.y};
+            }
+            auto sources = _physics->getSourcePositions();
+            for (size_t i = 0; i < sources.size(); ++i)
+            {
+                auto position = sources.at(i);
+                result.sourcePosition.sourceValues[i] = {position.x, position.y};
+            }
+            return result;
+        }
+
+        std::vector<LineageEventTotals> eventTotals() const
+        {
+            auto result = _eventOffsets;
+            auto current = _physics->getLineageEventTotals();
+            result.insert(result.end(), current.begin(), current.end());
+            return result;
+        }
+
+        void replaceData(ContentDesc const& content)
+        {
+            auto buffers = MetalSceneConverter::toBuffers(content);
+            auto settings = _settingsForSimulation;
+            settings.simulationParameters = currentParameters();
+            auto physics = std::make_unique<MetalPhysics>(makeSettings(settings, _physics->getTimestep()));
+            uploadScene(*physics, buffers);
+            auto description = content;
+            auto totals = eventTotals();
+            _physics = std::move(physics);
+            _description = std::move(description);
+            _eventOffsets = std::move(totals);
+            _settingsForSimulation = settings;
+            refreshScene();
+            _geometryExtractor.reset(_description);
+            _selection.clear();
+        }
+
+        void refreshScene()
+        {
+            _geometryDirty = true;
+            updateScene(*_physics, _description);
+            _geometryExtractor.updateScene(_description);
+            _selection.retainLiveEntities(_description);
+            _statistics = MetalStatisticsCollector::collect(_description, eventTotals());
+        }
+
+        void step()
+        {
+            if (_physics->getTimestep() == std::numeric_limits<uint64_t>::max())
+            {
+                throw std::overflow_error("The Metal simulation timestep is exhausted");
+            }
+            _physics->step();
+            refreshScene();
+            if (_physics->getTimestep() % 10 == 0)
+            {
+                _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
+            }
+        }
+
+        mutable std::timed_mutex _mutex;
+        std::condition_variable_any _condition;
+        std::unique_ptr<MetalPhysics> _physics;
+        std::unique_ptr<MetalPhysics> _previewPhysics;
+        ContentDesc _previewDescription;
+        std::exception_ptr _previewException;
+        uint64_t _previewTimestep = 0;
+        bool _previewDetailed = false;
+        bool _previewForced = false;
+        SettingsForSimulation _settingsForSimulation{};
+        ContentDesc _description;
+        SimulationGeometryExtractor _geometryExtractor;
+        SimulationSelection _selection;
+        bool _geometryDirty = true;
+        std::weak_ptr<_GeometryBuffers> _renderedBuffers;
+        GeometryRequest _renderedRequest{};
+        StatisticsEntry _statistics;
+        StatisticsHistory _history;
+        StatisticsHistoryService _historyService;
+        std::vector<LineageEventTotals> _eventOffsets;
+        std::exception_ptr _exception;
+        bool _shutdown = false;
+        bool _running = false;
+        bool _syncRendering = false;
+        int _tpsRestriction = 0;
+        int _renderRatio = 1;
+        float _tps = 0;
+    };
+
+    void MetalSimulationWorker::newSimulation(uint64_t timestep, SettingsForSimulation const& _settings)
+    {
+        std::lock_guard lock(_mutex);
+        if (_physics)
+        {
+            throw std::logic_error("Close the Metal simulation before starting a new one");
+        }
+        auto config = makeSettings(_settings, timestep);
+        auto physics = std::make_unique<MetalPhysics>(config);
+        _settingsForSimulation = _settings;
+        _physics = std::move(physics);
+        _description = {};
+        _geometryExtractor.reset();
+        _geometryDirty = true;
+        _renderedBuffers.reset();
+        _selection.clear();
+        _previewPhysics.reset();
+        _previewDescription = {};
+        _previewException = {};
+        _previewTimestep = 0;
+        _previewDetailed = false;
+        _previewForced = false;
+        _eventOffsets.clear();
+        _statistics = {};
+        _historyService.setStatisticsHistory(_history, {}, timestep);
+        _shutdown = false;
+        _running = false;
+        _exception = {};
+        _tps = 0;
+    }
+
+    void MetalSimulationWorker::clear()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        replaceData({});
+    }
+
+    std::string MetalSimulationWorker::getGpuName() const
+    {
+        return MetalPhysics::getDefaultDeviceName();
+    }
+
+    GpuUuid MetalSimulationWorker::getGpuUuid() const
+    {
+        unsupported("getGpuUuid");
+    }
+
+    bool MetalSimulationWorker::isRenderingInteropWorking(GeometryBuffers const& geometryBuffers) const
+    {
+        return false;
+    }
+
+    void MetalSimulationWorker::tryCopyBuffersToRenderer(GeometryBuffers const& geometryBuffers, GeometryRequest const& request)
+    {
+        std::unique_lock lock(_mutex, std::defer_lock);
+        if (!lock.try_lock_for(std::chrono::milliseconds(500)))
+        {
+            return;
+        }
+        requireSimulation();
+        if (!geometryBuffers || geometryBuffers->isMemoryShareable())
+        {
+            throw std::invalid_argument("Host geometry extraction requires non-shared geometry buffers");
+        }
+        auto const& previous = _renderedRequest;
+        auto sameRequest = previous.visibleWorldRect.topLeft == request.visibleWorldRect.topLeft
+            && previous.visibleWorldRect.bottomRight == request.visibleWorldRect.bottomRight && previous.shadowGrid.origin == request.shadowGrid.origin
+            && previous.shadowGrid.nodeDistance == request.shadowGrid.nodeDistance && previous.shadowGrid.size == request.shadowGrid.size;
+        if (_geometryDirty || _renderedBuffers.lock() != geometryBuffers || !sameRequest)
+        {
+            auto ids = _physics->getObjectIds();
+            auto neuralStates = _physics->getNeuralStates();
+            if (ids.size() != neuralStates.size())
+            {
+                throw std::logic_error("Metal geometry state does not match the live object IDs");
+            }
+            std::unordered_map<uint64_t, GeometryObjectState> states;
+            for (size_t i = 0; i < ids.size(); ++i)
+            {
+                auto const& state = neuralStates.at(i);
+                states.emplace(
+                    ids.at(i),
+                    GeometryObjectState{
+                        .selected = _selection.getObjectSelection(ids.at(i)),
+                        .event = CellEvent(state.event),
+                        .eventCounter = static_cast<uint8_t>(state.eventCounter),
+                        .eventPosition = {state.eventPosition.x, state.eventPosition.y},
+                        .highlightIntensity = static_cast<uint8_t>(state.highlightIntensity),
+                        .signal = state.activity.signals[0]});
+            }
+            for (auto const& energy : _description._energies)
+            {
+                states.emplace(energy._id, GeometryObjectState{.selected = _selection.getEnergySelection(energy._id)});
+            }
+            auto settings = _settingsForSimulation;
+            settings.simulationParameters = currentParameters();
+            _geometryExtractor.copy(geometryBuffers, _description, settings, _physics->getTimestep(), request, states);
+            _renderedBuffers = geometryBuffers;
+            _renderedRequest = request;
+            _geometryDirty = false;
+        }
+        if (_running && _syncRendering)
+        {
+            auto ratio = _renderRatio;
+            auto start = std::chrono::steady_clock::now();
+            uint64_t steps = 0;
+            try
+            {
+                for (int i = 0; i < ratio && _running && _syncRendering && !_shutdown; ++i)
+                {
+                    auto stepStart = std::chrono::steady_clock::now();
+                    step();
+                    ++steps;
+                    if (_tpsRestriction > 0)
+                    {
+                        auto restriction = _tpsRestriction;
+                        _condition.wait_until(
+                            lock,
+                            stepStart + std::chrono::duration<double>(1.0 / restriction),
+                            [&] { return _shutdown || !_running || !_syncRendering || _tpsRestriction != restriction; });
+                    }
+                }
+            }
+            catch (...)
+            {
+                _exception = std::current_exception();
+                _running = false;
+                throw;
+            }
+            auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            _tps = seconds > 0 ? static_cast<float>(steps / seconds) : 0;
+        }
+    }
+
+    bool MetalSimulationWorker::isSyncSimulationWithRendering() const
+    {
+        std::lock_guard lock(_mutex);
+        return _syncRendering;
+    }
+
+    void MetalSimulationWorker::setSyncSimulationWithRendering(bool value)
+    {
+        std::lock_guard lock(_mutex);
+        _syncRendering = value;
+        _condition.notify_all();
+    }
+
+    int MetalSimulationWorker::getSyncSimulationWithRenderingRatio() const
+    {
+        std::lock_guard lock(_mutex);
+        return _renderRatio;
+    }
+
+    void MetalSimulationWorker::setSyncSimulationWithRenderingRatio(int value)
+    {
+        if (value < 0)
+        {
+            throw std::invalid_argument("The rendering synchronization ratio must be nonnegative");
+        }
+        std::lock_guard lock(_mutex);
+        _renderRatio = value;
+    }
+
+    ContentDesc MetalSimulationWorker::getSimulationData(IntVector2D const& rectUpperLeft, IntVector2D const& rectLowerRight)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        auto result = _description;
+        auto outside = [&](RealVector2D const& pos)
+        {
+            auto wrap = [](float value, int size)
+            {
+                auto wrapped = std::fmod(value, static_cast<float>(size));
+                return wrapped < 0 ? wrapped + size : wrapped;
+            };
+            auto x = wrap(pos.x, _settingsForSimulation.worldSizeX);
+            auto y = wrap(pos.y, _settingsForSimulation.worldSizeY);
+            return x < rectUpperLeft.x || y < rectUpperLeft.y || x > rectLowerRight.x || y > rectLowerRight.y;
+        };
+        std::erase_if(result._objects, [&](auto const& object) { return outside(object._pos); });
+        std::erase_if(result._energies, [&](auto const& energy) { return outside(energy._pos); });
+        std::unordered_set<uint64_t> ids;
+        for (auto const& object : result._objects)
+        {
+            ids.insert(object._id);
+        }
+        for (auto& object : result._objects)
+        {
+            std::vector<ConnectionDesc> connections;
+            float droppedAngle = 0;
+            for (auto connection : object._connections)
+            {
+                if (!ids.contains(connection._objectId))
+                {
+                    droppedAngle += connection._angleFromPrevious;
+                    continue;
+                }
+                connection._angleFromPrevious += droppedAngle;
+                connections.push_back(connection);
+                droppedAngle = 0;
+            }
+            if (!connections.empty())
+            {
+                connections.front()._angleFromPrevious += droppedAngle;
+            }
+            object._connections = std::move(connections);
+        }
+        return MetalSceneConverter::getLiveScene(result);
+    }
+
+    ContentDesc MetalSimulationWorker::getSelectedSimulationData(bool includeClusters)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return _selection.getSelectedData(_description, includeClusters);
+    }
+
+    ContentDesc MetalSimulationWorker::getInspectedSimulationData(std::vector<uint64_t> objectsIds)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return SimulationSelection::getInspectedData(_description, objectsIds);
+    }
+
+    StatisticsHistory const& MetalSimulationWorker::getStatisticsHistory() const
+    {
+        return _history;
+    }
+
+    void MetalSimulationWorker::setStatisticsHistory(StatisticsHistoryData const& data)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _historyService.setStatisticsHistory(_history, data, _physics->getTimestep());
+    }
+
+    StatisticsEntry MetalSimulationWorker::getStatisticsEntry() const
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return _statistics;
+    }
+
+    void MetalSimulationWorker::addAndSelectSimulationData(ContentDesc&& dataToUpdate)
+    {
+        unsupported("addAndSelectSimulationData");
+    }
+
+    void MetalSimulationWorker::setSimulationData(ContentDesc const& dataToUpdate)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        replaceData(dataToUpdate);
+    }
+
+    void MetalSimulationWorker::removeSelectedObjects(bool includeClusters)
+    {
+        unsupported("removeSelectedObjects");
+    }
+
+    void MetalSimulationWorker::relaxSelectedObjects(bool includeClusters)
+    {
+        unsupported("relaxSelectedObjects");
+    }
+
+    void MetalSimulationWorker::uniformVelocitiesForSelectedObjects(bool includeClusters)
+    {
+        unsupported("uniformVelocitiesForSelectedObjects");
+    }
+
+    void MetalSimulationWorker::makeSticky(bool includeClusters)
+    {
+        unsupported("makeSticky");
+    }
+
+    void MetalSimulationWorker::removeStickiness(bool includeClusters)
+    {
+        unsupported("removeStickiness");
+    }
+
+    void MetalSimulationWorker::setStatic(bool value, bool includeClusters)
+    {
+        unsupported("setStatic");
+    }
+
+    void MetalSimulationWorker::changeCell(ExtendedObjectDesc const& changedCell)
+    {
+        unsupported("changeCell");
+    }
+
+    void MetalSimulationWorker::changeParticle(EnergyDesc const& changedParticle)
+    {
+        unsupported("changeParticle");
+    }
+
+    int MetalSimulationWorker::injectGenomeToSelectedCreatures(GenomeDesc const& genome)
+    {
+        unsupported("injectGenomeToSelectedCreatures");
+    }
+
+    void MetalSimulationWorker::calcTimesteps(uint64_t timesteps)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        if (timesteps > std::numeric_limits<uint64_t>::max() - _physics->getTimestep())
+        {
+            throw std::overflow_error("The Metal simulation timestep would overflow");
+        }
+        auto start = std::chrono::steady_clock::now();
+        try
+        {
+            for (uint64_t i = 0; i < timesteps; ++i)
+            {
+                step();
+            }
+        }
+        catch (...)
+        {
+            _exception = std::current_exception();
+            _running = false;
+            throw;
+        }
+        auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        _tps = seconds > 0 ? static_cast<float>(static_cast<double>(timesteps) / seconds) : 0;
+        _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
+    }
+
+    void MetalSimulationWorker::applyCataclysm(int power)
+    {
+        unsupported("applyCataclysm");
+    }
+
+    void MetalSimulationWorker::beginShutdown()
+    {
+        std::lock_guard lock(_mutex);
+        _shutdown = true;
+        _running = false;
+        _condition.notify_all();
+    }
+
+    void MetalSimulationWorker::endShutdown()
+    {
+        std::lock_guard lock(_mutex);
+        _physics.reset();
+        _description = {};
+        _selection.clear();
+        _geometryExtractor.reset();
+        _geometryDirty = true;
+        _renderedBuffers.reset();
+        _previewPhysics.reset();
+        _previewDescription = {};
+        _previewException = {};
+        _previewTimestep = 0;
+        _previewDetailed = false;
+        _previewForced = false;
+        _statistics = {};
+        _eventOffsets.clear();
+        _running = false;
+        _tps = 0;
+    }
+
+    int MetalSimulationWorker::getTpsRestriction() const
+    {
+        std::lock_guard lock(_mutex);
+        return _tpsRestriction;
+    }
+
+    void MetalSimulationWorker::setTpsRestriction(int value)
+    {
+        if (value < 0)
+        {
+            throw std::invalid_argument("The TPS restriction must be nonnegative");
+        }
+        std::lock_guard lock(_mutex);
+        _tpsRestriction = value;
+        _condition.notify_all();
+    }
+
+    float MetalSimulationWorker::getTps() const
+    {
+        std::lock_guard lock(_mutex);
+        return _tps;
+    }
+
+    uint64_t MetalSimulationWorker::getCurrentTimestep() const
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return _physics->getTimestep();
+    }
+
+    void MetalSimulationWorker::setCurrentTimestep(uint64_t value)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _historyService.resetTime(_history, value);
+        _physics->setTimestep(value);
+        _geometryDirty = true;
+    }
+
+    SimulationParameters MetalSimulationWorker::getSimulationParameters() const
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return currentParameters();
+    }
+
+    void MetalSimulationWorker::setSimulationParameters(SimulationParameters const& parameters, SimulationParametersUpdateConfig const& updateConfig)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        auto current = currentParameters();
+        auto integrated = SimulationParameterChanges::integrate(current, parameters, updateConfig);
+        if (integrated == current)
+        {
+            return;
+        }
+        auto settings = _settingsForSimulation;
+        settings.simulationParameters = integrated;
+        _physics->updateSettings(makeSettings(settings, _physics->getTimestep()));
+        _settingsForSimulation = settings;
+        _geometryDirty = true;
+    }
+
+    void MetalSimulationWorker::setDebugMode(bool value)
+    {
+        if (value)
+        {
+            unsupported("GPU debug profiling");
+        }
+    }
+
+    void MetalSimulationWorker::applyForce_async(RealVector2D const& start, RealVector2D const& end, RealVector2D const& force, float radius)
+    {
+        unsupported("applyForce_async");
+    }
+
+    void MetalSimulationWorker::switchSelection(RealVector2D const& pos, float radius)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _selection.switchSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
+        _geometryDirty = true;
+    }
+
+    void MetalSimulationWorker::swapSelection(RealVector2D const& pos, float radius)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _selection.swapSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
+        _geometryDirty = true;
+    }
+
+    SelectionShallowData MetalSimulationWorker::getSelectionShallowData()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return _selection.getShallowData(
+            _description,
+            {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY},
+            _settingsForSimulation.simulationParameters.borderlessRendering.value);
+    }
+
+    void MetalSimulationWorker::setSelection(RealVector2D const& startPos, RealVector2D const& endPos)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _selection.setSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, startPos, endPos);
+        _geometryDirty = true;
+    }
+
+    void MetalSimulationWorker::removeSelection()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _selection.clear();
+        _geometryDirty = true;
+    }
+
+    void MetalSimulationWorker::updateSelection()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _selection.update(_description);
+        _geometryDirty = true;
+    }
+
+    void MetalSimulationWorker::shallowUpdateSelectedObjects(ShallowUpdateSelectionData const& updateData)
+    {
+        unsupported("shallowUpdateSelectedObjects");
+    }
+
+    void MetalSimulationWorker::colorSelectedObjects(unsigned char color, bool includeClusters)
+    {
+        unsupported("colorSelectedObjects");
+    }
+
+    void MetalSimulationWorker::reconnectSelectedObjects()
+    {
+        unsupported("reconnectSelectedObjects");
+    }
+
+    void MetalSimulationWorker::glueSelectedObjects(bool includeClusters)
+    {
+        unsupported("glueSelectedObjects");
+    }
+
+    void MetalSimulationWorker::cutConnections(RealVector2D const& start, RealVector2D const& end, bool onlySelected, bool includeClusters)
+    {
+        unsupported("cutConnections");
+    }
+
+    void MetalSimulationWorker::setDetached(bool value)
+    {
+        unsupported("setDetached");
+    }
+
+    void MetalSimulationWorker::runThreadLoop()
+    {
+        std::unique_lock lock(_mutex);
+        while (!_shutdown)
+        {
+            _condition.wait(lock, [&] { return _shutdown || (_running && !_syncRendering); });
+            if (_shutdown)
+            {
+                break;
+            }
+            auto start = std::chrono::steady_clock::now();
+            try
+            {
+                requireSimulation();
+                step();
+            }
+            catch (...)
+            {
+                _exception = std::current_exception();
+                _running = false;
+                continue;
+            }
+            auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            _tps = seconds > 0 ? static_cast<float>(1.0 / seconds) : 0;
+            if (_tpsRestriction > 0)
+            {
+                auto restriction = _tpsRestriction;
+                auto next = start + std::chrono::duration<double>(1.0 / restriction);
+                _condition.wait_until(lock, next, [&] { return _shutdown || !_running || _syncRendering || _tpsRestriction != restriction; });
+            }
+            else
+            {
+                lock.unlock();
+                std::this_thread::yield();
+                lock.lock();
+            }
+        }
+    }
+
+    void MetalSimulationWorker::checkAndThrowException() const
+    {
+        std::lock_guard lock(_mutex);
+        if (_exception)
+        {
+            std::rethrow_exception(_exception);
+        }
+    }
+
+    void MetalSimulationWorker::runSimulation()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _running = true;
+        _condition.notify_all();
+    }
+
+    void MetalSimulationWorker::pauseSimulation()
+    {
+        std::lock_guard lock(_mutex);
+        _running = false;
+        _condition.notify_all();
+    }
+
+    bool MetalSimulationWorker::isSimulationRunning() const
+    {
+        std::lock_guard lock(_mutex);
+        return _running;
+    }
+
+    ContentDesc MetalSimulationWorker::getPreviewData()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        if (_previewException)
+        {
+            std::rethrow_exception(_previewException);
+        }
+        return MetalSceneConverter::getLiveScene(_previewDescription);
+    }
+
+    void MetalSimulationWorker::setPreviewData(ContentDesc const& description)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        if (!description.hasUniqueIds())
+        {
+            throw std::invalid_argument("Preview entity IDs must be unique");
+        }
+        auto content = description;
+        for (auto& object : content._objects)
+        {
+            if (object.getObjectType() == ObjectType_Cell)
+            {
+                object.getCellRef()._lastUpdate = 0;
+            }
+        }
+        auto buffers = MetalSceneConverter::toBuffers(content);
+        auto physics = std::make_unique<MetalPhysics>(makePreviewSettings(_previewTimestep, _previewDetailed, false));
+        uploadScene(*physics, buffers);
+        updateScene(*physics, content);
+        _previewPhysics = std::move(physics);
+        _previewDescription = std::move(content);
+        _previewException = {};
+        _previewForced = false;
+    }
+
+    void MetalSimulationWorker::calcTimestepsForPreview(std::chrono::milliseconds const& duration, bool detailSimulation)
+    {
+        std::lock_guard lock(_mutex);
+        preparePreview(detailSimulation, false);
+        auto start = std::chrono::steady_clock::now();
+        do
+        {
+            stepPreview();
+        } while (std::chrono::steady_clock::now() - start < duration);
+        refreshPreview();
+    }
+
+    void MetalSimulationWorker::calcTimestepsForPreview(int numSteps, bool detailSimulation)
+    {
+        std::lock_guard lock(_mutex);
+        preparePreview(detailSimulation, false);
+        if (numSteps > 0 && static_cast<uint64_t>(numSteps) > std::numeric_limits<uint64_t>::max() - _previewTimestep)
+        {
+            throw std::overflow_error("The Metal preview timestep would overflow");
+        }
+        for (int i = 0; i < numSteps; ++i)
+        {
+            stepPreview();
+        }
+        refreshPreview();
+    }
+
+    uint64_t MetalSimulationWorker::getCurrentTimestepForPreview()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        return _previewTimestep;
+    }
+
+    void MetalSimulationWorker::setCurrentTimestepForPreview(uint64_t timestep)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _previewTimestep = timestep;
+        if (_previewPhysics)
+        {
+            _previewPhysics->setTimestep(timestep);
+        }
+    }
+
+    void MetalSimulationWorker::testOnly_mutate(uint64_t objectId)
+    {
+        unsupported("testOnly_mutate");
+    }
+
+    void MetalSimulationWorker::testOnly_voidUnreachableNodes(uint64_t objectId)
+    {
+        unsupported("testOnly_voidUnreachableNodes");
+    }
+
+    void MetalSimulationWorker::testOnly_removeUnusedGenes(uint64_t objectId)
+    {
+        unsupported("testOnly_removeUnusedGenes");
+    }
+
+    void MetalSimulationWorker::testOnly_removeGeneCycles(uint64_t objectId)
+    {
+        unsupported("testOnly_removeGeneCycles");
+    }
+
+    void MetalSimulationWorker::testOnly_limitGenesWithSeparation(uint64_t objectId)
+    {
+        unsupported("testOnly_limitGenesWithSeparation");
+    }
+
+    void MetalSimulationWorker::testOnly_createConnection(uint64_t objectId1, uint64_t objectId2)
+    {
+        unsupported("testOnly_createConnection");
+    }
+
+    void MetalSimulationWorker::testOnly_createConnectionWithAbsAngle(
+        uint64_t objectId1,
+        uint64_t objectId2,
+        float desiredDistance,
+        float desiredAbsAngle1,
+        float desiredAbsAngle2)
+    {
+        unsupported("testOnly_createConnectionWithAbsAngle");
+    }
+
+    void MetalSimulationWorker::testOnly_cleanupAfterTimestep()
+    {
+        unsupported("testOnly_cleanupAfterTimestep");
+    }
+
+    void MetalSimulationWorker::testOnly_cleanupAfterDataManipulation()
+    {
+        unsupported("testOnly_cleanupAfterDataManipulation");
+    }
+
+    void MetalSimulationWorker::testOnly_resizeArrays(ArraySizesForGpuEntities const& sizeDelta)
+    {
+        unsupported("testOnly_resizeArrays");
+    }
+
+    bool MetalSimulationWorker::testOnly_isDataValid()
+    {
+        unsupported("testOnly_isDataValid");
+    }
+
+    void MetalSimulationWorker::testOnly_calcTimestepWithCellFunctions()
+    {
+        unsupported("testOnly_calcTimestepWithCellFunctions");
+    }
+
+    void MetalSimulationWorker::testOnly_calcTimestepWithCellFunctionsForPreview(bool detailSimulation)
+    {
+        std::lock_guard lock(_mutex);
+        preparePreview(detailSimulation, true);
+        stepPreview();
+        refreshPreview();
+    }
+
+    void MetalSimulationWorker::testOnly_zeroTransferData()
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        // Metal readback constructs fresh descriptors rather than reusing transfer scratch buffers.
+    }
+
+    void MetalSimulationWorker::testOnly_syncNumberGenerator()
+    {
+        unsupported("testOnly_syncNumberGenerator");
+    }
+
+}
+
+std::unique_ptr<SimulationWorker> createSimulationWorker()
+{
+    auto worker = std::make_unique<AlienMetal::MetalSimulationWorker>();
+    worker->setDebugMode(GlobalSettings::get().isDebugMode());
+    return worker;
+}

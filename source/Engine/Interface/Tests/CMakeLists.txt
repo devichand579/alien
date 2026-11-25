@@ -1,6 +1,8 @@
 target_sources(EngineInterfaceTests
 PUBLIC
     GeometryBuffersTests.cpp
+    StatisticsHistoryServiceTests.cpp
+    SimulationParameterChangesTests.cpp
     Testsuite.cpp)
 
 target_link_libraries(EngineInterfaceTests Base)

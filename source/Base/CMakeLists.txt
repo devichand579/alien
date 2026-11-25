@@ -52,6 +52,7 @@ add_library(Base
     UnlockGuard.h
     VersionParserService.cpp
     VersionParserService.h
+    Views.h
     WebLinkHelper.cpp
     WebLinkHelper.h)
 
