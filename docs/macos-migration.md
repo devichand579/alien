@@ -3977,6 +3977,18 @@ Constructor mutation parameters, structural mutations, and meta-mutations still
 need implementation. Their execution is not silently disabled to make the scene
 continue. General editing and dragging also remain unsupported.
 
+The final full rebuild and regression pass all 54 registered macOS targets in
+390.90 seconds, including a fresh reference capture/comparison and the comparator
+suite. Reports are `build-agent-tools/legacy-cloud-final-build.log` and
+`legacy-cloud-macos-tests.{log,xml}`. These passing groups cover the implemented
+scope; they do not certify the remaining mutation operators or complete editor.
+
+A before/after comparison of the two four-step large-scene outputs has matching
+object, energy-particle, creature, and genome counts, but many object fields are
+not bit-identical. That observation requires a tolerance-based and repeat-run
+audit before claiming large-scene deterministic equivalence. No such claim is
+made from the short performance measurements.
+
 Reports and private fixtures are under `build-agent-tools/cloud-scene-audit/`;
 focused checks are `cloud-scene-final-tests.{log,xml}` and builds are recorded in
 `cloud-scene-final-build.log` and `readback-optimization-build.log`.

@@ -2,6 +2,12 @@
 <a href="https://alien-project.org" target="_blank">ALIEN: Explore worlds of artificial life</a>
 </h1>
 
+> **Experimental Apple Silicon migration fork.** This fork contains the macOS
+> Metal backend and desktop port. Editing, dragging, some genome mutation
+> families, and large-scene performance remain unfinished. See the
+> [migration guide](docs/macos-migration.md) for build instructions, validation,
+> and remaining work. The feature descriptions below describe upstream ALIEN.
+
 <p align="center">
 A GPU-accelerated artificial life simulator for studying emergent ecosystems<br>
 and the conditions for open-ended evolution
