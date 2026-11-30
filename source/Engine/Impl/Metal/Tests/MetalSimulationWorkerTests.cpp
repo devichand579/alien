@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <Engine/Interface/GeometryBuffers.h>
 #include <Engine/Impl/SimulationFacadeImpl.h>
 #include <Engine/Impl/Metal/MetalPhysicsSettingsConverter.h>
 #include <Engine/Impl/Metal/MetalRandom.h>
@@ -581,6 +582,8 @@ TEST(MetalSimulationWorkerTests, statusReadsObserveCompletedStepsWithoutWaitingF
     config.layerVelocity.layerValues[0] = {0.25f, 0.5f};
     _SimulationFacadeImpl facade;
     facade.newSimulation(0, {64, 64}, config);
+    facade.setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).vel({0.5f, 0}).type(SolidDesc())}));
+    facade.switchSelection({20, 20}, 1);
     auto batch = std::async(std::launch::async, [&] { facade.calcTimesteps(32); });
     bool observedIntermediateStep = false;
     while (batch.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
@@ -590,10 +593,56 @@ TEST(MetalSimulationWorkerTests, statusReadsObserveCompletedStepsWithoutWaitingF
         EXPECT_NO_THROW(facade.checkAndThrowException());
         EXPECT_EQ(1, facade.getSimulationParameters().numLayers);
         EXPECT_EQ(0, facade.getStatisticsEntry().objectStatistics.numCellObjects);
+        EXPECT_EQ(1, facade.getSelectionShallowData().numObjects);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     batch.get();
     EXPECT_TRUE(observedIntermediateStep);
     EXPECT_EQ(32, facade.getCurrentTimestep());
+    EXPECT_NEAR(20 + 32 * config.timestepSize.value * 0.5f, facade.getSelectionShallowData().centerPosX, 1e-4);
     EXPECT_NEAR(20 + 32 * config.timestepSize.value * 0.25f, facade.getSimulationParameters().layerPosition.layerValues[0].x, 1e-4);
+}
+
+TEST(MetalSimulationWorkerTests, backgroundTpsIncludesTheConfiguredSpeedLimit)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters());
+    for (int limit : {20, 10})
+    {
+        facade.setTpsRestriction(limit);
+        facade.runSimulation();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (facade.getTps() == 0 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        auto rate = facade.getTps();
+        facade.pauseSimulation();
+        EXPECT_GT(rate, 0);
+        EXPECT_LE(rate, limit * 1.25f);
+        EXPECT_FLOAT_EQ(0, facade.getTps());
+        facade.calcTimesteps(1);
+        EXPECT_FLOAT_EQ(0, facade.getTps());
+    }
+}
+
+TEST(MetalSimulationWorkerTests, synchronizedTpsIncludesTheTimeBetweenFrames)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters());
+    facade.setSyncSimulationWithRendering(true);
+    facade.setSyncSimulationWithRenderingRatio(1);
+    auto buffers = _HostGeometryBuffers::create();
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {64, 64}}};
+    facade.runSimulation();
+    for (int i = 0; i < 8; ++i)
+    {
+        facade.tryCopyBuffersFromCudaToRenderer(buffers, request);
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    }
+    auto rate = facade.getTps();
+    facade.pauseSimulation();
+    EXPECT_GT(rate, 0);
+    EXPECT_LT(rate, 40);
+    EXPECT_EQ(8, facade.getCurrentTimestep());
 }

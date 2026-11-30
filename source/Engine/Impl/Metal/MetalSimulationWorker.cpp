@@ -6,6 +6,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -131,6 +132,7 @@ namespace AlienMetal
             uint64_t timestep = 0;
             SimulationParameters parameters;
             StatisticsEntry statistics;
+            SelectionShallowData selection;
             std::exception_ptr exception;
         };
 
@@ -149,6 +151,7 @@ namespace AlienMetal
                 state->timestep = _physics->getTimestep();
                 state->parameters = currentParameters();
                 state->statistics = _statistics;
+                state->selection = _selectionShallowData;
             }
             std::lock_guard lock(_readMutex);
             _readState = std::move(state);
@@ -172,6 +175,39 @@ namespace AlienMetal
                 throw std::logic_error("No Metal simulation is open");
             }
             return state;
+        }
+
+        void resetTpsMeasurement()
+        {
+            _tps = 0;
+            _measureTimepoint.reset();
+            _timestepsSinceMeasurement = 0;
+        }
+
+        void measureTps(uint64_t timesteps)
+        {
+            auto now = std::chrono::steady_clock::now();
+            if (!_measureTimepoint)
+            {
+                _measureTimepoint = now;
+                return;
+            }
+            _timestepsSinceMeasurement += timesteps;
+            auto seconds = std::chrono::duration<double>(now - *_measureTimepoint).count();
+            if (seconds >= 0.2)
+            {
+                _tps = static_cast<float>(_timestepsSinceMeasurement / seconds);
+                _timestepsSinceMeasurement = 0;
+                _measureTimepoint = now;
+            }
+        }
+
+        void refreshSelection()
+        {
+            _selectionShallowData = _selection.getShallowData(
+                _description,
+                {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY},
+                _settingsForSimulation.simulationParameters.borderlessRendering.value);
         }
 
         static PhysicsSettings makeSettings(SettingsForSimulation const& settings, uint64_t timestep)
@@ -339,9 +375,9 @@ namespace AlienMetal
             _description = std::move(description);
             _eventOffsets = std::move(totals);
             _settingsForSimulation = settings;
+            _selection.clear();
             updateHostServices();
             _geometryExtractor.reset(_description);
-            _selection.clear();
             publishReadState();
         }
 
@@ -356,6 +392,7 @@ namespace AlienMetal
             _geometryDirty = true;
             _geometryExtractor.updateScene(_description);
             _selection.retainLiveEntities(_description);
+            refreshSelection();
             _statistics = MetalStatisticsCollector::collect(_description, eventTotals());
         }
 
@@ -389,6 +426,7 @@ namespace AlienMetal
         ContentDesc _description;
         SimulationGeometryExtractor _geometryExtractor;
         SimulationSelection _selection;
+        SelectionShallowData _selectionShallowData;
         bool _geometryDirty = true;
         std::weak_ptr<_GeometryBuffers> _renderedBuffers;
         GeometryRequest _renderedRequest{};
@@ -403,6 +441,8 @@ namespace AlienMetal
         int _tpsRestriction = 0;
         int _renderRatio = 1;
         float _tps = 0;
+        std::optional<std::chrono::steady_clock::time_point> _measureTimepoint;
+        uint64_t _timestepsSinceMeasurement = 0;
     };
 
     void MetalSimulationWorker::newSimulation(uint64_t timestep, SettingsForSimulation const& _settings)
@@ -421,6 +461,7 @@ namespace AlienMetal
         _geometryDirty = true;
         _renderedBuffers.reset();
         _selection.clear();
+        _selectionShallowData = {};
         _previewPhysics.reset();
         _previewDescription = {};
         _previewException = {};
@@ -433,7 +474,7 @@ namespace AlienMetal
         _shutdown = false;
         _running = false;
         _exception = {};
-        _tps = 0;
+        resetTpsMeasurement();
         publishReadState();
     }
 
@@ -512,7 +553,6 @@ namespace AlienMetal
         if (_running && _syncRendering)
         {
             auto ratio = _renderRatio;
-            auto start = std::chrono::steady_clock::now();
             uint64_t steps = 0;
             try
             {
@@ -535,11 +575,11 @@ namespace AlienMetal
             {
                 _exception = std::current_exception();
                 _running = false;
+                resetTpsMeasurement();
                 publishReadState();
                 throw;
             }
-            auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            _tps = seconds > 0 ? static_cast<float>(steps / seconds) : 0;
+            measureTps(steps);
             publishReadState();
         }
     }
@@ -716,7 +756,6 @@ namespace AlienMetal
         {
             throw std::overflow_error("The Metal simulation timestep would overflow");
         }
-        auto start = std::chrono::steady_clock::now();
         try
         {
             for (uint64_t i = 0; i < timesteps; ++i)
@@ -728,11 +767,18 @@ namespace AlienMetal
         {
             _exception = std::current_exception();
             _running = false;
+            resetTpsMeasurement();
             publishReadState();
             throw;
         }
-        auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        _tps = seconds > 0 ? static_cast<float>(static_cast<double>(timesteps) / seconds) : 0;
+        if (_running)
+        {
+            measureTps(timesteps);
+        }
+        else
+        {
+            resetTpsMeasurement();
+        }
         _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
         publishReadState();
     }
@@ -747,6 +793,7 @@ namespace AlienMetal
         std::lock_guard lock(_mutex);
         _shutdown = true;
         _running = false;
+        resetTpsMeasurement();
         publishReadState();
         _condition.notify_all();
     }
@@ -757,6 +804,7 @@ namespace AlienMetal
         _physics.reset();
         _description = {};
         _selection.clear();
+        _selectionShallowData = {};
         _geometryExtractor.reset();
         _geometryDirty = true;
         _renderedBuffers.reset();
@@ -769,7 +817,7 @@ namespace AlienMetal
         _statistics = {};
         _eventOffsets.clear();
         _running = false;
-        _tps = 0;
+        resetTpsMeasurement();
         publishReadState();
     }
 
@@ -786,6 +834,7 @@ namespace AlienMetal
         }
         std::lock_guard lock(_mutex);
         _tpsRestriction = value;
+        resetTpsMeasurement();
         publishReadState();
         _condition.notify_all();
     }
@@ -830,6 +879,7 @@ namespace AlienMetal
         _physics->updateSettings(makeSettings(settings, _physics->getTimestep()));
         _settingsForSimulation = settings;
         _geometryDirty = true;
+        refreshSelection();
         publishReadState();
     }
 
@@ -852,6 +902,8 @@ namespace AlienMetal
         requireSimulation();
         _selection.switchSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
         _geometryDirty = true;
+        refreshSelection();
+        publishReadState();
     }
 
     void MetalSimulationWorker::swapSelection(RealVector2D const& pos, float radius)
@@ -860,16 +912,13 @@ namespace AlienMetal
         requireSimulation();
         _selection.swapSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
         _geometryDirty = true;
+        refreshSelection();
+        publishReadState();
     }
 
     SelectionShallowData MetalSimulationWorker::getSelectionShallowData()
     {
-        std::lock_guard lock(_mutex);
-        requireSimulation();
-        return _selection.getShallowData(
-            _description,
-            {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY},
-            _settingsForSimulation.simulationParameters.borderlessRendering.value);
+        return readSimulationState()->selection;
     }
 
     void MetalSimulationWorker::setSelection(RealVector2D const& startPos, RealVector2D const& endPos)
@@ -878,6 +927,8 @@ namespace AlienMetal
         requireSimulation();
         _selection.setSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, startPos, endPos);
         _geometryDirty = true;
+        refreshSelection();
+        publishReadState();
     }
 
     void MetalSimulationWorker::removeSelection()
@@ -886,6 +937,8 @@ namespace AlienMetal
         requireSimulation();
         _selection.clear();
         _geometryDirty = true;
+        refreshSelection();
+        publishReadState();
     }
 
     void MetalSimulationWorker::updateSelection()
@@ -894,6 +947,8 @@ namespace AlienMetal
         requireSimulation();
         _selection.update(_description);
         _geometryDirty = true;
+        refreshSelection();
+        publishReadState();
     }
 
     void MetalSimulationWorker::shallowUpdateSelectedObjects(ShallowUpdateSelectionData const& updateData)
@@ -946,11 +1001,11 @@ namespace AlienMetal
             {
                 _exception = std::current_exception();
                 _running = false;
+                resetTpsMeasurement();
                 publishReadState();
                 continue;
             }
-            auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            _tps = seconds > 0 ? static_cast<float>(1.0 / seconds) : 0;
+            measureTps(1);
             publishReadState();
             if (_tpsRestriction > 0)
             {
@@ -981,6 +1036,7 @@ namespace AlienMetal
         std::lock_guard lock(_mutex);
         requireSimulation();
         _running = true;
+        resetTpsMeasurement();
         publishReadState();
         _condition.notify_all();
     }
@@ -989,6 +1045,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         _running = false;
+        resetTpsMeasurement();
         publishReadState();
         _condition.notify_all();
     }

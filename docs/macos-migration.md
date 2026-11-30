@@ -4030,6 +4030,49 @@ objects and 128 iterations. Reports and comparisons are under
 the `ownership-` prefix in the parent directory. Large-scene performance and
 remaining UI control waits are not yet verified by these checks.
 
+## Selection snapshots and measured TPS
+
+An isolated run of the real desktop exposed a misleading rate counter: with a
+15 TPS cap, `get_time_info` reported more than 1,300 TPS. The Metal worker had
+reported the inverse of the last step's computation time, excluding its rate
+limit wait. Background and rendering-synchronized rates now use completed steps
+over wall-clock measurement windows of at least 200 ms. The window includes
+time between frames and capped waits. Pause and paused manual stepping report
+zero TPS, matching the CUDA worker's behavior. CLI throughput continues to use
+the CLI runner's independent timing.
+
+Selection summaries now join the immutable completed-step snapshots. Reading a
+summary does not acquire the simulation mutex or rebuild selection indexes on
+the UI thread. Physics steps, selection changes, scene replacement, and relevant
+parameter changes refresh the summary before publishing it. Empty selections
+skip shallow-data traversal. Retaining live selection IDs now copies only the
+selected IDs and stops scanning when all have been found, instead of building
+sets for every object and energy particle on every step.
+
+The focused checks passed: 11 engine-interface tests, 19 worker tests, seven
+selection-facade tests, 13 original selection/inspection tests, nine geometry
+transfer tests, and two live rendering checks (61 total), plus CLI integration.
+The worker checks include reading selection during a synchronous simulation
+batch, rate-limited background execution, and time between synchronized frames.
+Test processes reported zero swaps and peak footprints below 0.6 GiB. Desktop
+and CLI builds used two jobs.
+
+The actual desktop was also launched with separate settings, local autosave
+data, an 800 by 600 point window, 30 FPS limit, and a private MCP port. It loaded
+260-object and 2,052-object scenes, ran the larger scene capped at 15 TPS, and
+exercised selection, pause, a single step, and undo. Across 52 API/control calls,
+status reads had a median latency of 34.3 ms and a maximum of 51.8 ms. The rate
+counter reached 14.45 TPS and returned zero after pause and manual stepping.
+Sampled resident memory stayed below 214 MiB, and system memory pressure remained
+normal. The isolated app was paused and terminated after the check; user settings
+and autosave data were not used.
+
+Computer Use reported a locked Mac, so the window's appearance and interactive
+visual behavior remain unverified. These small-scene control checks do not prove
+large-scene throughput or responsiveness. Reports are under
+`build-agent-tools/local-stability/desktop-check/` and the `selection-status-`
+logs/XML files in the parent directory.
+
 ## Imported object identity and random streams
 
 Metal scene uploads now pass an explicit vector of object IDs into the physics

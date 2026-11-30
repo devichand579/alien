@@ -141,18 +141,38 @@ void SimulationSelection::clear()
 
 void SimulationSelection::retainLiveEntities(ContentDesc const& scene)
 {
-    std::unordered_set<uint64_t> objects;
-    std::unordered_set<uint64_t> energies;
-    for (auto const& object : scene._objects)
+    if (!_objects.empty())
     {
-        objects.insert(object._id);
+        auto missingObjects = _objects;
+        for (auto const& object : scene._objects)
+        {
+            missingObjects.erase(object._id);
+            if (missingObjects.empty())
+            {
+                break;
+            }
+        }
+        for (auto const& [id, state] : missingObjects)
+        {
+            _objects.erase(id);
+        }
     }
-    for (auto const& energy : scene._energies)
+    if (!_energies.empty())
     {
-        energies.insert(energy._id);
+        auto missingEnergies = _energies;
+        for (auto const& energy : scene._energies)
+        {
+            missingEnergies.erase(energy._id);
+            if (missingEnergies.empty())
+            {
+                break;
+            }
+        }
+        for (auto id : missingEnergies)
+        {
+            _energies.erase(id);
+        }
     }
-    std::erase_if(_objects, [&](auto const& item) { return !objects.contains(item.first); });
-    std::erase_if(_energies, [&](auto id) { return !energies.contains(id); });
 }
 
 void SimulationSelection::update(ContentDesc const& scene)
@@ -283,6 +303,10 @@ SelectionShallowData SimulationSelection::getShallowData(ContentDesc const& scen
     if (scene._objects.size() > std::numeric_limits<uint32_t>::max())
     {
         throw std::length_error("Selection object indices exceed 32 bits");
+    }
+    if (_objects.empty() && _energies.empty())
+    {
+        return {};
     }
     float cosX = 0, sinX = 0, cosY = 0, sinY = 0;
     auto accumulate = [&](RealVector2D const& position)
