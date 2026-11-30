@@ -3944,6 +3944,49 @@ still wait for simulation work.
 Reports: `build-agent-tools/local-stability/{worker,interface,geometry,render}-tests.log`
 and the corresponding XML files; builds are logged in the same directory.
 
+## Shared-memory scene readback
+
+The production worker and preview now consume read-only spans over Metal shared
+buffers after GPU work completes. Previously each refresh allocated temporary
+vectors for 17 state planes and copied their contents before validating and
+updating the host description. The owned-vector getters remain available for
+callers that need independent storage. Borrowed views must be consumed under the
+worker's simulation lock and must not survive a mutating physics call. Buffer
+length checks reject an inconsistent readback range.
+
+The per-object planes account for 792 bytes per object per refresh, excluding
+connections, energy particles, and genome tables. Removing these temporary raw
+copies avoids about 227 MiB of allocation/copy volume for 300,000 objects. This
+is a calculation from the buffer layouts, not a measured reduction in process
+peak memory or a large-scene throughput result. Host descriptor conversion still
+copies the description to retain failure atomicity. Energy IDs still require
+gathering from interleaved metadata.
+
+The full-scene converter also shares its validated destination indices with
+position/connection and object-energy updates, avoiding two additional object-ID
+hash-table builds per refresh. Standalone converter entry points retain their
+own validation, including rejecting duplicate IDs and invalid energy values
+before changing the supplied description. Geometry extraction reads object IDs
+and neural state from the same borrowed buffers and reserves its state map.
+
+A bounded CLI comparison used 260 objects in a 128 by 128 world for eight steps.
+Three baseline runs took 28/25/25 ms; three runs with both changes took 28/26/23 ms.
+All saved object data, genomes, parameters, and timesteps matched the baseline,
+and each run reported zero swaps with a peak memory footprint below 0.3 GiB.
+These timings do not establish a speedup. The allocation reductions are verified;
+sustained large-scene performance remains unverified.
+
+The final focused checks passed: 82 scene-conversion tests, 16 worker tests,
+nine geometry-transfer tests, seven preview tests, two live rendering checks,
+and the CLI load/step/save/resume integration. Native test processes reported
+zero swaps and peak memory footprints below 0.6 GiB. The desktop and CLI rebuilt
+successfully with two build jobs. ALIEN's regular desktop remained closed.
+
+The workload can be reproduced with `MetalCliFixture write-readback-workload`
+followed by an output filename. Comparison artifacts are under
+`build-agent-tools/local-stability/readback/`. Focused readback regression reports
+and the desktop build log use the `readback-` prefix in the parent directory.
+
 ## Imported object identity and random streams
 
 Metal scene uploads now pass an explicit vector of object IDs into the physics

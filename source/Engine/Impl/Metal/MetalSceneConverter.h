@@ -75,5 +75,14 @@ namespace AlienMetal
             std::span<Particle const> particles,
             std::span<Connection const> connections,
             std::span<std::uint64_t const> objectIds);
+
+    private:
+        static void updateObjectEnergiesAtIndices(ContentDesc& description, std::span<ObjectEnergy const> energies, std::span<UInt const> destinations);
+        static void updateDescriptionAtIndices(
+            ContentDesc& description,
+            std::span<Particle const> particles,
+            std::span<Connection const> connections,
+            std::span<std::uint64_t const> objectIds,
+            std::span<UInt const> destinations);
     };
 }

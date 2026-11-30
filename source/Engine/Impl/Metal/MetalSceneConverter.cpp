@@ -635,9 +635,9 @@ namespace AlienMetal
             }
             std::erase_if(updated._objects, [&](auto const& object) { return indices.contains(object._id); });
         }
-        updateDescription(updated, particles, connections, objectIds);
-        updateObjectEnergies(updated, objectEnergies, objectIds);
         auto const destinations = destinationIndices(updated, particles, objectIds);
+        updateDescriptionAtIndices(updated, particles, connections, objectIds, destinations);
+        updateObjectEnergiesAtIndices(updated, objectEnergies, destinations);
         if (!cellStates.empty() || (!creatureStates.empty() && particles.empty()))
         {
             std::unordered_map<std::uint64_t, std::size_t> creatureIndices;
@@ -1054,20 +1054,34 @@ namespace AlienMetal
         }
         auto indices = indexObjects(description);
         std::vector<UInt> destinations;
+        destinations.reserve(objectIds.size());
         for (std::size_t i = 0; i < energies.size(); ++i)
         {
             auto found = indices.find(objectIds[i]);
-            if (found == indices.end() || !std::isfinite(energies[i].energy) || energies[i].energy < 0 || !std::isfinite(energies[i].usableEnergy)
-                || energies[i].usableEnergy < 0 || (energies[i].flags & ~(ENERGY_DIGESTOR | ENERGY_UNDER_CONSTRUCTION)) != 0)
+            if (found == indices.end())
             {
                 throw std::invalid_argument("Invalid Metal object energy readback or unknown object ID");
             }
             destinations.push_back(found->second);
             indices.erase(found);
         }
+        updateObjectEnergiesAtIndices(description, energies, destinations);
+    }
+
+    void
+    MetalSceneConverter::updateObjectEnergiesAtIndices(ContentDesc& description, std::span<ObjectEnergy const> energies, std::span<UInt const> destinations)
+    {
+        for (auto const& energy : energies)
+        {
+            if (!std::isfinite(energy.energy) || energy.energy < 0 || !std::isfinite(energy.usableEnergy) || energy.usableEnergy < 0
+                || (energy.flags & ~(ENERGY_DIGESTOR | ENERGY_UNDER_CONSTRUCTION)) != 0)
+            {
+                throw std::invalid_argument("Invalid Metal object energy readback or unknown object ID");
+            }
+        }
         for (std::size_t i = 0; i < energies.size(); ++i)
         {
-            auto& object = description._objects.at(destinations.at(i));
+            auto& object = description._objects.at(destinations[i]);
             switch (object.getObjectType())
             {
             case ObjectType_Solid:
@@ -1107,6 +1121,16 @@ namespace AlienMetal
         std::span<std::uint64_t const> objectIds)
     {
         auto destinations = destinationIndices(description, particles, objectIds);
+        updateDescriptionAtIndices(description, particles, connections, objectIds, destinations);
+    }
+
+    void MetalSceneConverter::updateDescriptionAtIndices(
+        ContentDesc& description,
+        std::span<Particle const> particles,
+        std::span<Connection const> connections,
+        std::span<std::uint64_t const> objectIds,
+        std::span<UInt const> destinations)
+    {
         std::vector<std::vector<ConnectionDesc>> updatedConnections(particles.size());
         std::vector<bool> usedConnections(connections.size());
         for (std::size_t i = 0; i < particles.size(); ++i)
@@ -1138,7 +1162,7 @@ namespace AlienMetal
         }
         for (std::size_t i = 0; i < particles.size(); ++i)
         {
-            auto& object = description._objects.at(destinations.at(i));
+            auto& object = description._objects.at(destinations[i]);
             object._pos = {particles[i].position.x, particles[i].position.y};
             object._vel = {particles[i].velocity.x, particles[i].velocity.y};
             object._connections = std::move(updatedConnections.at(i));

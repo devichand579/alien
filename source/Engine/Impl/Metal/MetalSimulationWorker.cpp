@@ -231,27 +231,28 @@ namespace AlienMetal
 
         static void updateScene(MetalPhysics const& physics, ContentDesc& description)
         {
+            auto view = physics.getSceneView();
             MetalSceneConverter::updateScene(
                 description,
-                physics.getParticles(),
-                physics.getConnectionStorage(),
-                physics.getParticleProperties(),
-                physics.getObjectEnergies(),
-                physics.getEnergyParticles(),
+                view.particles,
+                view.connections,
+                view.properties,
+                view.objectEnergies,
+                view.energies,
                 physics.getEnergyIds(),
-                physics.getCellStates(),
-                physics.getCreatureStates(),
-                physics.getNeuralStates(),
-                physics.getSignalCells(),
-                physics.getSignalEntries(),
-                physics.getSensorCells(),
-                physics.getMuscleCells(),
+                view.cellStates,
+                view.creatureStates,
+                view.neuralStates,
+                view.signalCells,
+                view.signalEntries,
+                view.sensorCells,
+                view.muscleCells,
                 true,
-                physics.getGenomeStates(),
-                physics.getGenomeNodes(),
-                physics.getNeuralNetworks(),
-                physics.getGenomeGenes(),
-                physics.getGenomeEntries());
+                view.genomeStates,
+                view.genomeNodes,
+                view.neuralNetworks,
+                view.genomeGenes,
+                view.genomeEntries);
         }
 
         void preparePreview(bool detail, bool force)
@@ -491,20 +492,21 @@ namespace AlienMetal
             && previous.shadowGrid.nodeDistance == request.shadowGrid.nodeDistance && previous.shadowGrid.size == request.shadowGrid.size;
         if (_geometryDirty || _renderedBuffers.lock() != geometryBuffers || !sameRequest)
         {
-            auto ids = _physics->getObjectIds();
-            auto neuralStates = _physics->getNeuralStates();
-            if (ids.size() != neuralStates.size())
+            auto view = _physics->getSceneView();
+            if (view.objectEnergies.size() != view.neuralStates.size())
             {
                 throw std::logic_error("Metal geometry state does not match the live object IDs");
             }
             std::unordered_map<uint64_t, GeometryObjectState> states;
-            for (size_t i = 0; i < ids.size(); ++i)
+            states.reserve(view.objectEnergies.size() + _description._energies.size());
+            for (size_t i = 0; i < view.objectEnergies.size(); ++i)
             {
-                auto const& state = neuralStates.at(i);
+                auto id = view.objectEnergies[i].id;
+                auto const& state = view.neuralStates[i];
                 states.emplace(
-                    ids.at(i),
+                    id,
                     GeometryObjectState{
-                        .selected = _selection.getObjectSelection(ids.at(i)),
+                        .selected = _selection.getObjectSelection(id),
                         .event = CellEvent(state.event),
                         .eventCounter = static_cast<uint8_t>(state.eventCounter),
                         .eventPosition = {state.eventPosition.x, state.eventPosition.y},

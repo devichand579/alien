@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <thread>
 #include <future>
@@ -6,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <Engine/Impl/SimulationFacadeImpl.h>
+#include <Engine/Impl/Metal/MetalPhysicsSettingsConverter.h>
 #include <Engine/Impl/Metal/MetalRandom.h>
 #include <Engine/Impl/Metal/MetalSceneConverter.h>
 #include <Engine/Impl/Metal/MetalStatisticsCollector.h>
@@ -64,6 +66,69 @@ namespace
             buffers.objectIds);
         physics.setEnergyParticles(buffers.energies, buffers.energyIds, buffers.nextEntityId);
     }
+}
+
+TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterStepping)
+{
+    using namespace AlienMetal;
+    MetalPhysics physics(MetalPhysicsSettingsConverter::convert({128, 128}, parameters()));
+    auto content = scene();
+    content._energies = {EnergyDesc().id(8).pos({40, 20}).energy(10)};
+    upload(physics, content);
+    auto compare = []<typename T>(std::span<T const> view, std::vector<T> const& owned)
+    {
+        ASSERT_EQ(owned.size(), view.size());
+        if (!owned.empty())
+        {
+            EXPECT_NE(owned.data(), view.data());
+            EXPECT_EQ(0, std::memcmp(owned.data(), view.data(), view.size_bytes()));
+        }
+    };
+    for (int i = 0; i < 2; ++i)
+    {
+        auto view = physics.getSceneView();
+        EXPECT_EQ(view.particles.data(), physics.getSceneView().particles.data());
+        compare(view.particles, physics.getParticles());
+        compare(view.connections, physics.getConnectionStorage());
+        compare(view.properties, physics.getParticleProperties());
+        compare(view.objectEnergies, physics.getObjectEnergies());
+        compare(view.energies, physics.getEnergyParticles());
+        compare(view.cellStates, physics.getCellStates());
+        compare(view.creatureStates, physics.getCreatureStates());
+        compare(view.neuralStates, physics.getNeuralStates());
+        compare(view.signalCells, physics.getSignalCells());
+        compare(view.signalEntries, physics.getSignalEntries());
+        compare(view.sensorCells, physics.getSensorCells());
+        compare(view.muscleCells, physics.getMuscleCells());
+        compare(view.genomeStates, physics.getGenomeStates());
+        compare(view.genomeNodes, physics.getGenomeNodes());
+        compare(view.neuralNetworks, physics.getNeuralNetworks());
+        compare(view.genomeGenes, physics.getGenomeGenes());
+        compare(view.genomeEntries, physics.getGenomeEntries());
+        physics.step();
+    }
+}
+
+TEST(MetalSimulationWorkerTests, sharedReadbackHandlesEmptyAndEnergyOnlyWorlds)
+{
+    using namespace AlienMetal;
+    MetalPhysics physics(PhysicsSettings{});
+    auto empty = physics.getSceneView();
+    EXPECT_TRUE(empty.particles.empty());
+    EXPECT_TRUE(empty.connections.empty());
+    EXPECT_TRUE(empty.energies.empty());
+    EXPECT_TRUE(empty.creatureStates.empty());
+    EXPECT_TRUE(empty.genomeNodes.empty());
+    upload(physics, ContentDesc().energies({EnergyDesc().id(1).pos({20, 20}).energy(10)}));
+    physics.step();
+    auto view = physics.getSceneView();
+    EXPECT_TRUE(view.particles.empty());
+    ASSERT_EQ(1, view.energies.size());
+    EXPECT_EQ(0, std::memcmp(view.energies.data(), physics.getEnergyParticles().data(), view.energies.size_bytes()));
+    upload(physics, scene());
+    auto replaced = physics.getSceneView();
+    EXPECT_EQ(4, replaced.particles.size());
+    EXPECT_TRUE(replaced.energies.empty());
 }
 
 TEST(MetalSimulationWorkerTests, loadsStepsAndExportsThroughProductionFacade)

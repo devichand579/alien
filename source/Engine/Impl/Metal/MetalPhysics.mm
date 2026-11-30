@@ -29,6 +29,20 @@ namespace AlienMetal
 {
     namespace
     {
+        template <typename T>
+        std::span<T const> sharedBufferView(id<MTLBuffer> buffer, size_t count)
+        {
+            if (count == 0)
+            {
+                return {};
+            }
+            if (buffer.contents == nullptr || count > buffer.length / sizeof(T))
+            {
+                throw std::logic_error("Metal scene readback exceeds shared buffer storage");
+            }
+            return {static_cast<T const*>(buffer.contents), count};
+        }
+
         std::runtime_error metalError(std::string const& operation, NSError* error)
         {
             return std::runtime_error(operation + ": " + (error != nil ? error.localizedDescription.UTF8String : "Metal returned no result"));
@@ -5231,6 +5245,29 @@ namespace AlienMetal
             std::memcpy(result.data(), _impl->objectEnergies.contents, result.size() * sizeof(ObjectEnergy));
         }
         return result;
+    }
+
+    SceneView MetalPhysics::getSceneView() const
+    {
+        auto count = _impl->parameters.particleCount;
+        return {
+            .particles = sharedBufferView<Particle>(_impl->particles, count),
+            .connections = sharedBufferView<Connection>(_impl->connections, _impl->parameters.connectionCount),
+            .properties = sharedBufferView<ParticleProperties>(_impl->properties, count),
+            .objectEnergies = sharedBufferView<ObjectEnergy>(_impl->objectEnergies, count),
+            .energies = sharedBufferView<EnergyParticle>(_impl->energyParticles, _impl->energyCount),
+            .cellStates = sharedBufferView<CellStateData>(_impl->cellStates, count),
+            .creatureStates = sharedBufferView<CreatureStateData>(_impl->creatureStates, _impl->creatureCount),
+            .neuralStates = sharedBufferView<NeuralStateData>(_impl->neuralStates, count),
+            .signalCells = sharedBufferView<SignalCellData>(_impl->signalCells, count),
+            .signalEntries = sharedBufferView<SignalEntryData>(_impl->signalEntries, _impl->signalEntryCount),
+            .sensorCells = sharedBufferView<SensorCellData>(_impl->sensorCells, count),
+            .muscleCells = sharedBufferView<MuscleCellData>(_impl->muscleCells, count),
+            .genomeStates = sharedBufferView<GenomeStateData>(_impl->genomeStates, _impl->genomeCount),
+            .genomeNodes = sharedBufferView<GenomeNodeTemplate>(_impl->genomeNodes, _impl->genomeNodeCount),
+            .neuralNetworks = sharedBufferView<NeuralNetworkData>(_impl->neuralNetworks, count),
+            .genomeGenes = sharedBufferView<GenomeGeneData>(_impl->genomeGenes, _impl->genomeGeneCount),
+            .genomeEntries = sharedBufferView<SignalEntryData>(_impl->genomeEntries, _impl->genomeEntryCount)};
     }
 
     std::vector<Particle> MetalPhysics::getParticles() const

@@ -96,9 +96,21 @@ int main(int argc, char** argv)
     {
         require(argc >= 3, "Expected write/verify/compare and file arguments");
         auto mode = std::string(argv[1]);
-        if (mode == "write" && argc == 3)
+        if ((mode == "write" || mode == "write-readback-workload") && argc == 3)
         {
-            require(SerializerService::get().serializeSimulationToFiles(argv[2], fixture()), "Could not save CLI input fixture");
+            auto input = fixture();
+            if (mode == "write-readback-workload")
+            {
+                for (int y = 0; y < 8; ++y)
+                {
+                    for (int x = 0; x < 32; ++x)
+                    {
+                        input._mainData._objects.push_back(ObjectDesc().pos({2.0f + 4 * x, 92.0f + 4 * y}).vel({0.1f, 0}).type(SolidDesc().energy(10)));
+                    }
+                }
+                input._mainData.assignNewEntityIds();
+            }
+            require(SerializerService::get().serializeSimulationToFiles(argv[2], input), "Could not save CLI input fixture");
         }
         else if (mode == "verify" && argc == 5)
         {

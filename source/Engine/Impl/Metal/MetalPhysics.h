@@ -231,6 +231,27 @@ namespace AlienMetal
         std::vector<UInt> activeClusters;
     };
 
+    struct SceneView
+    {
+        std::span<Particle const> particles;
+        std::span<Connection const> connections;
+        std::span<ParticleProperties const> properties;
+        std::span<ObjectEnergy const> objectEnergies;
+        std::span<EnergyParticle const> energies;
+        std::span<CellStateData const> cellStates;
+        std::span<CreatureStateData const> creatureStates;
+        std::span<NeuralStateData const> neuralStates;
+        std::span<SignalCellData const> signalCells;
+        std::span<SignalEntryData const> signalEntries;
+        std::span<SensorCellData const> sensorCells;
+        std::span<MuscleCellData const> muscleCells;
+        std::span<GenomeStateData const> genomeStates;
+        std::span<GenomeNodeTemplate const> genomeNodes;
+        std::span<NeuralNetworkData const> neuralNetworks;
+        std::span<GenomeGeneData const> genomeGenes;
+        std::span<SignalEntryData const> genomeEntries;
+    };
+
     class MetalPhysics
     {
     public:
@@ -274,6 +295,8 @@ namespace AlienMetal
         std::vector<ObjectEnergy> getObjectEnergies() const;
         float getExternalEnergy() const;
         std::vector<Particle> getParticles() const;
+        // Consume immediately under the same synchronization as stepping. Non-const calls invalidate the view.
+        SceneView getSceneView() const;
         std::vector<ParticleProperties> getParticleProperties() const;
         std::vector<std::uint64_t> getObjectIds() const;
         std::vector<CellStateData> getCellStates() const;
