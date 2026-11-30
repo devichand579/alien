@@ -3905,6 +3905,45 @@ Reports: `build-agent-tools/startup-fix-tests.log`, `startup-fix-build.log`,
 `build-agent-tools/selection-gui-smoke/`. The isolated test app is a private
 harness, not distributable app packaging.
 
+## Empty-world stability and running-frame responsiveness
+
+The December 1 desktop crash was a host-side invalid read in `encodeInjectors`,
+not evidence of a system crash or GPU memory exhaustion. Cell functions could
+run with no objects but with moving layers, sources, or energy particles. The
+injector scan then dereferenced an empty scan-level vector. Empty object sets
+now skip cell functions while layer, source, and energy updates still advance.
+
+The Metal worker publishes an immutable status snapshot after completed steps
+and control changes. Timestep, parameters, statistics, running state, and error
+checks no longer wait for the simulation mutex, which can be held across a GPU
+step and its full host readback or across a synchronous batch. Consumers see the
+latest completed step; this does not skip simulation work.
+
+On macOS, ordinary running frames extract geometry into host buffers in one
+background job. Polling does not wait, overlapping requests are discarded, and
+the next frame requests the latest view after the current job completes. One
+host buffer set is reused within a simulation session. Vulkan allocation and
+uploads remain on the render thread. Results from a previous simulation session
+are discarded. Renderer shutdown and still-picture rendering drain pending
+work. Paused rendering and rendering-synchronized simulation retain the
+synchronous path.
+
+Focused validation used small worlds, including empty worlds, one-object
+background transfers, and a hidden 256 by 256 render view. The worker, engine
+interface, geometry-transfer, and two focused rendering checks passed (36 tests
+total). Each test process reported zero swaps and a peak memory footprint below
+0.5 GiB. The desktop and CLI built with two build jobs. The regular desktop app
+and large cloud scenes were kept closed during this validation.
+
+These checks establish the crash regression and bounded running-frame transfer
+behavior. Full-scene CPU readback remains expensive, interactive large-scene
+performance is not yet verified, and unsupported Metal operations remain
+migration gates. Screenshot capture and rendering-synchronized stepping can
+still wait for simulation work.
+
+Reports: `build-agent-tools/local-stability/{worker,interface,geometry,render}-tests.log`
+and the corresponding XML files; builds are logged in the same directory.
+
 ## Imported object identity and random streams
 
 Metal scene uploads now pass an explicit vector of object IDs into the physics

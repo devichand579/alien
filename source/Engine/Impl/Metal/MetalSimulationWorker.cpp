@@ -120,6 +120,60 @@ namespace AlienMetal
         void testOnly_syncNumberGenerator() override;
 
     private:
+        struct ReadState
+        {
+            bool open = false;
+            bool running = false;
+            bool syncRendering = false;
+            int renderRatio = 1;
+            int tpsRestriction = 0;
+            float tps = 0;
+            uint64_t timestep = 0;
+            SimulationParameters parameters;
+            StatisticsEntry statistics;
+            std::exception_ptr exception;
+        };
+
+        void publishReadState()
+        {
+            auto state = std::make_shared<ReadState>();
+            state->running = _running;
+            state->syncRendering = _syncRendering;
+            state->renderRatio = _renderRatio;
+            state->tpsRestriction = _tpsRestriction;
+            state->tps = _tps;
+            state->exception = _exception;
+            state->open = _physics && !_shutdown;
+            if (state->open && !state->exception)
+            {
+                state->timestep = _physics->getTimestep();
+                state->parameters = currentParameters();
+                state->statistics = _statistics;
+            }
+            std::lock_guard lock(_readMutex);
+            _readState = std::move(state);
+        }
+
+        std::shared_ptr<ReadState const> readState() const
+        {
+            std::lock_guard lock(_readMutex);
+            return _readState;
+        }
+
+        std::shared_ptr<ReadState const> readSimulationState() const
+        {
+            auto state = readState();
+            if (state->exception)
+            {
+                std::rethrow_exception(state->exception);
+            }
+            if (!state->open)
+            {
+                throw std::logic_error("No Metal simulation is open");
+            }
+            return state;
+        }
+
         static PhysicsSettings makeSettings(SettingsForSimulation const& settings, uint64_t timestep)
         {
             auto result = MetalPhysicsSettingsConverter::convert({settings.worldSizeX, settings.worldSizeY}, settings.simulationParameters, timestep);
@@ -307,6 +361,7 @@ namespace AlienMetal
             refreshScene();
             _geometryExtractor.reset(_description);
             _selection.clear();
+            publishReadState();
         }
 
         void refreshScene()
@@ -330,8 +385,11 @@ namespace AlienMetal
             {
                 _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
             }
+            publishReadState();
         }
 
+        mutable std::mutex _readMutex;
+        std::shared_ptr<ReadState const> _readState = std::make_shared<ReadState>();
         mutable std::timed_mutex _mutex;
         std::condition_variable_any _condition;
         std::unique_ptr<MetalPhysics> _physics;
@@ -390,6 +448,7 @@ namespace AlienMetal
         _running = false;
         _exception = {};
         _tps = 0;
+        publishReadState();
     }
 
     void MetalSimulationWorker::clear()
@@ -489,30 +548,31 @@ namespace AlienMetal
             {
                 _exception = std::current_exception();
                 _running = false;
+                publishReadState();
                 throw;
             }
             auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             _tps = seconds > 0 ? static_cast<float>(steps / seconds) : 0;
+            publishReadState();
         }
     }
 
     bool MetalSimulationWorker::isSyncSimulationWithRendering() const
     {
-        std::lock_guard lock(_mutex);
-        return _syncRendering;
+        return readState()->syncRendering;
     }
 
     void MetalSimulationWorker::setSyncSimulationWithRendering(bool value)
     {
         std::lock_guard lock(_mutex);
         _syncRendering = value;
+        publishReadState();
         _condition.notify_all();
     }
 
     int MetalSimulationWorker::getSyncSimulationWithRenderingRatio() const
     {
-        std::lock_guard lock(_mutex);
-        return _renderRatio;
+        return readState()->renderRatio;
     }
 
     void MetalSimulationWorker::setSyncSimulationWithRenderingRatio(int value)
@@ -523,6 +583,7 @@ namespace AlienMetal
         }
         std::lock_guard lock(_mutex);
         _renderRatio = value;
+        publishReadState();
     }
 
     ContentDesc MetalSimulationWorker::getSimulationData(IntVector2D const& rectUpperLeft, IntVector2D const& rectLowerRight)
@@ -600,9 +661,7 @@ namespace AlienMetal
 
     StatisticsEntry MetalSimulationWorker::getStatisticsEntry() const
     {
-        std::lock_guard lock(_mutex);
-        requireSimulation();
-        return _statistics;
+        return readSimulationState()->statistics;
     }
 
     void MetalSimulationWorker::addAndSelectSimulationData(ContentDesc&& dataToUpdate)
@@ -682,11 +741,13 @@ namespace AlienMetal
         {
             _exception = std::current_exception();
             _running = false;
+            publishReadState();
             throw;
         }
         auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         _tps = seconds > 0 ? static_cast<float>(static_cast<double>(timesteps) / seconds) : 0;
         _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
+        publishReadState();
     }
 
     void MetalSimulationWorker::applyCataclysm(int power)
@@ -699,6 +760,7 @@ namespace AlienMetal
         std::lock_guard lock(_mutex);
         _shutdown = true;
         _running = false;
+        publishReadState();
         _condition.notify_all();
     }
 
@@ -721,12 +783,12 @@ namespace AlienMetal
         _eventOffsets.clear();
         _running = false;
         _tps = 0;
+        publishReadState();
     }
 
     int MetalSimulationWorker::getTpsRestriction() const
     {
-        std::lock_guard lock(_mutex);
-        return _tpsRestriction;
+        return readState()->tpsRestriction;
     }
 
     void MetalSimulationWorker::setTpsRestriction(int value)
@@ -737,20 +799,18 @@ namespace AlienMetal
         }
         std::lock_guard lock(_mutex);
         _tpsRestriction = value;
+        publishReadState();
         _condition.notify_all();
     }
 
     float MetalSimulationWorker::getTps() const
     {
-        std::lock_guard lock(_mutex);
-        return _tps;
+        return readState()->tps;
     }
 
     uint64_t MetalSimulationWorker::getCurrentTimestep() const
     {
-        std::lock_guard lock(_mutex);
-        requireSimulation();
-        return _physics->getTimestep();
+        return readSimulationState()->timestep;
     }
 
     void MetalSimulationWorker::setCurrentTimestep(uint64_t value)
@@ -760,13 +820,12 @@ namespace AlienMetal
         _historyService.resetTime(_history, value);
         _physics->setTimestep(value);
         _geometryDirty = true;
+        publishReadState();
     }
 
     SimulationParameters MetalSimulationWorker::getSimulationParameters() const
     {
-        std::lock_guard lock(_mutex);
-        requireSimulation();
-        return currentParameters();
+        return readSimulationState()->parameters;
     }
 
     void MetalSimulationWorker::setSimulationParameters(SimulationParameters const& parameters, SimulationParametersUpdateConfig const& updateConfig)
@@ -784,6 +843,7 @@ namespace AlienMetal
         _physics->updateSettings(makeSettings(settings, _physics->getTimestep()));
         _settingsForSimulation = settings;
         _geometryDirty = true;
+        publishReadState();
     }
 
     void MetalSimulationWorker::setDebugMode(bool value)
@@ -899,10 +959,12 @@ namespace AlienMetal
             {
                 _exception = std::current_exception();
                 _running = false;
+                publishReadState();
                 continue;
             }
             auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             _tps = seconds > 0 ? static_cast<float>(1.0 / seconds) : 0;
+            publishReadState();
             if (_tpsRestriction > 0)
             {
                 auto restriction = _tpsRestriction;
@@ -920,10 +982,10 @@ namespace AlienMetal
 
     void MetalSimulationWorker::checkAndThrowException() const
     {
-        std::lock_guard lock(_mutex);
-        if (_exception)
+        auto exception = readState()->exception;
+        if (exception)
         {
-            std::rethrow_exception(_exception);
+            std::rethrow_exception(exception);
         }
     }
 
@@ -932,6 +994,7 @@ namespace AlienMetal
         std::lock_guard lock(_mutex);
         requireSimulation();
         _running = true;
+        publishReadState();
         _condition.notify_all();
     }
 
@@ -939,13 +1002,13 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         _running = false;
+        publishReadState();
         _condition.notify_all();
     }
 
     bool MetalSimulationWorker::isSimulationRunning() const
     {
-        std::lock_guard lock(_mutex);
-        return _running;
+        return readState()->running;
     }
 
     ContentDesc MetalSimulationWorker::getPreviewData()

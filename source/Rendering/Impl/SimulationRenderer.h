@@ -7,6 +7,7 @@
 #include <Base/Singleton.h>
 
 #include <Data/Definitions.h>
+#include <Engine/Interface/AsyncGeometryTransfer.h>
 
 #include <Rendering/Interface/PictureData.h>
 #include <Rendering/Interface/RenderView.h>
@@ -44,7 +45,7 @@ private:
     PictureData renderPictureInternal(RenderView const& view);
 
     // The layout of the ray tracing is calculated first, since the engine collects the objects for the shadow grid while extracting them
-    void updateGeometry(RenderView const& view);
+    void updateGeometry(RenderView const& view, bool allowAsynchronous = false);
 
     bool isRayTracingActive(SimulationParameters const& parameters) const;
 
@@ -60,6 +61,8 @@ private:
     };
 
     VulkanGeometryBuffers _geometryBuffers;
+    AsyncGeometryTransfer _geometryTransfer;
+    int _geometrySessionId = -1;
     RenderGraph _rasterGraph;
     RenderGraph _rayTracingGraph;
     RayTracingResources _rayTracingResources;

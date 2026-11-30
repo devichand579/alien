@@ -52,6 +52,7 @@ namespace
 void SimulationRenderer::setup(ImFont* labelFont)
 {
     _geometryBuffers = _VulkanGeometryBuffers::create();
+    _geometrySessionId = -1;
     createRasterGraph(labelFont);
     if (VulkanContext::get().isRayTracingSupported()) {
         createRayTracingGraph(labelFont);
@@ -60,6 +61,7 @@ void SimulationRenderer::setup(ImFont* labelFont)
 
 void SimulationRenderer::shutdown()
 {
+    _geometryTransfer.finish();
     _rayTracingResources.reset();
     _rayTracingGraph.reset();
     _rasterGraph.reset();
@@ -69,7 +71,7 @@ void SimulationRenderer::shutdown()
 void SimulationRenderer::draw(RenderView const& view)
 {
     VulkanFrameRenderer::get().drawScene(
-        [this, view] { updateGeometry(view); },
+        [this, view] { updateGeometry(view, true); },
         [this, view](VkCommandBuffer commandBuffer) -> VulkanImage& {
             auto parameters = _SimulationFacade::get()->getSimulationParameters();
             return selectGraph(view, parameters, false)->execute(commandBuffer, view, parameters);
@@ -174,13 +176,56 @@ PictureData SimulationRenderer::renderPictureInternal(RenderView const& view)
     return result;
 }
 
-void SimulationRenderer::updateGeometry(RenderView const& view)
+void SimulationRenderer::updateGeometry(RenderView const& view, [[maybe_unused]] bool allowAsynchronous)
 {
     auto simulationFacade = _SimulationFacade::get();
     auto parameters = simulationFacade->getSimulationParameters();
     _rayTracingLayout = isRayTracingActive(parameters) ? RayTracingLayout::calc(view, parameters, simulationFacade->getWorldSize()) : RayTracingLayout();
-    simulationFacade->tryCopyBuffersFromCudaToRenderer(
-        _geometryBuffers, {.visibleWorldRect = view.visibleWorldRect, .shadowGrid = _rayTracingLayout.shadowGrid});
+    GeometryRequest request{.visibleWorldRect = view.visibleWorldRect, .shadowGrid = _rayTracingLayout.shadowGrid};
+#if defined(__APPLE__)
+    auto sessionId = simulationFacade->getSessionId();
+    if (_geometrySessionId != sessionId)
+    {
+        _geometryBuffers->updateNumObjects({});
+        _geometrySessionId = sessionId;
+    }
+    auto asynchronous = simulationFacade->isSimulationRunning() && !simulationFacade->isSyncSimulationWithRendering();
+    if (allowAsynchronous && (asynchronous || _geometryTransfer.isPending()))
+    {
+        if (auto result = _geometryTransfer.poll(); result && result->sessionId == sessionId)
+        {
+            if (result->exception)
+            {
+                std::rethrow_exception(result->exception);
+            }
+            auto const& buffers = result->buffers;
+            auto counts = buffers->getNumObjects();
+            _geometryBuffers->updateNumObjects(counts, buffers->getShadowGridLayout());
+            std::vector<uint8_t> data;
+            for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
+            {
+                auto size = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
+                if (size > 0)
+                {
+                    data.resize(size);
+                    buffers->download(type, data.data(), size);
+                    _geometryBuffers->upload(type, data.data(), size);
+                }
+            }
+        }
+        if (asynchronous)
+        {
+            _geometryTransfer.start(
+                sessionId,
+                request,
+                [simulationFacade](GeometryBuffers const& buffers, GeometryRequest const& request)
+                { simulationFacade->tryCopyBuffersFromCudaToRenderer(buffers, request); });
+        }
+        return;
+    }
+    _geometryTransfer.finish();
+#endif
+    simulationFacade->tryCopyBuffersFromCudaToRenderer(_geometryBuffers, request);
 }
 
 bool SimulationRenderer::isRayTracingActive(SimulationParameters const& parameters) const

@@ -1,6 +1,7 @@
 #include <chrono>
 #include <limits>
 #include <thread>
+#include <future>
 
 #include <gtest/gtest.h>
 
@@ -416,4 +417,90 @@ TEST(MetalSimulationWorkerTests, ImportedZeroObjectIdKeepsItsRemovalStream)
     ASSERT_EQ(1, result._objects.size());
     EXPECT_EQ(draws.at(0) > probability ? 0 : 1, result._objects.at(0)._id);
     EXPECT_EQ(1, result._energies.size());
+}
+
+TEST(MetalSimulationWorkerTests, emptyWorldsWithLayersSourcesOrEnergyCanAdvance)
+{
+    for (int variant = 0; variant < 3; ++variant)
+    {
+        SCOPED_TRACE(variant);
+        auto config = parameters();
+        config.numLayers = variant == 0 ? 1 : 0;
+        config.layerPosition.layerValues[0] = {20, 20};
+        config.layerVelocity.layerValues[0] = {0.25f, 0.5f};
+        config.numSources = variant == 1 ? 1 : 0;
+        config.sourcePosition.sourceValues[0] = {20, 20};
+        config.sourceVelocity.sourceValues[0] = {0.5f, 0.25f};
+        _SimulationFacadeImpl facade;
+        facade.newSimulation(0, {64, 64}, config);
+        if (variant == 2)
+        {
+            facade.setSimulationData(ContentDesc().energies({EnergyDesc().id(1).pos({20, 20}).energy(10)}));
+        }
+        facade.calcTimesteps(2);
+        EXPECT_EQ(2, facade.getCurrentTimestep());
+        auto content = facade.getSimulationData();
+        EXPECT_TRUE(content._objects.empty());
+        EXPECT_EQ(variant == 2 ? 1 : 0, content._energies.size());
+        auto current = facade.getSimulationParameters();
+        auto delta = 2 * config.timestepSize.value;
+        if (variant == 0)
+        {
+            EXPECT_FLOAT_EQ(20 + 0.25f * delta, current.layerPosition.layerValues[0].x);
+            EXPECT_FLOAT_EQ(20 + 0.5f * delta, current.layerPosition.layerValues[0].y);
+        }
+        if (variant == 1)
+        {
+            EXPECT_FLOAT_EQ(20 + 0.5f * delta, current.sourcePosition.sourceValues[0].x);
+            EXPECT_FLOAT_EQ(20 + 0.25f * delta, current.sourcePosition.sourceValues[0].y);
+        }
+    }
+}
+
+TEST(MetalSimulationWorkerTests, emptyWorldCanRunAndPauseInTheBackground)
+{
+    auto config = parameters();
+    config.numLayers = 1;
+    config.layerPosition.layerValues[0] = {20, 20};
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, config);
+    facade.setTpsRestriction(30);
+    facade.runSimulation();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (facade.getCurrentTimestep() == 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    facade.pauseSimulation();
+    auto stoppedAt = facade.getCurrentTimestep();
+    EXPECT_GT(stoppedAt, 0);
+    EXPECT_FALSE(facade.isSimulationRunning());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(stoppedAt, facade.getCurrentTimestep());
+    EXPECT_TRUE(facade.getSimulationData()._objects.empty());
+}
+
+TEST(MetalSimulationWorkerTests, statusReadsObserveCompletedStepsWithoutWaitingForTheBatch)
+{
+    auto config = parameters();
+    config.numLayers = 1;
+    config.layerPosition.layerValues[0] = {20, 20};
+    config.layerVelocity.layerValues[0] = {0.25f, 0.5f};
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, config);
+    auto batch = std::async(std::launch::async, [&] { facade.calcTimesteps(32); });
+    bool observedIntermediateStep = false;
+    while (batch.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+    {
+        auto timestep = facade.getCurrentTimestep();
+        observedIntermediateStep |= timestep > 0 && timestep < 32;
+        EXPECT_NO_THROW(facade.checkAndThrowException());
+        EXPECT_EQ(1, facade.getSimulationParameters().numLayers);
+        EXPECT_EQ(0, facade.getStatisticsEntry().objectStatistics.numCellObjects);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    batch.get();
+    EXPECT_TRUE(observedIntermediateStep);
+    EXPECT_EQ(32, facade.getCurrentTimestep());
+    EXPECT_NEAR(20 + 32 * config.timestepSize.value * 0.25f, facade.getSimulationParameters().layerPosition.layerValues[0].x, 1e-4);
 }

@@ -4589,7 +4589,7 @@ namespace AlienMetal
 
         id<MTLCommandBuffer> encodeCellFunctions(id<MTLCommandBuffer> commands)
         {
-            if (!forceCellFunctionExecution && timestep % CELL_FUNCTION_INTERVAL != 0)
+            if (parameters.particleCount == 0 || (!forceCellFunctionExecution && timestep % CELL_FUNCTION_INTERVAL != 0))
             {
                 return commands;
             }

@@ -1,9 +1,12 @@
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include <Engine/Interface/AsyncGeometryTransfer.h>
 #include <Engine/Interface/GeometryBuffers.h>
 #include <Engine/Impl/SimulationFacadeImpl.h>
 
@@ -97,4 +100,45 @@ TEST(MetalGeometryCacheTests, PausedFramesReuseGeometryAndChangesRemainVisible)
     render();
     EXPECT_TRUE(buffers->getCellData().empty());
     EXPECT_THROW(facade.tryCopyBuffersFromCudaToRenderer({}, request), std::invalid_argument);
+}
+
+TEST(MetalGeometryCacheTests, BackgroundGeometryUsesTheProductionWorkerAndResetsAcrossSessions)
+{
+    auto facade = std::make_shared<_SimulationFacadeImpl>();
+    SimulationParameters parameters;
+    parameters.friction.baseValue = 0;
+    facade->newSimulation(0, {64, 64}, parameters);
+    facade->setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).type(SolidDesc())}));
+    facade->setTpsRestriction(15);
+    facade->runSimulation();
+    AsyncGeometryTransfer transfer;
+    auto copy = [facade](GeometryBuffers const& buffers, GeometryRequest const& request) { facade->tryCopyBuffersFromCudaToRenderer(buffers, request); };
+    auto collect = [&]
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (auto result = transfer.poll())
+            {
+                return *result;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        throw std::runtime_error("The background geometry transfer did not finish");
+    };
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {64, 64}}};
+    transfer.start(facade->getSessionId(), request, copy);
+    auto first = collect();
+    facade->pauseSimulation();
+    ASSERT_FALSE(first.exception);
+    ASSERT_EQ(1, first.buffers->getCellData().size());
+    EXPECT_FLOAT_EQ(20, first.buffers->getCellData().at(0).pos[0]);
+    facade->closeSimulation();
+    facade->newSimulation(0, {64, 64}, parameters);
+    transfer.start(facade->getSessionId(), request, copy);
+    auto nextSession = collect();
+    ASSERT_FALSE(nextSession.exception);
+    EXPECT_NE(first.sessionId, nextSession.sessionId);
+    EXPECT_NE(first.buffers, nextSession.buffers);
+    EXPECT_TRUE(nextSession.buffers->getCellData().empty());
 }

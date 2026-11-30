@@ -1,5 +1,6 @@
 target_sources(EngineInterfaceTests
 PUBLIC
+    AsyncGeometryTransferTests.cpp
     GeometryBuffersTests.cpp
     StatisticsHistoryServiceTests.cpp
     SimulationParameterChangesTests.cpp

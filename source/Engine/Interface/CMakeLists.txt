@@ -1,5 +1,7 @@
 
 add_library(EngineInterface
+    AsyncGeometryTransfer.cpp
+    AsyncGeometryTransfer.h
     ArraySizesForGpuEntities.h
     ArraySizesForTOs.h
     Definitions.h

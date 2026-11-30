@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #include <span>
 
@@ -23,6 +25,7 @@
 #include <Rendering/Impl/Shader.h>
 #include <Rendering/Impl/SimulationRenderer.h>
 #include <Rendering/Impl/VulkanContext.h>
+#include <Rendering/Impl/VulkanFrameRenderer.h>
 
 namespace
 {
@@ -460,6 +463,65 @@ void main()
             save("metal-scene-after.png", second);
             save("metal-scene-detail.png", detail);
         }
+    }
+
+    TEST_F(GeometryRenderingTests, RunningFramesConsumeBackgroundGeometryAndDiscardPreviousSessions)
+    {
+        auto facade = std::make_shared<_SimulationFacadeImpl>();
+        _SimulationFacadeImpl::set(facade);
+        ExitScopeGuard closeSimulation(
+            [&]
+            {
+                facade->closeSimulation();
+                _SimulationFacadeImpl::set(nullptr);
+            });
+        SimulationParameters parameters;
+        parameters.friction.baseValue = 0;
+        facade->newSimulation(0, {64, 64}, parameters);
+        auto imguiContext = ImGui::CreateContext();
+        ExitScopeGuard destroyContext([&] { ImGui::DestroyContext(imguiContext); });
+        auto font = ImGui::GetIO().Fonts->AddFontDefault();
+        unsigned char* pixels = nullptr;
+        int width = 0;
+        int height = 0;
+        ImGui::GetIO().Fonts->GetTexDataAsAlpha8(&pixels, &width, &height);
+        auto& renderer = SimulationRenderer::get();
+        renderer.setup(font);
+        ExitScopeGuard shutdownRenderer([&] { renderer.shutdown(); });
+        RenderView view{.viewSize = {SIZE, SIZE}, .zoomFactor = 8, .visibleWorldRect = {{0, 0}, {32, 32}}};
+        auto background = renderer.renderPicture(view);
+        facade->setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({16, 16}).type(SolidDesc())}));
+        facade->setTpsRestriction(15);
+        facade->runSimulation();
+        auto& frames = VulkanFrameRenderer::get();
+        frames.setup(window);
+        ExitScopeGuard shutdownFrames([&] { frames.shutdown(); });
+        bool observedObject = false;
+        for (int i = 0; i < 12; ++i)
+        {
+            glfwPollEvents();
+            frames.captureScene(0);
+            renderer.draw(view);
+            frames.render(nullptr);
+            if (auto picture = frames.fetchCapturedScene())
+            {
+                observedObject |= picture->pixels != background.pixels;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        facade->pauseSimulation();
+        EXPECT_TRUE(observedObject);
+        facade->closeSimulation();
+        facade->newSimulation(0, {64, 64}, parameters);
+        for (int i = 0; i < 3; ++i)
+        {
+            frames.captureScene(0);
+            renderer.draw(view);
+            frames.render(nullptr);
+        }
+        auto cleared = frames.fetchCapturedScene();
+        ASSERT_TRUE(cleared);
+        EXPECT_EQ(background.pixels, cleared->pixels);
     }
 
     TEST(GeometryShaderExpansionTests, RejectsUnsupportedGeometryRatherThanDroppingIt)
