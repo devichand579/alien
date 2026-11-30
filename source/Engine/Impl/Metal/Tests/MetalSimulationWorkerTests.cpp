@@ -68,6 +68,34 @@ namespace
     }
 }
 
+TEST(MetalSimulationWorkerTests, ownedSceneUpdatesReuseStorageAndKeepLvalueInputsAtomic)
+{
+    using namespace AlienMetal;
+    MetalPhysics physics(MetalPhysicsSettingsConverter::convert({128, 128}, parameters()));
+    auto content = scene();
+    upload(physics, content);
+    physics.step();
+    auto view = physics.getSceneView();
+    auto energyIds = physics.getEnergyIds();
+    auto before = content;
+    auto expected = MetalSceneConverter::updateOwnedScene(content, view, energyIds);
+    EXPECT_EQ(before, content);
+    auto objectStorage = content._objects.data();
+    auto creatureStorage = content._creatures.data();
+    auto genomeStorage = content._genomes.data();
+    auto updated = MetalSceneConverter::updateOwnedScene(std::move(content), view, energyIds);
+    EXPECT_EQ(expected, updated);
+    EXPECT_EQ(objectStorage, updated._objects.data());
+    EXPECT_EQ(creatureStorage, updated._creatures.data());
+    EXPECT_EQ(genomeStorage, updated._genomes.data());
+    auto energies = physics.getObjectEnergies();
+    energies.back().usableEnergy = -1;
+    view.objectEnergies = energies;
+    before = updated;
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(updated, view, energyIds), std::invalid_argument);
+    EXPECT_EQ(before, updated);
+}
+
 TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterStepping)
 {
     using namespace AlienMetal;

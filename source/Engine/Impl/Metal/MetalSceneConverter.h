@@ -7,6 +7,7 @@
 #include <Data/Descs.h>
 
 #include "MetalTypes.h"
+#include "MetalSceneView.h"
 
 namespace AlienMetal
 {
@@ -42,6 +43,12 @@ namespace AlienMetal
     public:
         static SceneBuffers toBuffers(ContentDesc const& description);
         static ContentDesc getLiveScene(ContentDesc const& description);
+        // Passing an rvalue transfers storage; callers must discard that source if conversion fails.
+        static ContentDesc updateOwnedScene(
+            ContentDesc description,
+            SceneView const& view,
+            std::span<std::uint64_t const> energyIds,
+            bool allowObjectRemoval = false);
         static void updateScene(
             ContentDesc& description,
             std::span<Particle const> particles,

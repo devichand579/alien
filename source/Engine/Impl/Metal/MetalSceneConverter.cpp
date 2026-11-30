@@ -462,12 +462,52 @@ namespace AlienMetal
         std::span<GenomeGeneData const> genomeGenes,
         std::span<SignalEntryData const> genomeEntries)
     {
-        auto updated = description;
+        SceneView view{
+            .particles = particles,
+            .connections = connections,
+            .properties = properties,
+            .objectEnergies = objectEnergies,
+            .energies = energies,
+            .cellStates = cellStates,
+            .creatureStates = creatureStates,
+            .neuralStates = neuralStates,
+            .signalCells = signalCells,
+            .signalEntries = signalEntries,
+            .sensorCells = sensorCells,
+            .muscleCells = muscleCells,
+            .genomeStates = genomeStates,
+            .genomeNodes = genomeNodes,
+            .neuralNetworks = neuralNetworks,
+            .genomeGenes = genomeGenes,
+            .genomeEntries = genomeEntries};
+        description = updateOwnedScene(description, view, energyIds, allowObjectRemoval);
+    }
+
+    ContentDesc
+    MetalSceneConverter::updateOwnedScene(ContentDesc updated, SceneView const& view, std::span<std::uint64_t const> energyIds, bool allowObjectRemoval)
+    {
+        auto particles = view.particles;
+        auto connections = view.connections;
+        auto properties = view.properties;
+        auto objectEnergies = view.objectEnergies;
+        auto energies = view.energies;
+        auto cellStates = view.cellStates;
+        auto creatureStates = view.creatureStates;
+        auto neuralStates = view.neuralStates;
+        auto signalCells = view.signalCells;
+        auto signalEntries = view.signalEntries;
+        auto sensorCells = view.sensorCells;
+        auto muscleCells = view.muscleCells;
+        auto genomeStates = view.genomeStates;
+        auto genomeNodes = view.genomeNodes;
+        auto neuralNetworks = view.neuralNetworks;
+        auto genomeGenes = view.genomeGenes;
+        auto genomeEntries = view.genomeEntries;
         if (!genomeStates.empty())
         {
             std::unordered_set<uint64_t> existingGenomes;
-            existingGenomes.reserve(description._genomes.size());
-            for (auto const& genome : description._genomes)
+            existingGenomes.reserve(updated._genomes.size());
+            for (auto const& genome : updated._genomes)
             {
                 existingGenomes.insert(genome._id);
             }
@@ -510,9 +550,9 @@ namespace AlienMetal
         {
             throw std::invalid_argument("Metal scene planes must contain the same number of objects");
         }
-        auto indices = indexObjects(description);
+        auto indices = indexObjects(updated);
         std::unordered_set<std::uint64_t> originalObjectIds;
-        originalObjectIds.reserve(description._objects.size());
+        originalObjectIds.reserve(updated._objects.size());
         for (auto const& [id, index] : indices)
         {
             originalObjectIds.insert(id);
@@ -529,8 +569,8 @@ namespace AlienMetal
         std::unordered_set<std::uint64_t> readbackIds;
         readbackIds.reserve(particles.size());
         std::unordered_set<std::uint64_t> originalEnergyIds;
-        originalEnergyIds.reserve(description._energies.size());
-        for (auto const& energy : description._energies)
+        originalEnergyIds.reserve(updated._energies.size());
+        for (auto const& energy : updated._energies)
         {
             originalEnergyIds.insert(energy._id);
         }
@@ -977,7 +1017,7 @@ namespace AlienMetal
                 }
             }
         }
-        description = std::move(updated);
+        return updated;
     }
 
     void MetalSceneConverter::updateEnergies(

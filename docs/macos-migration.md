@@ -3958,9 +3958,10 @@ The per-object planes account for 792 bytes per object per refresh, excluding
 connections, energy particles, and genome tables. Removing these temporary raw
 copies avoids about 227 MiB of allocation/copy volume for 300,000 objects. This
 is a calculation from the buffer layouts, not a measured reduction in process
-peak memory or a large-scene throughput result. Host descriptor conversion still
-copies the description to retain failure atomicity. Energy IDs still require
-gathering from interleaved metadata.
+peak memory or a large-scene throughput result. Standalone host descriptor
+conversion copies the description to retain failure atomicity; the worker's
+stepping paths now transfer their owned storage as described below. Energy IDs
+still require gathering from interleaved metadata.
 
 The full-scene converter also shares its validated destination indices with
 position/connection and object-energy updates, avoiding two additional object-ID
@@ -3986,6 +3987,48 @@ The workload can be reproduced with `MetalCliFixture write-readback-workload`
 followed by an output filename. Comparison artifacts are under
 `build-agent-tools/local-stability/readback/`. Focused readback regression reports
 and the desktop build log use the `readback-` prefix in the parent directory.
+
+## Host descriptor storage reuse
+
+Production stepping and preview refresh now transfer ownership of their host
+description through the converter rather than duplicating it every step.
+Object, creature, and genome vector storage is retained when the topology does
+not change. All conversions still perform their existing validation.
+
+The standalone `updateScene` entry point continues to copy the input and only
+commit after successful validation. The new `updateOwnedScene` entry point takes
+its description by value: lvalue callers retain their source on failure, while
+callers moving storage must discard the moved source after a failure. Worker
+stepping and preview refresh already latch exceptions and reject access to the
+failed state. Their ownership transfers occur under the simulation mutex. Scene
+replacement validates a separate candidate before installing it.
+
+Regression checks verify storage reuse, lvalue failure atomicity, and unchanged
+converted content. Controlled CLI comparisons against `a34faef59` used 260
+objects for eight steps and 2,052 objects for 16 steps. Three alternating
+baseline/current pairs for each workload produced matching saved scene data,
+parameters, and timesteps. Peak memory footprint remained below 0.3 GiB with
+zero swaps. The timings did not establish an end-to-end speedup.
+
+A CPU-only comparison, after warmup and with alternating measurement order,
+converted 2,052 objects 64 times per measurement. Copying took
+16,533/14,934/14,517 microseconds and transferring ownership took
+15,430/14,745/13,984 microseconds. This is a small isolated conversion improvement,
+not evidence of sustained large-scene speed. The benchmark reported zero swaps
+and a peak memory footprint below 20 MiB.
+
+The final regression run passed 117 native checks plus CLI load/step/save/resume
+integration. Test processes reported zero swaps and peak footprints below
+0.6 GiB. The desktop and CLI rebuilt with two build jobs, and the regular
+desktop app remained closed throughout.
+
+`MetalCliFixture write-readback-workload <file> [additional-objects]` accepts at
+most 4,096 additional objects. `MetalCliFixture benchmark-readback <file>
+[iterations]` runs CPU conversion only and limits the workload to 4,100 total
+objects and 128 iterations. Reports and comparisons are under
+`build-agent-tools/local-stability/ownership/`; focused regression reports use
+the `ownership-` prefix in the parent directory. Large-scene performance and
+remaining UI control waits are not yet verified by these checks.
 
 ## Imported object identity and random streams
 

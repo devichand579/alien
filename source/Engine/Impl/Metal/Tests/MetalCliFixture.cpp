@@ -1,10 +1,13 @@
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <Persister/Interface/SerializerService.h>
+#include <Engine/Impl/Metal/MetalSceneConverter.h>
 
 namespace
 {
@@ -62,6 +65,57 @@ namespace
         return result;
     }
 
+    void benchmarkReadback(SimulationDesc const& input, int iterations)
+    {
+        using namespace AlienMetal;
+        require(iterations > 0 && iterations <= 128, "Readback benchmarks require between 1 and 128 iterations");
+        require(input._mainData._objects.size() <= 4100, "Readback benchmarks are limited to 4100 objects");
+        auto buffers = MetalSceneConverter::toBuffers(input._mainData);
+        SceneView view{
+            .particles = buffers.particles,
+            .connections = buffers.connections,
+            .properties = buffers.properties,
+            .objectEnergies = buffers.objectEnergies,
+            .energies = buffers.energies,
+            .cellStates = buffers.cellStates,
+            .creatureStates = buffers.creatureStates,
+            .neuralStates = buffers.neuralStates,
+            .signalCells = buffers.signalCells,
+            .signalEntries = buffers.signalEntries,
+            .sensorCells = buffers.sensorCells,
+            .muscleCells = buffers.muscleCells,
+            .genomeStates = buffers.genomeStates,
+            .genomeNodes = buffers.genomeNodes,
+            .neuralNetworks = buffers.neuralNetworks,
+            .genomeGenes = buffers.genomeGenes,
+            .genomeEntries = buffers.genomeEntries};
+        auto normalized = MetalSceneConverter::updateOwnedScene(input._mainData, view, buffers.energyIds, true);
+        auto measure = [&](bool transferOwnership)
+        {
+            auto current = normalized;
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < iterations; ++i)
+            {
+                current = transferOwnership ? MetalSceneConverter::updateOwnedScene(std::move(current), view, buffers.energyIds, true)
+                                            : MetalSceneConverter::updateOwnedScene(current, view, buffers.energyIds, true);
+            }
+            auto microseconds = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+            require(current == normalized, "Readback benchmark changed the source state");
+            return microseconds;
+        };
+        measure(false);
+        measure(true);
+        for (int i = 0; i < 3; ++i)
+        {
+            auto firstTime = measure(i % 2 != 0);
+            auto secondTime = measure(i % 2 == 0);
+            auto copyTime = i % 2 == 0 ? firstTime : secondTime;
+            auto ownedTime = i % 2 == 0 ? secondTime : firstTime;
+            std::cout << "Readback " << input._mainData._objects.size() << " objects x " << iterations << ": copy_us=" << copyTime << " owned_us=" << ownedTime
+                      << '\n';
+        }
+    }
+
     void verify(SimulationDesc const& input, SimulationDesc const& output, uint64_t steps)
     {
         require(output._timestep == input._timestep + steps, "Incorrect output timestep");
@@ -94,23 +148,33 @@ int main(int argc, char** argv)
 {
     try
     {
-        require(argc >= 3, "Expected write/verify/compare and file arguments");
+        require(argc >= 3, "Expected a fixture command and file arguments");
         auto mode = std::string(argv[1]);
-        if ((mode == "write" || mode == "write-readback-workload") && argc == 3)
+        if ((mode == "write" && argc == 3) || (mode == "write-readback-workload" && (argc == 3 || argc == 4)))
         {
             auto input = fixture();
             if (mode == "write-readback-workload")
             {
-                for (int y = 0; y < 8; ++y)
+                auto count = argc == 4 ? std::stoul(argv[3]) : 256ul;
+                require(count > 0 && count <= 4096, "Readback workloads require between 1 and 4096 additional objects");
+                auto columns = count <= 256 ? 32ul : 64ul;
+                if (count > 256)
                 {
-                    for (int x = 0; x < 32; ++x)
-                    {
-                        input._mainData._objects.push_back(ObjectDesc().pos({2.0f + 4 * x, 92.0f + 4 * y}).vel({0.1f, 0}).type(SolidDesc().energy(10)));
-                    }
+                    input._worldSize = {256, 384};
+                }
+                for (unsigned long i = 0; i < count; ++i)
+                {
+                    auto x = static_cast<float>(i % columns);
+                    auto y = static_cast<float>(i / columns);
+                    input._mainData._objects.push_back(ObjectDesc().pos({2.0f + 4 * x, 92.0f + 4 * y}).vel({0.1f, 0}).type(SolidDesc().energy(10)));
                 }
                 input._mainData.assignNewEntityIds();
             }
             require(SerializerService::get().serializeSimulationToFiles(argv[2], input), "Could not save CLI input fixture");
+        }
+        else if (mode == "benchmark-readback" && (argc == 3 || argc == 4))
+        {
+            benchmarkReadback(load(argv[2]), argc == 4 ? std::stoi(argv[3]) : 32);
         }
         else if (mode == "verify" && argc == 5)
         {

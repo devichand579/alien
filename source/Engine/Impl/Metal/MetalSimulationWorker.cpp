@@ -229,30 +229,10 @@ namespace AlienMetal
             physics.setEnergyParticles(buffers.energies, buffers.energyIds, buffers.nextEntityId);
         }
 
-        static void updateScene(MetalPhysics const& physics, ContentDesc& description)
+        static ContentDesc readScene(MetalPhysics const& physics, ContentDesc description)
         {
             auto view = physics.getSceneView();
-            MetalSceneConverter::updateScene(
-                description,
-                view.particles,
-                view.connections,
-                view.properties,
-                view.objectEnergies,
-                view.energies,
-                physics.getEnergyIds(),
-                view.cellStates,
-                view.creatureStates,
-                view.neuralStates,
-                view.signalCells,
-                view.signalEntries,
-                view.sensorCells,
-                view.muscleCells,
-                true,
-                view.genomeStates,
-                view.genomeNodes,
-                view.neuralNetworks,
-                view.genomeGenes,
-                view.genomeEntries);
+            return MetalSceneConverter::updateOwnedScene(std::move(description), view, physics.getEnergyIds(), true);
         }
 
         void preparePreview(bool detail, bool force)
@@ -298,7 +278,7 @@ namespace AlienMetal
         {
             try
             {
-                updateScene(*_previewPhysics, _previewDescription);
+                _previewDescription = readScene(*_previewPhysics, std::move(_previewDescription));
             }
             catch (...)
             {
@@ -353,13 +333,13 @@ namespace AlienMetal
             settings.simulationParameters = currentParameters();
             auto physics = std::make_unique<MetalPhysics>(makeSettings(settings, _physics->getTimestep()));
             uploadScene(*physics, buffers);
-            auto description = content;
+            auto description = readScene(*physics, content);
             auto totals = eventTotals();
             _physics = std::move(physics);
             _description = std::move(description);
             _eventOffsets = std::move(totals);
             _settingsForSimulation = settings;
-            refreshScene();
+            updateHostServices();
             _geometryExtractor.reset(_description);
             _selection.clear();
             publishReadState();
@@ -367,8 +347,13 @@ namespace AlienMetal
 
         void refreshScene()
         {
+            _description = readScene(*_physics, std::move(_description));
+            updateHostServices();
+        }
+
+        void updateHostServices()
+        {
             _geometryDirty = true;
-            updateScene(*_physics, _description);
             _geometryExtractor.updateScene(_description);
             _selection.retainLiveEntities(_description);
             _statistics = MetalStatisticsCollector::collect(_description, eventTotals());
@@ -1043,7 +1028,7 @@ namespace AlienMetal
         auto buffers = MetalSceneConverter::toBuffers(content);
         auto physics = std::make_unique<MetalPhysics>(makePreviewSettings(_previewTimestep, _previewDetailed, false));
         uploadScene(*physics, buffers);
-        updateScene(*physics, content);
+        content = readScene(*physics, std::move(content));
         _previewPhysics = std::move(physics);
         _previewDescription = std::move(content);
         _previewException = {};
