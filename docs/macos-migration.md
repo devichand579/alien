@@ -4279,6 +4279,96 @@ Reports and compatibility artifacts are under
 memory; sustained large-scene throughput, interactive smoothness, and active
 mutation compatibility remain open requirements.
 
+## Larger public scenes and longer GPU runs
+
+On December 1, 2026, the production Metal CLI at `69d1a0a35` was tested on an
+Apple M5 Pro with 24 GiB unified memory against three public Hanging Garden
+snapshots. The public catalog was queried without credentials or an active-user
+count request. Original simulation parameters and genomes were retained.
+
+The catalog's particle total includes energy particles. Decoded input contents
+were:
+
+| Resource | Snapshot | Main objects | Energy particles | Biological cells | World |
+| --- | --- | ---: | ---: | ---: | --- |
+| 137 | Hanging Garden/Snapshot2 | 256,763 | 4,733 | 99,213 | 5,000 x 1,500 |
+| 138 | Hanging Garden/Snapshot3 | 410,350 | 6,802 | 210,777 | 5,000 x 1,500 |
+| 139 | Hanging Garden/Snapshot4 | 806,537 | 14,201 | 407,391 | 10,000 x 1,500 |
+
+These are evolved scenes containing solids, fluids, connected cells, creatures,
+and genomes. Object counts alone do not describe their computational or memory
+cost. Import conversion and file inspection were preparation checks; simulation
+timings below use the actual Apple GPU, with no CPU simulation fallback.
+
+Each run started from its original snapshot. Successful runs include loading,
+the requested number of steps, and saving. Simulation TPS excludes loading and
+saving. Footprint is the maximum sampled process footprint across the whole run,
+including shared Metal allocations; Metal allocation sizes must not be added to
+it as if they were separate VRAM.
+
+| Resource | Requested steps | Completed steps | Peak process GiB | Simulation TPS | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 137 | 8 | 8 | 2.71 | 5.8 | Saved |
+| 138 | 8 | 8 | 4.04 | 3.4 | Saved |
+| 138 | 16 | 16 | 4.04 | 3.2 | Saved |
+| 138 | 32 | 32 | 4.05 | 3.5 | Saved |
+| 138 | 64 | 64 | 4.08 | 3.5 | Saved |
+| 138 | 128 | 93 | 3.90 | — | Unsupported mutation on step 94; no save |
+| 139 | 4 | 4 | 6.49 | 1.6 | Saved |
+| 139 | 8 | 4 | 5.55 | — | Unsupported mutation on step 5; no save |
+
+The 64-step resource-138 checkpoint reloaded at timestep 78,210,517 with 410,396
+main objects. The four-step resource-139 checkpoint reloaded at timestep
+23,786,730 with 806,510 main objects. Both reload inspections completed with
+normal memory pressure.
+
+All sampled memory-pressure levels were normal. The monitor sampled process
+footprint and system pressure about every 50 ms, terminating only its owned
+disposable child on warning pressure, a process budget, or a run deadline.
+Process budgets increased sequentially from 4 to 6 to 8 GiB; deadlines were
+45-90 seconds. System swap usage was 1,124 MiB before and after the GPU series.
+The later checkpoint inspection monitor also sampled swap and would stop on
+more than 256 MiB growth. These sampled limits cannot guarantee that every
+transient allocation is captured or that the same size fits with other apps open.
+
+For the 128-step attempt, median footprint after completed steps 17-32 was about
+3,451 MiB, compared with 3,452 MiB over steps 81-93. Metal allocations settled
+near 2.16 GiB after an early capacity increase. This is evidence of a plateau
+over this interval, not a long-duration leak test. The failed attempt excludes
+the save peak and must not be read as using less memory than a successful run.
+No 256-step run was started after the mutation failure, and unsupported
+operators were not disabled or skipped.
+
+The successful 64-step run spent about 73% of worker time in scene readback and
+host services; median GPU work was 22.1 ms and median readback was 209.5 ms.
+For the 806,537-object four-step run, that share was about 83%, with medians of
+58.3 ms GPU work and 495.1 ms readback. Construction can also cause substantially
+slower individual GPU steps. Simply allocating more RAM does not remove these
+costs. Priorities supported by these observations are:
+
+- Implement the missing active mutation operators to enable longer unmodified
+  evolved-scene runs, then repeat the gradual duration ladder.
+- Reduce or batch full host-scene refreshes while preserving step semantics,
+  statistics, rendering, inspection, and pause responsiveness.
+- Profile biological state and temporary construction planes, especially arrays
+  sized for all objects in mixed fluid/cell scenes, before changing their layout.
+- Measure GUI snapshots and save buffers separately from steady simulation.
+
+The [official ALIEN examples](https://www.alien-project.org/) include Hanging
+Garden and describe neural networks in each cell. As another scale reference,
+[Taichi Elements](https://github.com/taichi-dev/taichi_elements) demonstrates
+sparse grids and a billion-particle simulation on an 80 GB GPU using compact
+particle data. Its continuum particles have different state and physics from
+ALIEN cells, so its counts and bytes per particle are not a Mac capacity estimate.
+ALIEN's Metal neural weights are already stored as signed 8-bit values; that
+particular compression is already present.
+
+Raw catalog metadata, input hashes, guarded-run logs, per-sample resource data,
+saved checkpoints, and `verified-summary.json` are in the ignored directory
+`build-agent-tools/local-stability/larger-scenes/`. These are CLI capacity and
+short-duration scaling checks, not proof of smooth large-scene GUI rendering,
+backend equivalence, or completed Metal migration.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
