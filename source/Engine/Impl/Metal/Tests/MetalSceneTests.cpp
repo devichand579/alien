@@ -13,6 +13,43 @@
 
 using namespace AlienMetal;
 
+TEST(MetalSceneTests, metaMutationSettingsPreserveEverySigmaAndItsOperator)
+{
+    SimulationParameters parameters;
+    std::array fields{
+        &parameters.neuronsMetaMutationsSigma.value,
+        &parameters.connectionsMetaMutationsSigma.value,
+        &parameters.cellTypePropertiesMetaMutationsSigma.value,
+        &parameters.geometryMetaMutationsSigma.value,
+        &parameters.cellTypeModeMetaMutationsSigma.value,
+        &parameters.cellTypeMetaMutationsSigma.value,
+        &parameters.customizationMetaMutationsSigma.value,
+        &parameters.voidMetaMutationsSigma.value,
+        &parameters.extendGeneMetaMutationsSigma.value,
+        &parameters.addNodeMetaMutationsSigma.value,
+        &parameters.trimGeneMetaMutationsSigma.value,
+        &parameters.deleteNodeMetaMutationsSigma.value,
+        &parameters.copyNodeSectionMetaMutationsSigma.value,
+        &parameters.moveNodeSectionMetaMutationsSigma.value,
+        &parameters.rollOutGeneMetaMutationsSigma.value,
+        &parameters.compactGeneMetaMutationsSigma.value,
+        &parameters.addGeneMetaMutationsSigma.value,
+        &parameters.duplicateGeneMetaMutationsSigma.value,
+        &parameters.deleteGeneMetaMutationsSigma.value,
+        &parameters.swapGeneMetaMutationsSigma.value,
+        &parameters.constructorMetaMutationsSigma.value};
+    ASSERT_EQ(META_MUTATION_COUNT, fields.size());
+    for (UInt i = 0; i < fields.size(); ++i)
+    {
+        *fields.at(i) = float(i + 1) * 0.01f;
+    }
+    auto settings = MetalPhysicsSettingsConverter::convert({128, 128}, parameters);
+    for (UInt i = 0; i < fields.size(); ++i)
+    {
+        EXPECT_FLOAT_EQ(*fields.at(i), settings.genomeMetaMutationSigmas.at(i));
+    }
+}
+
 namespace
 {
     ContentDesc createScene()

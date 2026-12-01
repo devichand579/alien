@@ -18,6 +18,83 @@ inline float genomeGaussian(thread RandomState& random)
     return sqrt(-2.0f * log(first)) * cos(6.2831853071795864769f * second);
 }
 
+inline void metaMutateGenomeRate(thread float& probability, float sigma, thread RandomState& random)
+{
+    if (sigma > 0)
+    {
+        probability = clamp(probability + genomeGaussian(random) * sigma, 0.0f, 1.0f);
+    }
+}
+
+inline uint genomeHasActiveMutations(thread const MutationRatesData& rates)
+{
+    for (uint i = 0; i < 2; ++i)
+    {
+        if (rates.neurons[i][0] > 0 || rates.connections[i][0] > 0 || rates.cellTypeProperties[i][0] > 0 || rates.geometry[i][0] > 0
+            || rates.constructors[i][0] > 0)
+        {
+            return 1;
+        }
+    }
+    for (uint i = 0; i < 12; ++i)
+    {
+        if (rates.structural[i] > 0)
+        {
+            return 1;
+        }
+    }
+    return rates.cellTypeMode > 0 || rates.cellType > 0 || rates.customization > 0 || rates.voidCell > 0;
+}
+
+kernel void previewGenomeMetaMutations(
+    device GenomeMutationJob* jobs [[buffer(0)]],
+    device const GenomeStateData* genomes [[buffer(1)]],
+    constant GenomeMetaMutationParameters& arguments [[buffer(2)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index >= arguments.count || genomes[jobs[index].genomeIndex].applyMetaMutations == 0)
+    {
+        return;
+    }
+    auto job = jobs[index];
+    auto rates = job.rates;
+    RandomState random{job.randomState, job.randomIncrement};
+    for (uint i = 0; i < 2; ++i)
+    {
+        metaMutateGenomeRate(rates.neurons[i][0], arguments.sigmas[META_NEURONS], random);
+    }
+    for (uint i = 0; i < 2; ++i)
+    {
+        metaMutateGenomeRate(rates.connections[i][0], arguments.sigmas[META_CONNECTIONS], random);
+    }
+    for (uint i = 0; i < 2; ++i)
+    {
+        metaMutateGenomeRate(rates.cellTypeProperties[i][0], arguments.sigmas[META_CELL_PROPERTIES], random);
+    }
+    for (uint i = 0; i < 2; ++i)
+    {
+        metaMutateGenomeRate(rates.geometry[i][0], arguments.sigmas[META_GEOMETRY], random);
+    }
+    metaMutateGenomeRate(rates.cellTypeMode, arguments.sigmas[META_CELL_MODE], random);
+    metaMutateGenomeRate(rates.cellType, arguments.sigmas[META_CELL_TYPE], random);
+    metaMutateGenomeRate(rates.customization, arguments.sigmas[META_CUSTOMIZATION], random);
+    metaMutateGenomeRate(rates.voidCell, arguments.sigmas[META_VOID], random);
+    constexpr uint order[12] = {0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7};
+    for (uint i = 0; i < 12; ++i)
+    {
+        auto field = order[i];
+        metaMutateGenomeRate(rates.structural[field], arguments.sigmas[META_STRUCTURAL + field], random);
+    }
+    for (uint i = 0; i < 2; ++i)
+    {
+        metaMutateGenomeRate(rates.constructors[i][0], arguments.sigmas[META_CONSTRUCTORS], random);
+    }
+    job.rates = rates;
+    job.randomState = random.state;
+    job.randomIncrement = random.increment;
+    jobs[index] = job;
+}
+
 inline float mutateGenomePropertyNumber(float value, float lower, float upper, float sigma, thread RandomState& random, thread float& total)
 {
     if (sigma <= 0)
@@ -765,7 +842,8 @@ kernel void mutateConstructorGenomes(
     device SignalEntryData* mutableEntries [[buffer(12)]],
     device GenomeNodeTemplate* sectionNodes [[buffer(13)]],
     device ConstructorNodeData* sectionConstructors [[buffer(14)]],
-    constant GenomeAllocationParameters& arguments [[buffer(15)]],
+    device const GenomeMutationJob* jobs [[buffer(15)]],
+    constant GenomeAllocationParameters& arguments [[buffer(16)]],
     uint index [[thread_position_in_grid]])
 {
     if (index != 0)
@@ -786,21 +864,20 @@ kernel void mutateConstructorGenomes(
             creature.mutationState = BIOLOGY_MUTATED;
             continue;
         }
-        uint sourceIndex = INVALID_INDEX;
-        for (uint j = 0; j < arguments.genomeCount; ++j)
-        {
-            if (genomes[j].id == creature.genomeId)
-            {
-                sourceIndex = j;
-                break;
-            }
-        }
-        if (sourceIndex == INVALID_INDEX)
+        if (result[0] >= arguments.genomeCapacity - arguments.genomeCount)
         {
             result[4] = 4;
             return;
         }
-        auto source = genomes[sourceIndex];
+        auto job = jobs[result[0]];
+        if (job.particleIndex != i || job.genomeIndex >= arguments.genomeCount || genomes[job.genomeIndex].id != creature.genomeId)
+        {
+            result[4] = 4;
+            return;
+        }
+        auto source = genomes[job.genomeIndex];
+        source.rates = job.rates;
+        source.activeMutations = genomeHasActiveMutations(source.rates);
         auto destination = arguments.genomeCount + result[0];
         auto geneStart = arguments.geneCount + result[1];
         auto nodeStart = arguments.nodeCount + result[2];
@@ -855,7 +932,7 @@ kernel void mutateConstructorGenomes(
         clone.nodeStart = nodeStart;
         clone.entryStart = entryStart;
         clone.entryCount = 0;
-        auto random = randomStates[i];
+        RandomState random{job.randomState, job.randomIncrement};
         auto total = mutateGenomeNetworks(nodes + nodeStart, source.nodeCount, source.rates, random);
         total += mutateGenomeProperties(nodes + nodeStart, source.nodeCount, source.geneCount, mutableEntries, arguments.entryCount, source.rates, random);
         total += mutateGenomeGeometry(genes + geneStart, ranges + geneStart, nodes, source.geneCount, source.rates, random);

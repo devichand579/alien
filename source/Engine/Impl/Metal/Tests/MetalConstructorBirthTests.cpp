@@ -12,6 +12,7 @@
 
 #include <Engine/Impl/Metal/MetalGenomeStateConverter.h>
 #include <Engine/Impl/Metal/MetalPhysics.h>
+#include <Engine/Impl/Metal/MetalRandom.h>
 #include <Engine/Impl/Metal/MetalSceneConverter.h>
 
 using namespace AlienMetal;
@@ -735,19 +736,250 @@ TEST(MetalConstructorBirthTests, mutationRatesPreserveEveryEncodedField)
     EXPECT_EQ(values, (std::bit_cast<std::array<float, 48>>(toMutationRatesData(descriptor))));
 }
 
-TEST(MetalConstructorBirthTests, activeMetaMutationRequestsDoNotSilentlyClone)
+TEST(MetalConstructorBirthTests, metaMutationsChangeOnlyTheRequestedProbabilityFields)
+{
+    std::array<std::array<int, 2>, META_MUTATION_COUNT> fields{{{0, 4},   {8, 10},  {12, 15}, {18, 21}, {24, -1}, {25, -1}, {26, -1},
+                                                                {27, -1}, {28, -1}, {29, -1}, {30, -1}, {31, -1}, {32, -1}, {33, -1},
+                                                                {34, -1}, {35, -1}, {36, -1}, {37, -1}, {38, -1}, {39, -1}, {40, 44}}};
+    bool lowerClamp = false;
+    bool upperClamp = false;
+    for (UInt family = 0; family < META_MUTATION_COUNT; ++family)
+    {
+        SCOPED_TRACE(family);
+        auto input = rootScene({NodeDesc(), NodeDesc()});
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        auto initial = std::bit_cast<std::array<float, 48>>(toMutationRatesData(input._genomes.at(0)._mutationRates));
+        for (auto field : fields.at(family))
+        {
+            if (field >= 0)
+            {
+                initial.at(field) = 0.5f;
+            }
+        }
+        input._genomes.at(0)._mutationRates = fromMutationRatesData(std::bit_cast<MutationRatesData>(initial));
+        auto config = allocationSettings();
+        config.randomSeed = family;
+        config.genomeMetaMutationSigmas.at(family) = 1;
+        MetalPhysics physics(config);
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        ASSERT_EQ(2, output._genomes.size());
+        EXPECT_EQ(input._genomes.at(0), output._genomes.at(0));
+        auto actual = std::bit_cast<std::array<float, 48>>(toMutationRatesData(output._genomes.at(1)._mutationRates));
+        for (int field = 0; field < 48; ++field)
+        {
+            if (std::ranges::find(fields.at(family), field) != fields.at(family).end())
+            {
+                EXPECT_NE(initial.at(field), actual.at(field));
+                EXPECT_GE(actual.at(field), 0);
+                EXPECT_LE(actual.at(field), 1);
+                lowerClamp |= actual.at(field) == 0;
+                upperClamp |= actual.at(field) == 1;
+            }
+            else
+            {
+                EXPECT_FLOAT_EQ(initial.at(field), actual.at(field));
+            }
+        }
+        auto state = physics.getGenomeStates().at(1);
+        EXPECT_EQ(activeMutationRates(state.rates), state.activeMutations);
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+    EXPECT_TRUE(lowerClamp);
+    EXPECT_TRUE(upperClamp);
+}
+
+TEST(MetalConstructorBirthTests, metaMutationControlsPreserveRatesAndRandomChoices)
+{
+    auto input = rootScene({NodeDesc(), NodeDesc(), NodeDesc()});
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    input._genomes.at(0)._mutationRates._neuronMutations.at(0)._nodeProbability = 0.5f;
+    std::vector<GeneDesc> controlGenes;
+    float controlCost = 0;
+    for (int variant = 0; variant < 3; ++variant)
+    {
+        auto config = allocationSettings();
+        input._genomes.at(0)._applyMetaMutations = variant != 0;
+        if (variant == 0)
+        {
+            config.genomeMetaMutationSigmas.fill(1);
+        }
+        MetalPhysics physics(config);
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        ASSERT_EQ(2, output._genomes.size());
+        EXPECT_EQ(input._genomes.at(0)._mutationRates, output._genomes.at(1)._mutationRates);
+        if (variant == 0)
+        {
+            controlGenes = output._genomes.at(1)._genes;
+            controlCost = physics.getCreatureStates().at(0).accumulatedMutations;
+        }
+        else
+        {
+            EXPECT_EQ(controlGenes, output._genomes.at(1)._genes);
+            EXPECT_FLOAT_EQ(controlCost, physics.getCreatureStates().at(0).accumulatedMutations);
+        }
+    }
+}
+
+TEST(MetalConstructorBirthTests, metaMutationProbabilitiesFollowTheGaussianSequenceWithoutChangingCoefficients)
+{
+    auto input = rootScene({NodeDesc()});
+    input._genomes.at(0)._genes.resize(1);
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    auto initial = std::bit_cast<std::array<float, 48>>(toMutationRatesData(input._genomes.at(0)._mutationRates));
+    std::array<int, 26> order{0, 4, 8, 10, 12, 15, 18, 21, 24, 25, 26, 27, 28, 29, 30, 31, 36, 37, 38, 39, 32, 33, 34, 35, 40, 44};
+    for (auto field : order)
+    {
+        initial.at(field) = 0.5f;
+    }
+    input._genomes.at(0)._mutationRates = fromMutationRatesData(std::bit_cast<MutationRatesData>(initial));
+    auto config = allocationSettings();
+    config.genomeMetaMutationSigmas.fill(0.1f);
+    auto expected = initial;
+    auto random = makeRandom(config.randomSeed, 0);
+    for (auto field : order)
+    {
+        auto first = std::max(1.0e-7f, float(nextRandom(random) & 0x7fffffffu) / 2147483647.0f);
+        auto second = float(nextRandom(random) & 0x7fffffffu) / 2147483647.0f;
+        auto gaussian = std::sqrt(-2.0f * std::log(first)) * std::cos(6.2831853071795864769f * second);
+        expected.at(field) = std::clamp(initial.at(field) + gaussian * 0.1f, 0.0f, 1.0f);
+    }
+    MetalPhysics physics(config);
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto actual = std::bit_cast<std::array<float, 48>>(physics.getGenomeStates().at(1).rates);
+    for (int field = 0; field < 48; ++field)
+    {
+        EXPECT_NEAR(expected.at(field), actual.at(field), 1e-6f) << field;
+    }
+    EXPECT_NO_THROW(readback(input, physics));
+}
+
+TEST(MetalConstructorBirthTests, metaMutationsCanActivateGeneGrowthInTheSamePass)
+{
+    bool grew = false;
+    for (UInt seed = 0; seed < 8; ++seed)
+    {
+        auto input = rootScene({NodeDesc()});
+        input._genomes.at(0)._genes.resize(1);
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        auto config = allocationSettings();
+        config.randomSeed = seed;
+        config.genomeMetaMutationSigmas.at(META_STRUCTURAL + 8) = 2;
+        MetalPhysics physics(config);
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        auto state = physics.getGenomeStates().at(1);
+        EXPECT_EQ(state.rates.structural[8] > 0, state.activeMutations != 0);
+        if (state.geneCount > 1)
+        {
+            grew = true;
+            EXPECT_GT(state.rates.structural[8], 0);
+            EXPECT_GT(physics.getCreatureStates().at(0).accumulatedMutations, 0);
+            ASSERT_EQ(2, output._genomes.at(1)._genes.size());
+            EXPECT_EQ("Mutation_1", output._genomes.at(1)._genes.at(1)._name);
+        }
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+    EXPECT_TRUE(grew);
+}
+
+TEST(MetalConstructorBirthTests, metaMutationsDoNotAddMutationCost)
+{
+    auto input = rootScene({NodeDesc()});
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    input._creatures.at(0)._lineageId = 42;
+    input._genomes.at(0)._mutationRates = fromMutationRatesData(MutationRatesData{});
+    auto config = allocationSettings();
+    config.randomSeed = 1;
+    config.genomeMetaMutationSigmas.at(META_NEURONS) = 1;
+    MetalPhysics physics(config);
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto rates = physics.getGenomeStates().at(1).rates;
+    EXPECT_TRUE(rates.neurons[0][0] > 0 || rates.neurons[1][0] > 0);
+    auto creature = physics.getCreatureStates().at(0);
+    EXPECT_FLOAT_EQ(0, creature.accumulatedMutations);
+    EXPECT_FLOAT_EQ(0, creature.accumulatedMutationsInLineage);
+    EXPECT_EQ(42, creature.lineageId);
+    EXPECT_NO_THROW(readback(input, physics));
+}
+
+TEST(MetalConstructorBirthTests, metaMutationSigmaUpdatesAreValidatedAndAppliedAtomically)
 {
     auto input = rootScene({NodeDesc()});
     input._creatures.at(0)._mutationState = MutationState_NotMutated;
     auto config = allocationSettings();
-    config.genomeMetaMutationsActive = true;
+    config.randomSeed = 1;
     MetalPhysics physics(config);
     upload(physics, MetalSceneConverter::toBuffers(input));
-    EXPECT_THROW(physics.step(), std::runtime_error);
-    EXPECT_EQ(1, physics.getGenomeStates().size());
-    EXPECT_EQ(1, physics.getCreatureStates().size());
-    EXPECT_EQ(BIOLOGY_NOT_MUTATED, physics.getCreatureStates().at(0).mutationState);
-    EXPECT_FLOAT_EQ(1000, physics.getObjectEnergies().at(0).usableEnergy);
+    config.genomeMetaMutationSigmas.at(META_NEURONS) = 1;
+    physics.updateSettings(config);
+    for (UInt field = 0; field < META_MUTATION_COUNT; ++field)
+    {
+        for (float invalid : {-1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+        {
+            auto bad = config;
+            bad.genomeMetaMutationSigmas.at(field) = invalid;
+            EXPECT_THROW(physics.updateSettings(bad), std::invalid_argument);
+            EXPECT_THROW(MetalPhysics{bad}, std::invalid_argument);
+        }
+    }
+    physics.step();
+    auto rates = physics.getGenomeStates().at(1).rates;
+    EXPECT_TRUE(rates.neurons[0][0] > 0 || rates.neurons[1][0] > 0);
+    EXPECT_NO_THROW(readback(input, physics));
+}
+
+TEST(MetalConstructorBirthTests, metaMutationsUseOneRandomSequencePerParentWithMultipleReadyConstructors)
+{
+    ContentDesc input;
+    for (int i = 0; i < 8; ++i)
+    {
+        auto genome = GenomeDesc().id(1000 + i).genes({GeneDesc().name("Root").nodes({NodeDesc()})});
+        genome._mutationRates._neuronMutations.at(0)._nodeProbability = 0.5f;
+        auto position = RealVector2D{16 + float(i % 4) * 25, 16 + float(i / 4) * 40};
+        auto cell = CellDesc()
+                        .usableEnergy(1000)
+                        .constructor(ConstructorDesc().geneIndex(0).autoTriggerInterval(std::nullopt))
+                        .neuralActivity({1, 0, 0, 0, 0, 0, 0, 0});
+        input.addCreature(
+            {ObjectDesc().id(2 * i + 1).pos(position).stiffness(0).type(cell),
+             ObjectDesc().id(2 * i + 2).pos({position.x - 1, position.y}).stiffness(0).type(cell)},
+            CreatureDesc().id(2000 + i).mutationState(MutationState_NotMutated),
+            genome);
+        input.addConnection(2 * i + 1, 2 * i + 2);
+    }
+    auto config = allocationSettings();
+    config.genomeMetaMutationSigmas.at(META_NEURONS) = 0.1f;
+    MetalPhysics physics(config);
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    ASSERT_EQ(16, output._genomes.size());
+    auto states = physics.getGenomeStates();
+    for (int i = 0; i < 8; ++i)
+    {
+        auto creature = std::ranges::find(output._creatures, uint64_t(2000 + i), &CreatureDesc::_id);
+        ASSERT_NE(output._creatures.end(), creature);
+        auto genome = std::ranges::find(states, creature->_genomeId, &GenomeStateData::id);
+        ASSERT_NE(states.end(), genome);
+        auto random = makeRandom(config.randomSeed, 2 * i);
+        for (int rate = 0; rate < 2; ++rate)
+        {
+            auto first = std::max(1.0e-7f, float(nextRandom(random) & 0x7fffffffu) / 2147483647.0f);
+            auto second = float(nextRandom(random) & 0x7fffffffu) / 2147483647.0f;
+            auto gaussian = std::sqrt(-2.0f * std::log(first)) * std::cos(6.2831853071795864769f * second);
+            auto initial = rate == 0 ? 0.5f : 0.0f;
+            EXPECT_NEAR(std::clamp(initial + gaussian * 0.1f, 0.0f, 1.0f), genome->rates.neurons[rate][0], 1e-6f);
+        }
+        EXPECT_EQ(input._genomes.at(i), output._genomes.at(i));
+    }
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
 }
 
 TEST(MetalConstructorBirthTests, constructorToggleMutationsUseDefaultsAndPreserveTheSharedParent)

@@ -125,7 +125,7 @@ namespace AlienMetal
         bool enableOffspringConstruction = false;
         bool enableGenomeMutation = false;
         bool collectStatistics = false;
-        bool genomeMetaMutationsActive = false;
+        std::array<float, META_MUTATION_COUNT> genomeMetaMutationSigmas{};
         float newLineageThreshold = 0.25f;
         std::array<UInt, COLOR_COUNT> customizationTransitions{1022, 1021, 1019, 1015, 1007, 991, 959, 895, 767, 511};
         std::array<float, COLOR_COUNT> constructorConnectingDistance{3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f, 3.5f};

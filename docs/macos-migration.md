@@ -105,14 +105,15 @@ Implemented:
   reserves, proportional external-energy grants, and per-creature inflow claims.
   Thirty-four underfunded CUDA scenes pass. Opt-in construction creates cells from
   genome templates, extends branches and shapes, and clones and separates offspring
-  from already mutated parents. Construction is disabled in application settings.
-  An additional opt-in genome pool now clones
+  from already mutated parents. The production Metal worker enables this path.
+  The genome pool clones
   genome templates, applies neuron, connection-weight, geometry, genome-wide
-  customization, cell properties, cell-type mode, cell-type, and void mutations, and updates accumulated mutations and lineage IDs.
+  customization, cell properties, cell-type mode, cell-type, void, constructor,
+  and all twelve structural mutations, and updates accumulated mutations and lineage IDs.
   The GPU also cleans disconnected node components, breaks non-root gene cycles,
   prunes unreachable genes, limits separation targets, and rebuilds transitive
-  construction budgets. Other mutation families and genome pool collection remain
-  pending.
+  construction budgets. Meta-mutations update all probability families on the GPU
+  before ordinary mutations, as recorded below. Genome pool collection remains pending.
 - A live scene export view that retains metadata reachable from current cells,
   shares referenced genomes, and preserves heap history for later readback.
 - GPU rebuilding of incoming connection indices using a hierarchical exclusive
@@ -295,8 +296,8 @@ cmake --build --preset macos-core-agent --target alien-cli -j 8
 ```
 
 This uses the production CLI and native simulation file format with the Metal
-worker. Unsupported engine mutation families and application operations still
-fail explicitly. The GUI executable `alien` is not part of this build. Complete
+worker. Unsupported application operations still fail explicitly. The GUI
+executable `alien` is not part of this core-only build. Complete
 stochastic save/resume equivalence, full-scene engine coverage, and sustained
 performance remain migration gates.
 
@@ -4645,9 +4646,47 @@ with a peak process footprint of 808.16 MiB, normal memory pressure, and no
 additional swap. The focused preview run peaked at 330.36 MiB under the same
 memory guards. These checks do not measure sustained simulation throughput.
 
-All twelve structural operators are implemented. Active meta-mutations remain
-explicitly gated. Original-scene minute-long GPU runs, sustained memory use,
-and GUI responsiveness remain unverified.
+All twelve structural operators are implemented. Original-scene minute-long
+GPU runs, sustained memory use, and GUI responsiveness remain unverified.
+
+## Meta-mutations
+
+Metal carries all 21 meta-mutation sigmas from simulation parameters through
+initialization and live settings updates. The GPU applies Gaussian changes to
+the 26 mutation probability fields in CUDA's order and clamps them to [0, 1].
+The other rate coefficients are preserved. Meta-mutation itself does not add
+mutation cost, and genomes with meta-mutation disabled retain their rates.
+
+Each timestep collects a compact job for each eligible parent creature, rather
+than reserving a rate record for every simulation object. A GPU preview computes
+the effective rates and advanced random state without modifying the source
+genome or particle random state. Host allocation uses those effective rates,
+including growth operators activated by meta-mutation in the same pass. The
+mutation kernel consumes the preview result once, applies the ordinary mutation
+families, and commits the final random state. All-zero sigmas skip the preview
+dispatch and preserve existing random choices. The shared parent genome remains
+unchanged, and the new genome stores its effective rates and active-rate flag.
+
+Focused GPU checks cover every probability family, unchanged coefficients,
+both clamp limits, the Gaussian sequence across all families, disabled and
+zero-sigma controls, same-pass gene growth, mutation accounting, atomic live
+updates, and one random sequence per parent with multiple ready constructors.
+Settings checks cover all sigma mappings. All 34 original CUDA meta-mutation
+and meta-accounting cases passed on the authorized NVIDIA GPU; the processor
+and meta-test sources match the local CUDA originals.
+
+The full clean native build passed, followed by all 44 Metal CTest groups,
+including all 152 constructor-birth cases and the new settings mapping check.
+All 11 renderer cases passed after supplying the Vulkan loader path explicitly
+to the guarded command. A fresh 572-scene reference capture and comparison also
+passed. Its output differed from the preceding capture, so the actual comparison
+was rerun rather than reusing an earlier result. That comparison peaked at
+6,383.63 MiB process footprint, with normal pressure and no additional swap.
+The final seven focused meta-mutation cases passed with Metal API and shader
+validation, peaking at 771.19 MiB with normal pressure and unchanged swap.
+Reports are under `build-agent-tools/local-stability/mutation-support/`, with
+the `meta-` and `cuda-meta-` prefixes. These checks do not yet establish sustained
+large-scene performance or complete backend equivalence.
 
 ## Legacy cloud snapshots and large-scene validation
 

@@ -27,14 +27,28 @@ namespace AlienMetal
         result.worldHeight = UInt(worldSize.y);
         result.initialTimestep = initialTimestep;
         result.newLineageThreshold = parameters.newLineageThreshold.value;
-        result.genomeMetaMutationsActive = std::ranges::any_of(std::array{
-            parameters.neuronsMetaMutationsSigma.value, parameters.connectionsMetaMutationsSigma.value, parameters.cellTypePropertiesMetaMutationsSigma.value,
-            parameters.constructorMetaMutationsSigma.value, parameters.geometryMetaMutationsSigma.value, parameters.cellTypeMetaMutationsSigma.value,
-            parameters.cellTypeModeMetaMutationsSigma.value, parameters.voidMetaMutationsSigma.value, parameters.customizationMetaMutationsSigma.value,
-            parameters.addNodeMetaMutationsSigma.value, parameters.deleteNodeMetaMutationsSigma.value, parameters.extendGeneMetaMutationsSigma.value,
-            parameters.trimGeneMetaMutationsSigma.value, parameters.copyNodeSectionMetaMutationsSigma.value, parameters.moveNodeSectionMetaMutationsSigma.value,
-            parameters.rollOutGeneMetaMutationsSigma.value, parameters.compactGeneMetaMutationsSigma.value, parameters.addGeneMetaMutationsSigma.value,
-            parameters.duplicateGeneMetaMutationsSigma.value, parameters.deleteGeneMetaMutationsSigma.value, parameters.swapGeneMetaMutationsSigma.value}, [](float value) { return value > 0; });
+        result.genomeMetaMutationSigmas = {
+            parameters.neuronsMetaMutationsSigma.value,
+            parameters.connectionsMetaMutationsSigma.value,
+            parameters.cellTypePropertiesMetaMutationsSigma.value,
+            parameters.geometryMetaMutationsSigma.value,
+            parameters.cellTypeModeMetaMutationsSigma.value,
+            parameters.cellTypeMetaMutationsSigma.value,
+            parameters.customizationMetaMutationsSigma.value,
+            parameters.voidMetaMutationsSigma.value,
+            parameters.extendGeneMetaMutationsSigma.value,
+            parameters.addNodeMetaMutationsSigma.value,
+            parameters.trimGeneMetaMutationsSigma.value,
+            parameters.deleteNodeMetaMutationsSigma.value,
+            parameters.copyNodeSectionMetaMutationsSigma.value,
+            parameters.moveNodeSectionMetaMutationsSigma.value,
+            parameters.rollOutGeneMetaMutationsSigma.value,
+            parameters.compactGeneMetaMutationsSigma.value,
+            parameters.addGeneMetaMutationsSigma.value,
+            parameters.duplicateGeneMetaMutationsSigma.value,
+            parameters.deleteGeneMetaMutationsSigma.value,
+            parameters.swapGeneMetaMutationsSigma.value,
+            parameters.constructorMetaMutationsSigma.value};
         for (UInt source = 0; source < COLOR_COUNT; ++source)
         {
             UInt mask = 0;

@@ -1020,6 +1020,36 @@ namespace AlienMetal
         MutationRatesData rates;
     };
 
+    enum : UInt
+    {
+        META_NEURONS = 0,
+        META_CONNECTIONS,
+        META_CELL_PROPERTIES,
+        META_GEOMETRY,
+        META_CELL_MODE,
+        META_CELL_TYPE,
+        META_CUSTOMIZATION,
+        META_VOID,
+        META_STRUCTURAL,
+        META_CONSTRUCTORS = META_STRUCTURAL + 12,
+        META_MUTATION_COUNT
+    };
+
+    struct GenomeMutationJob
+    {
+        UInt particleIndex;
+        UInt genomeIndex;
+        MutationRatesData rates;
+        UInt64 randomState;
+        UInt64 randomIncrement;
+    };
+
+    struct GenomeMetaMutationParameters
+    {
+        UInt count;
+        float sigmas[META_MUTATION_COUNT];
+    };
+
     struct GenomeAllocationParameters
     {
         UInt particleCount;
@@ -1140,6 +1170,7 @@ namespace AlienMetal
     static_assert(sizeof(ConstructorBirthParameters) == 512 && offsetof(ConstructorBirthParameters, firstId) == 432);
     static_assert(sizeof(GenomeGeneData) == 36 && sizeof(GenomeNodeTemplate) == 712 && alignof(GenomeNodeTemplate) == 8);
     static_assert(sizeof(MutationRatesData) == 192 && sizeof(GenomeStateData) == 248 && sizeof(GenomeAllocationParameters) == 104);
+    static_assert(sizeof(GenomeMutationJob) == 216 && sizeof(GenomeMetaMutationParameters) == 88);
     static_assert(offsetof(GenomeNodeTemplate, sensor) == 440 && offsetof(GenomeNodeTemplate, cell) == 536
         && offsetof(GenomeNodeTemplate, referenceAngle) == 648);
     static_assert(offsetof(CellStateData, constructorAutoTriggerInterval) == 80 && offsetof(CreatureStateData, constructorInflowCellId) == 80);

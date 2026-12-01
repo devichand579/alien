@@ -564,7 +564,7 @@ namespace AlienMetal
         bool enableOffspringConstruction;
         bool enableGenomeMutation;
         bool collectStatistics;
-        bool genomeMetaMutationsActive;
+        std::array<float, META_MUTATION_COUNT> genomeMetaMutationSigmas;
         float newLineageThreshold;
         std::array<UInt, COLOR_COUNT> customizationTransitions;
         std::array<float, COLOR_COUNT> constructorConnectingDistance;
@@ -631,7 +631,7 @@ namespace AlienMetal
             , enableOffspringConstruction(settings.enableOffspringConstruction || settings.enableGenomeMutation)
             , enableGenomeMutation(settings.enableGenomeMutation)
             , collectStatistics(settings.collectStatistics)
-            , genomeMetaMutationsActive(settings.genomeMetaMutationsActive)
+            , genomeMetaMutationSigmas(settings.genomeMetaMutationSigmas)
             , newLineageThreshold(settings.newLineageThreshold)
             , customizationTransitions(settings.customizationTransitions)
             , constructorConnectingDistance(settings.constructorConnectingDistance)
@@ -643,6 +643,13 @@ namespace AlienMetal
             , radiationVelocityPerturbation(settings.radiationVelocityPerturbation)
             , particleSplitEnergy(settings.particleSplitEnergy)
         {
+            for (auto sigma : genomeMetaMutationSigmas)
+            {
+                if (!std::isfinite(sigma) || sigma < 0)
+                {
+                    throw std::invalid_argument("Invalid Metal meta-mutation sigma");
+                }
+            }
             for (auto mask : customizationTransitions)
             {
                 if ((mask & ~1023u) != 0)
@@ -790,6 +797,7 @@ namespace AlienMetal
         UInt nextLineageId = 1;
         id<MTLBuffer> genomeAllocationResult;
         id<MTLComputePipelineState> mutateConstructorGenomesPipeline;
+        id<MTLComputePipelineState> previewGenomeMetaMutationsPipeline;
         id<MTLBuffer> genomeGenes;
         id<MTLBuffer> genomeNodes;
         id<MTLBuffer> genomeEntries;
@@ -1230,6 +1238,7 @@ namespace AlienMetal
             constructSameCreatureCellsPipeline = makePipeline(library, @"constructSameCreatureCells");
             initializeConstructorBirthStatePipeline = makePipeline(library, @"initializeConstructorBirthState");
             mutateConstructorGenomesPipeline = makePipeline(library, @"mutateConstructorGenomes");
+            previewGenomeMetaMutationsPipeline = makePipeline(library, @"previewGenomeMetaMutations");
             processReconnectorsPipeline = makePipeline(library, @"processReconnectors");
             commitReconnectorPairsPipeline = makePipeline(library, @"commitReconnectorPairs");
             applyDetonatorEffectsPipeline = makePipeline(library, @"applyDetonatorEffects");
@@ -4211,12 +4220,8 @@ namespace AlienMetal
             auto creatures = static_cast<CreatureStateData const*>(creatureStates.contents);
             auto genomes = std::span(static_cast<GenomeStateData const*>(genomeStates.contents), genomeCount);
             std::vector<bool> selected(creatureCount);
-            std::uint64_t newGenomes = genomeCount;
-            std::uint64_t newGenes = genomeGeneCount;
-            std::uint64_t newNodes = genomeNodeCount;
-            std::uint64_t newEntries = genomeEntryCount;
-            std::uint64_t sectionNodeCapacity = 0;
-            std::uint64_t sectionGeneCapacity = 0;
+            std::vector<GenomeMutationJob> jobs;
+            auto random = static_cast<RandomState const*>(randomStates.contents);
             for (UInt i = 0; i < parameters.particleCount; ++i)
             {
                 auto const& cell = cells[i];
@@ -4236,10 +4241,32 @@ namespace AlienMetal
                 {
                     throw std::runtime_error("Metal constructor refers to unknown genome metadata");
                 }
-                if (found->applyMetaMutations != 0 && genomeMetaMutationsActive)
+                jobs.push_back({i, UInt(found - genomes.begin()), found->rates, random[i].state, random[i].increment});
+            }
+            auto mutationJobs = makeBuffer(std::max(std::size_t(1), jobs.size()) * sizeof(GenomeMutationJob));
+            if (!jobs.empty())
+            {
+                std::memcpy(mutationJobs.contents, jobs.data(), jobs.size() * sizeof(GenomeMutationJob));
+                if (std::ranges::any_of(genomeMetaMutationSigmas, [](float sigma) { return sigma > 0; }))
                 {
-                    throw std::runtime_error("Metal active genome meta-mutations are not implemented");
+                    GenomeMetaMutationParameters meta{UInt(jobs.size()), {}};
+                    std::ranges::copy(genomeMetaMutationSigmas, meta.sigmas);
+                    auto preview = makeCommandBuffer();
+                    encodeArguments(preview, previewGenomeMetaMutationsPipeline, meta.count, {mutationJobs, genomeStates}, meta);
+                    complete(preview);
                 }
+            }
+            std::uint64_t newGenomes = genomeCount;
+            std::uint64_t newGenes = genomeGeneCount;
+            std::uint64_t newNodes = genomeNodeCount;
+            std::uint64_t newEntries = genomeEntryCount;
+            std::uint64_t sectionNodeCapacity = 0;
+            std::uint64_t sectionGeneCapacity = 0;
+            for (auto const& job : std::span(static_cast<GenomeMutationJob const*>(mutationJobs.contents), jobs.size()))
+            {
+                auto source = genomes[job.genomeIndex];
+                source.rates = job.rates;
+                auto found = &source;
                 ++newGenomes;
                 newGenes += found->geneCount;
                 auto precedingNodes = newNodes;
@@ -4421,7 +4448,8 @@ namespace AlienMetal
                  graphScratch,
                  mutableEntries,
                  sectionNodes,
-                 sectionConstructors},
+                 sectionConstructors,
+                 mutationJobs},
                 arguments);
             std::vector<float> previousMutations;
             if (collectStatistics)
