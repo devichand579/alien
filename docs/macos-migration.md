@@ -4103,6 +4103,65 @@ and a fresh CUDA-reference capture/comparison. CUDA sources were not changed in
 this phase. Reports are `build-agent-tools/object-identity-full-build.log` and
 `object-identity-macos-tests.{log,xml}`.
 
+## Metal readback lifetime and bounded buffer growth
+
+Metal shared-buffer readback now drains its own autorelease pool. The SDK marks
+`MTLBuffer.contents` as returning an inner pointer; without a local pool, reads
+could retain replaced buffers until the caller's outer pool drained. The worker
+owns the buffers throughout use of the borrowed scene view, so draining this
+temporary retain does not shorten the documented view lifetime.
+
+A regression check repeatedly replaces and reads a 4,096-object scene without
+draining the caller's pool. Before the fix, Metal allocations rose from 5,881,856
+to 25,346,048 bytes; afterward they remained at 5,881,856 bytes. In the actual
+205,476-object resource-150 GPU run, the first four steps previously added about
+169 MiB of retained Metal buffers per step. They now remain at approximately
+1,075.5 MiB. Real population and capacity growth can still increase allocations.
+
+Object and energy buffer growth now reserves 25 percent spare capacity rather
+than doubling, while always satisfying the complete requested population. This
+reduces large allocation peaks during births; it can require more frequent
+growth if the population keeps expanding. Owned scene conversion reuses each
+object's connection-vector storage. Export transfers the already copied scene
+into live-metadata filtering, and the CLI releases its decoded input after the
+worker takes ownership.
+
+On the Apple M5 Pro, an eight-step production CLI run of resource 150 completed
+and saved in an isolated configuration. Simulation took 1,900 ms (4.2 TPS), saving
+took 3,107 ms, and maximum sampled process physical footprint was 3,637.1 MiB.
+The monitor checked footprint and macOS memory pressure every 100 ms, with a
+4 GiB process limit and a 30-second time limit. All sampled pressure levels in
+this final run were normal. An earlier eight-step attempt reached warning-level
+pressure after its fifth step and was stopped by the monitor; larger limits
+were not used to bypass that result.
+The saved eight-step scene also reloaded, advanced one more GPU step to timestep
+38,034,647, and saved successfully under the same limits with normal pressure.
+
+Set `ALIEN_METAL_PROFILE=1` to log command-buffer GPU timestamps, submission/wait
+time, total physics time, allocated Metal memory, scene conversion, host services,
+and total worker-step time to stderr. Profiling is disabled by default. In the
+final run, ordinary steps spent approximately 10-18 ms in GPU command buffers,
+while readback and host processing generally took 170-180 ms. The birth step
+was substantially slower. These short end-to-end GPU runs locate bottlenecks;
+they do not establish sustained performance, a controlled speedup, or CUDA parity.
+
+Eleven focused test groups passed, including the readback-memory regression,
+physics, energy, radiation, transformations, object identity, worker, geometry
+transfer, scene conversion, constructor births, and CLI load/step/save/resume.
+The CLI and desktop rebuilt with one build job. A separate isolated desktop run
+used 2,052 objects at a 15 TPS cap, advanced approximately 1,000 steps, and
+successfully paused, stepped, and undid a step. Its 52 API calls had a median
+read latency of 33.4 ms and maximum 81.6 ms; peak sampled RSS was 228.5 MiB with
+normal pressure. Computer Use displayed the desktop interface, but its Browser
+panel obscured the simulation, so this is not visual proof of smooth simulation
+rendering. The disposable process was closed and user autosaves were not used.
+
+Reports are under `build-agent-tools/local-stability/large-metal/` and
+`build-agent-tools/local-stability/desktop-check/`. Large-scene interactive
+smoothness and sustained throughput remain unverified; full scene conversion
+and host services are the main measured performance bottlenecks. Unsupported
+active mutation operators remain a separate migration gate.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

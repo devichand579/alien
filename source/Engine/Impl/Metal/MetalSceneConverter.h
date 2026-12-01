@@ -42,7 +42,7 @@ namespace AlienMetal
     {
     public:
         static SceneBuffers toBuffers(ContentDesc const& description);
-        static ContentDesc getLiveScene(ContentDesc const& description);
+        static ContentDesc getLiveScene(ContentDesc description);
         // Passing an rvalue transfers storage; callers must discard that source if conversion fails.
         static ContentDesc updateOwnedScene(
             ContentDesc description,
@@ -90,6 +90,7 @@ namespace AlienMetal
             std::span<Particle const> particles,
             std::span<Connection const> connections,
             std::span<std::uint64_t const> objectIds,
-            std::span<UInt const> destinations);
+            std::span<UInt const> destinations,
+            bool reuseConnectionStorage = false);
     };
 }

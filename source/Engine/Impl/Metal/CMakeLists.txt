@@ -155,6 +155,11 @@ target_link_libraries(MetalPhysicsTests PRIVATE EngineMetal)
 target_compile_options(MetalPhysicsTests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME MetalPhysicsTests COMMAND MetalPhysicsTests)
 
+add_executable(MetalReadbackMemoryTests Tests/MetalReadbackMemoryTests.mm)
+target_link_libraries(MetalReadbackMemoryTests PRIVATE EngineMetal)
+target_compile_options(MetalReadbackMemoryTests PRIVATE -Wall -Wextra -Werror -fobjc-arc)
+add_test(NAME MetalReadbackMemoryTests COMMAND MetalReadbackMemoryTests)
+
 add_executable(MetalSphTests Tests/MetalSphTests.cpp)
 target_link_libraries(MetalSphTests PRIVATE EngineMetal)
 target_compile_options(MetalSphTests PRIVATE -Wall -Wextra -Werror)

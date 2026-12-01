@@ -9,11 +9,15 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,6 +33,15 @@ namespace AlienMetal
 {
     namespace
     {
+        // The caller owns the buffer for as long as it uses the returned pointer.
+        void* sharedBufferContents(id<MTLBuffer> buffer)
+        {
+            @autoreleasepool
+            {
+                return buffer.contents;
+            }
+        }
+
         template <typename T>
         std::span<T const> sharedBufferView(id<MTLBuffer> buffer, size_t count)
         {
@@ -36,11 +49,12 @@ namespace AlienMetal
             {
                 return {};
             }
-            if (buffer.contents == nullptr || count > buffer.length / sizeof(T))
+            auto contents = sharedBufferContents(buffer);
+            if (contents == nullptr || count > buffer.length / sizeof(T))
             {
                 throw std::logic_error("Metal scene readback exceeds shared buffer storage");
             }
-            return {static_cast<T const*>(buffer.contents), count};
+            return {static_cast<T const*>(contents), count};
         }
 
         std::runtime_error metalError(std::string const& operation, NSError* error)
@@ -934,6 +948,11 @@ namespace AlienMetal
         UInt64 randomSeed;
         GraphUpdateStats graphUpdateStats;
         std::uint64_t timestep;
+        bool profileSteps = false;
+        double profileGpuSeconds = 0;
+        double profileWaitSeconds = 0;
+        UInt profileCommandBuffers = 0;
+        UInt profileTimedBuffers = 0;
         UInt liveConnectionCount = 0;
         UInt scanBlockWidth = 0;
         UInt rigidityGroupWidth = 0;
@@ -1101,6 +1120,8 @@ namespace AlienMetal
             , randomSeed(settings.randomSeed)
             , timestep(settings.initialTimestep)
         {
+            auto profile = std::getenv("ALIEN_METAL_PROFILE");
+            profileSteps = profile && std::string_view(profile) == "1";
             device = MTLCreateSystemDefaultDevice();
             if (device == nil)
             {
@@ -2591,7 +2612,8 @@ namespace AlienMetal
             {
                 return;
             }
-            auto capacity = UInt(std::min(std::uint64_t(INVALID_INDEX - 1), std::max(required, std::uint64_t(energyCapacity) * 2)));
+            auto spare = std::max(std::uint64_t(1), std::uint64_t(energyCapacity) / 4);
+            auto capacity = UInt(std::min(std::uint64_t(INVALID_INDEX - 1), std::max(required, std::uint64_t(energyCapacity) + spare)));
             auto newParticles = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
             auto newMetadata = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
             auto newRandom = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
@@ -2665,7 +2687,8 @@ namespace AlienMetal
             {
                 throw std::length_error("Metal object growth exceeds the index limit");
             }
-            auto capacity = UInt(std::min(limit, std::max(required, std::uint64_t(objectCapacity) * 2)));
+            auto spare = std::max(std::uint64_t(1), std::uint64_t(objectCapacity) / 4);
+            auto capacity = UInt(std::min(limit, std::max(required, std::uint64_t(objectCapacity) + spare)));
             struct BufferReplacement
             {
                 id<MTLBuffer> __strong* target;
@@ -4891,11 +4914,24 @@ namespace AlienMetal
 
         void complete(id<MTLCommandBuffer> commands)
         {
+            auto start = profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             [commands commit];
             [commands waitUntilCompleted];
             if (commands.status != MTLCommandBufferStatusCompleted)
             {
                 throw metalError("Execute Metal physics kernels", commands.error);
+            }
+            if (profileSteps)
+            {
+                profileWaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                ++profileCommandBuffers;
+                auto gpuStart = commands.GPUStartTime;
+                auto gpuEnd = commands.GPUEndTime;
+                if (gpuStart > 0 && gpuEnd >= gpuStart)
+                {
+                    profileGpuSeconds += gpuEnd - gpuStart;
+                    ++profileTimedBuffers;
+                }
             }
         }
     };
@@ -5018,6 +5054,11 @@ namespace AlienMetal
             @autoreleasepool
             {
                 auto& state = *_impl;
+                auto start = state.profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                state.profileGpuSeconds = 0;
+                state.profileWaitSeconds = 0;
+                state.profileCommandBuffers = 0;
+                state.profileTimedBuffers = 0;
                 state.frameFirstId = state.nextEntityId;
                 state.constructorBirthCounts = {};
                 state.constructorBirthError = 0;
@@ -5199,6 +5240,14 @@ namespace AlienMetal
                     throw std::runtime_error("Metal constructor birth failed with error " + std::to_string(state.constructorBirthError));
                 }
                 ++state.timestep;
+                if (state.profileSteps)
+                {
+                    std::clog << "metal_gpu_profile timestep=" << state.timestep << " gpu_ms=" << state.profileGpuSeconds * 1000
+                              << " submit_wait_ms=" << state.profileWaitSeconds * 1000
+                              << " physics_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+                              << " command_buffers=" << state.profileCommandBuffers << " timed_buffers=" << state.profileTimedBuffers
+                              << " metal_allocated_mib=" << double(state.device.currentAllocatedSize) / (1024 * 1024) << '\n';
+                }
             }
         }
     }
@@ -5214,7 +5263,7 @@ namespace AlienMetal
     std::vector<std::uint64_t> MetalPhysics::getEnergyIds() const
     {
         std::vector<std::uint64_t> result;
-        auto metadata = static_cast<EnergyMetadata const*>(_impl->energyMetadata.contents);
+        auto metadata = static_cast<EnergyMetadata const*>(sharedBufferContents(_impl->energyMetadata));
         for (UInt i = 0; i < _impl->energyCount; ++i)
         {
             result.push_back(metadata[i].id);
@@ -5227,14 +5276,14 @@ namespace AlienMetal
         std::vector<EnergyParticle> result(_impl->energyCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->energyParticles.contents, result.size() * sizeof(EnergyParticle));
+            std::memcpy(result.data(), sharedBufferContents(_impl->energyParticles), result.size() * sizeof(EnergyParticle));
         }
         return result;
     }
 
     float MetalPhysics::getExternalEnergy() const
     {
-        return budgetToFloat(static_cast<BudgetState const*>(_impl->budgetState.contents)->energy);
+        return budgetToFloat(static_cast<BudgetState const*>(sharedBufferContents(_impl->budgetState))->energy);
     }
 
     std::vector<ObjectEnergy> MetalPhysics::getObjectEnergies() const
@@ -5242,7 +5291,7 @@ namespace AlienMetal
         std::vector<ObjectEnergy> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->objectEnergies.contents, result.size() * sizeof(ObjectEnergy));
+            std::memcpy(result.data(), sharedBufferContents(_impl->objectEnergies), result.size() * sizeof(ObjectEnergy));
         }
         return result;
     }
@@ -5275,7 +5324,7 @@ namespace AlienMetal
         std::vector<Particle> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->particles.contents, result.size() * sizeof(Particle));
+            std::memcpy(result.data(), sharedBufferContents(_impl->particles), result.size() * sizeof(Particle));
         }
         return result;
     }
@@ -5285,7 +5334,7 @@ namespace AlienMetal
         std::vector<ParticleProperties> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->properties.contents, result.size() * sizeof(ParticleProperties));
+            std::memcpy(result.data(), sharedBufferContents(_impl->properties), result.size() * sizeof(ParticleProperties));
         }
         return result;
     }
@@ -5293,7 +5342,7 @@ namespace AlienMetal
     std::vector<std::uint64_t> MetalPhysics::getObjectIds() const
     {
         std::vector<std::uint64_t> result;
-        auto energies = static_cast<ObjectEnergy const*>(_impl->objectEnergies.contents);
+        auto energies = static_cast<ObjectEnergy const*>(sharedBufferContents(_impl->objectEnergies));
         for (UInt i = 0; i < _impl->parameters.particleCount; ++i)
         {
             result.push_back(energies[i].id);
@@ -5306,7 +5355,7 @@ namespace AlienMetal
         std::vector<CellStateData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->cellStates.contents, result.size() * sizeof(CellStateData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->cellStates), result.size() * sizeof(CellStateData));
         }
         return result;
     }
@@ -5316,7 +5365,7 @@ namespace AlienMetal
         std::vector<CreatureStateData> result(_impl->creatureCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->creatureStates.contents, result.size() * sizeof(CreatureStateData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->creatureStates), result.size() * sizeof(CreatureStateData));
         }
         return result;
     }
@@ -5326,7 +5375,7 @@ namespace AlienMetal
         std::vector<NeuralStateData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->neuralStates.contents, result.size() * sizeof(NeuralStateData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->neuralStates), result.size() * sizeof(NeuralStateData));
         }
         return result;
     }
@@ -5336,7 +5385,7 @@ namespace AlienMetal
         std::vector<SignalCellData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->signalCells.contents, result.size() * sizeof(SignalCellData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->signalCells), result.size() * sizeof(SignalCellData));
         }
         return result;
     }
@@ -5346,7 +5395,7 @@ namespace AlienMetal
         std::vector<SignalEntryData> result(_impl->signalEntryCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->signalEntries.contents, result.size() * sizeof(SignalEntryData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->signalEntries), result.size() * sizeof(SignalEntryData));
         }
         return result;
     }
@@ -5356,7 +5405,7 @@ namespace AlienMetal
         std::vector<MuscleResult> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->muscleResults.contents, result.size() * sizeof(MuscleResult));
+            std::memcpy(result.data(), sharedBufferContents(_impl->muscleResults), result.size() * sizeof(MuscleResult));
         }
         return result;
     }
@@ -5366,7 +5415,7 @@ namespace AlienMetal
         std::vector<MuscleCellData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->muscleCells.contents, result.size() * sizeof(MuscleCellData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->muscleCells), result.size() * sizeof(MuscleCellData));
         }
         return result;
     }
@@ -5376,7 +5425,7 @@ namespace AlienMetal
         std::vector<NeuralNetworkData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->neuralNetworks.contents, result.size() * sizeof(NeuralNetworkData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->neuralNetworks), result.size() * sizeof(NeuralNetworkData));
         }
         return result;
     }
@@ -5386,7 +5435,7 @@ namespace AlienMetal
         std::vector<GenomeStateData> result(_impl->genomeCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->genomeStates.contents, result.size() * sizeof(GenomeStateData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->genomeStates), result.size() * sizeof(GenomeStateData));
         }
         return result;
     }
@@ -5396,7 +5445,7 @@ namespace AlienMetal
         std::vector<GenomeGeneData> result(_impl->genomeGeneCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->genomeGenes.contents, result.size() * sizeof(GenomeGeneData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->genomeGenes), result.size() * sizeof(GenomeGeneData));
         }
         return result;
     }
@@ -5406,7 +5455,7 @@ namespace AlienMetal
         std::vector<GenomeNodeTemplate> result(_impl->genomeNodeCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->genomeNodes.contents, result.size() * sizeof(GenomeNodeTemplate));
+            std::memcpy(result.data(), sharedBufferContents(_impl->genomeNodes), result.size() * sizeof(GenomeNodeTemplate));
         }
         return result;
     }
@@ -5416,7 +5465,7 @@ namespace AlienMetal
         std::vector<SignalEntryData> result(_impl->genomeEntryCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->genomeEntries.contents, result.size() * sizeof(SignalEntryData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->genomeEntries), result.size() * sizeof(SignalEntryData));
         }
         return result;
     }
@@ -5426,7 +5475,7 @@ namespace AlienMetal
         std::vector<SensorCellData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->sensorCells.contents, result.size() * sizeof(SensorCellData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->sensorCells), result.size() * sizeof(SensorCellData));
         }
         return result;
     }
@@ -5436,7 +5485,7 @@ namespace AlienMetal
         std::vector<SensorDetectionData> result(std::size_t(_impl->sensorCount) * SENSOR_TAG_LIMIT);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->sensorDetections.contents, result.size() * sizeof(SensorDetectionData));
+            std::memcpy(result.data(), sharedBufferContents(_impl->sensorDetections), result.size() * sizeof(SensorDetectionData));
         }
         return result;
     }
@@ -5447,7 +5496,7 @@ namespace AlienMetal
         result.ranges.resize(_impl->creatureCount);
         if (!result.ranges.empty())
         {
-            std::memcpy(result.ranges.data(), _impl->sensorDetectionRanges.contents, result.ranges.size() * sizeof(IndexRange));
+            std::memcpy(result.ranges.data(), sharedBufferContents(_impl->sensorDetectionRanges), result.ranges.size() * sizeof(IndexRange));
             auto last = result.ranges.back();
             auto count = std::uint64_t(last.start) + last.count;
             if (count > std::uint64_t(_impl->sensorCount) * SENSOR_TAG_LIMIT)
@@ -5457,7 +5506,7 @@ namespace AlienMetal
             result.indices.resize(std::size_t(count));
             if (!result.indices.empty())
             {
-                std::memcpy(result.indices.data(), _impl->sensorDetectionIndices.contents, result.indices.size() * sizeof(UInt));
+                std::memcpy(result.indices.data(), sharedBufferContents(_impl->sensorDetectionIndices), result.indices.size() * sizeof(UInt));
             }
         }
         return result;
@@ -5468,7 +5517,7 @@ namespace AlienMetal
         std::vector<AttackerResult> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->attackerResults.contents, result.size() * sizeof(AttackerResult));
+            std::memcpy(result.data(), sharedBufferContents(_impl->attackerResults), result.size() * sizeof(AttackerResult));
         }
         return result;
     }
@@ -5478,7 +5527,7 @@ namespace AlienMetal
         std::vector<InjectorResult> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->injectorResults.contents, result.size() * sizeof(InjectorResult));
+            std::memcpy(result.data(), sharedBufferContents(_impl->injectorResults), result.size() * sizeof(InjectorResult));
         }
         return result;
     }
@@ -5486,7 +5535,7 @@ namespace AlienMetal
     std::vector<Float2> MetalPhysics::getLayerPositions() const
     {
         std::vector<Float2> result;
-        auto layers = static_cast<Layer const*>(_impl->layers.contents);
+        auto layers = static_cast<Layer const*>(sharedBufferContents(_impl->layers));
         for (UInt i = 0; i < _impl->parameters.layerCount; ++i)
         {
             result.push_back(layers[i].position);
@@ -5497,7 +5546,7 @@ namespace AlienMetal
     std::vector<Float2> MetalPhysics::getSourcePositions() const
     {
         std::vector<Float2> result;
-        auto sources = static_cast<RadiationSource const*>(_impl->sources.contents);
+        auto sources = static_cast<RadiationSource const*>(sharedBufferContents(_impl->sources));
         for (UInt i = 0; i < _impl->sourceCount; ++i)
         {
             result.push_back(sources[i].position);
@@ -5510,7 +5559,7 @@ namespace AlienMetal
         std::vector<UInt> result(_impl->sourceCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->activeSources.contents, result.size() * sizeof(UInt));
+            std::memcpy(result.data(), sharedBufferContents(_impl->activeSources), result.size() * sizeof(UInt));
         }
         return result;
     }
@@ -5520,7 +5569,7 @@ namespace AlienMetal
         std::vector<UInt> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->forceDecayFlags.contents, result.size() * sizeof(UInt));
+            std::memcpy(result.data(), sharedBufferContents(_impl->forceDecayFlags), result.size() * sizeof(UInt));
         }
         return result;
     }
@@ -5540,8 +5589,8 @@ namespace AlienMetal
         result.timestep = _impl->lastRigidityTimestep;
         result.labels.resize(_impl->parameters.particleCount);
         result.clusters.resize(_impl->parameters.particleCount);
-        std::memcpy(result.labels.data(), _impl->rigidLabels.contents, result.labels.size() * sizeof(UInt));
-        std::memcpy(result.clusters.data(), _impl->rigidClusters.contents, result.clusters.size() * sizeof(RigidCluster));
+        std::memcpy(result.labels.data(), sharedBufferContents(_impl->rigidLabels), result.labels.size() * sizeof(UInt));
+        std::memcpy(result.clusters.data(), sharedBufferContents(_impl->rigidClusters), result.clusters.size() * sizeof(RigidCluster));
         for (UInt i = 0; i < result.clusters.size(); ++i)
         {
             if (result.clusters.at(i).count != 0)
@@ -5557,7 +5606,7 @@ namespace AlienMetal
         std::vector<Connection> result(_impl->parameters.connectionCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->connections.contents, result.size() * sizeof(Connection));
+            std::memcpy(result.data(), sharedBufferContents(_impl->connections), result.size() * sizeof(Connection));
         }
         return result;
     }
@@ -5569,11 +5618,11 @@ namespace AlienMetal
         result.incoming.resize(_impl->liveConnectionCount);
         if (!result.incomingRanges.empty())
         {
-            std::memcpy(result.incomingRanges.data(), _impl->incomingRanges.contents, result.incomingRanges.size() * sizeof(IndexRange));
+            std::memcpy(result.incomingRanges.data(), sharedBufferContents(_impl->incomingRanges), result.incomingRanges.size() * sizeof(IndexRange));
         }
         if (!result.incoming.empty())
         {
-            std::memcpy(result.incoming.data(), _impl->incomingConnections.contents, result.incoming.size() * sizeof(IncomingConnection));
+            std::memcpy(result.incoming.data(), sharedBufferContents(_impl->incomingConnections), result.incoming.size() * sizeof(IncomingConnection));
         }
         return result;
     }
@@ -5588,7 +5637,7 @@ namespace AlienMetal
                 auto commands = _impl->makeCommandBuffer();
                 _impl->encodeAccelerations(commands, _impl->initialAccelerations);
                 _impl->complete(commands);
-                std::memcpy(result.data(), _impl->initialAccelerations.contents, result.size() * sizeof(Float2));
+                std::memcpy(result.data(), sharedBufferContents(_impl->initialAccelerations), result.size() * sizeof(Float2));
             }
         }
         return result;
@@ -5599,7 +5648,7 @@ namespace AlienMetal
         std::vector<float> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), _impl->densities.contents, result.size() * sizeof(float));
+            std::memcpy(result.data(), sharedBufferContents(_impl->densities), result.size() * sizeof(float));
         }
         return result;
     }
@@ -5614,7 +5663,7 @@ namespace AlienMetal
                 auto commands = _impl->makeCommandBuffer();
                 _impl->encodeSph(commands);
                 _impl->complete(commands);
-                std::memcpy(result.data(), _impl->sphResults.contents, result.size() * sizeof(SphResult));
+                std::memcpy(result.data(), sharedBufferContents(_impl->sphResults), result.size() * sizeof(SphResult));
             }
         }
         return result;

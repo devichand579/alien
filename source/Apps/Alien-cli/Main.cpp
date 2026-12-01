@@ -228,6 +228,9 @@ int main(int argc, char** argv)
             return 1;
         }
         initSimulation(simulationFacade, simData, arguments.timesteps);
+        // The worker owns the loaded data; release the redundant decoded input.
+        simData._mainData = {};
+        simData._statistics = {};
 
         auto elapsed = runSimulation(simulationFacade, arguments);
         simulationFacade->setRealTime(simData._realTime + elapsed);

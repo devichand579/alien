@@ -388,7 +388,7 @@ namespace AlienMetal
         return result;
     }
 
-    ContentDesc MetalSceneConverter::getLiveScene(ContentDesc const& description)
+    ContentDesc MetalSceneConverter::getLiveScene(ContentDesc description)
     {
         indexObjects(description);
         std::unordered_set<std::uint64_t> neededCreatures;
@@ -434,10 +434,9 @@ namespace AlienMetal
                 throw std::invalid_argument("A live Metal creature refers to missing genome metadata");
             }
         }
-        auto result = description;
-        std::erase_if(result._creatures, [&](auto const& creature) { return !neededCreatures.contains(creature._id); });
-        std::erase_if(result._genomes, [&](auto const& genome) { return !neededGenomes.contains(genome._id); });
-        return result;
+        std::erase_if(description._creatures, [&](auto const& creature) { return !neededCreatures.contains(creature._id); });
+        std::erase_if(description._genomes, [&](auto const& genome) { return !neededGenomes.contains(genome._id); });
+        return description;
     }
 
     void MetalSceneConverter::updateScene(
@@ -676,7 +675,7 @@ namespace AlienMetal
             std::erase_if(updated._objects, [&](auto const& object) { return indices.contains(object._id); });
         }
         auto const destinations = destinationIndices(updated, particles, objectIds);
-        updateDescriptionAtIndices(updated, particles, connections, objectIds, destinations);
+        updateDescriptionAtIndices(updated, particles, connections, objectIds, destinations, true);
         updateObjectEnergiesAtIndices(updated, objectEnergies, destinations);
         if (!cellStates.empty() || (!creatureStates.empty() && particles.empty()))
         {
@@ -1169,9 +1168,14 @@ namespace AlienMetal
         std::span<Particle const> particles,
         std::span<Connection const> connections,
         std::span<std::uint64_t const> objectIds,
-        std::span<UInt const> destinations)
+        std::span<UInt const> destinations,
+        bool reuseConnectionStorage)
     {
-        std::vector<std::vector<ConnectionDesc>> updatedConnections(particles.size());
+        std::vector<std::vector<ConnectionDesc>> updatedConnections;
+        if (!reuseConnectionStorage)
+        {
+            updatedConnections.resize(particles.size());
+        }
         std::vector<bool> usedConnections(connections.size());
         for (std::size_t i = 0; i < particles.size(); ++i)
         {
@@ -1180,7 +1184,8 @@ namespace AlienMetal
             {
                 throw std::invalid_argument("Metal connection range lies outside the readback buffer");
             }
-            auto& output = updatedConnections.at(i);
+            auto& output = reuseConnectionStorage ? description._objects.at(destinations[i])._connections : updatedConnections.at(i);
+            output.clear();
             output.reserve(particle.connectionCount);
             for (UInt j = 0; j < particle.connectionCount; ++j)
             {
@@ -1205,7 +1210,10 @@ namespace AlienMetal
             auto& object = description._objects.at(destinations[i]);
             object._pos = {particles[i].position.x, particles[i].position.y};
             object._vel = {particles[i].velocity.x, particles[i].velocity.y};
-            object._connections = std::move(updatedConnections.at(i));
+            if (!reuseConnectionStorage)
+            {
+                object._connections = std::move(updatedConnections.at(i));
+            }
         }
     }
 }

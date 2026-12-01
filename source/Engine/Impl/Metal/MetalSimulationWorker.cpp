@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <exception>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -383,8 +386,15 @@ namespace AlienMetal
 
         void refreshScene()
         {
+            auto start = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             _description = readScene(*_physics, std::move(_description));
+            auto converted = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             updateHostServices();
+            if (_profileSteps)
+            {
+                std::clog << "metal_scene_profile conversion_ms=" << std::chrono::duration<double, std::milli>(converted - start).count()
+                          << " host_services_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converted).count() << '\n';
+            }
         }
 
         void updateHostServices()
@@ -402,13 +412,22 @@ namespace AlienMetal
             {
                 throw std::overflow_error("The Metal simulation timestep is exhausted");
             }
+            auto start = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             _physics->step();
+            auto physicsComplete = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             refreshScene();
             if (_physics->getTimestep() % 10 == 0)
             {
                 _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
             }
             publishReadState();
+            if (_profileSteps)
+            {
+                auto complete = std::chrono::steady_clock::now();
+                std::clog << "metal_worker_profile timestep=" << _physics->getTimestep()
+                          << " total_ms=" << std::chrono::duration<double, std::milli>(complete - start).count()
+                          << " readback_ms=" << std::chrono::duration<double, std::milli>(complete - physicsComplete).count() << '\n';
+            }
         }
 
         mutable std::mutex _readMutex;
@@ -443,6 +462,11 @@ namespace AlienMetal
         float _tps = 0;
         std::optional<std::chrono::steady_clock::time_point> _measureTimepoint;
         uint64_t _timestepsSinceMeasurement = 0;
+        bool _profileSteps = []
+        {
+            auto value = std::getenv("ALIEN_METAL_PROFILE");
+            return value && std::string_view(value) == "1";
+        }();
     };
 
     void MetalSimulationWorker::newSimulation(uint64_t timestep, SettingsForSimulation const& _settings)
@@ -657,7 +681,7 @@ namespace AlienMetal
             }
             object._connections = std::move(connections);
         }
-        return MetalSceneConverter::getLiveScene(result);
+        return MetalSceneConverter::getLiveScene(std::move(result));
     }
 
     ContentDesc MetalSimulationWorker::getSelectedSimulationData(bool includeClusters)

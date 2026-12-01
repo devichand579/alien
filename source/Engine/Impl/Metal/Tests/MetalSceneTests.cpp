@@ -37,6 +37,25 @@ namespace
     }
 }
 
+TEST(MetalSceneTests, ownedReadbackReusesConnectionStorageAndUpdatesGraphValues)
+{
+    auto scene = createScene();
+    auto buffers = MetalSceneConverter::toBuffers(scene);
+    auto firstStorage = scene._objects.at(0)._connections.data();
+    auto secondStorage = scene._objects.at(1)._connections.data();
+    buffers.particles.at(0).position = {3, 4};
+    buffers.connections.at(0).distance = 2;
+    SceneView view{
+        .particles = buffers.particles, .connections = buffers.connections, .properties = buffers.properties, .objectEnergies = buffers.objectEnergies};
+    scene = MetalSceneConverter::updateOwnedScene(std::move(scene), view, {});
+    EXPECT_EQ(firstStorage, scene._objects.at(0)._connections.data());
+    EXPECT_EQ(secondStorage, scene._objects.at(1)._connections.data());
+    EXPECT_EQ(RealVector2D(3, 4), scene._objects.at(0)._pos);
+    EXPECT_FLOAT_EQ(2, scene._objects.at(0)._connections.at(0)._distance);
+    EXPECT_EQ(900000000002ull, scene._objects.at(0)._connections.at(0)._objectId);
+    EXPECT_EQ(900000000001ull, scene._objects.at(1)._connections.at(0)._objectId);
+}
+
 TEST(MetalSceneTests, energyFlowSettingsAndDigestorMetadataRoundTrip)
 {
     SimulationParameters parameters;
@@ -2158,6 +2177,10 @@ TEST(MetalSceneTests, liveSceneExportDropsUnreferencedRecordsAndSharesGenomes)
     EXPECT_EQ(1000, live._creatures.at(1)._id);
     EXPECT_EQ(60, live._genomes.at(0)._id);
     EXPECT_EQ(live, MetalSceneConverter::getLiveScene(live));
+    auto storage = scene._objects.data();
+    auto transferred = MetalSceneConverter::getLiveScene(std::move(scene));
+    EXPECT_EQ(live, transferred);
+    EXPECT_EQ(storage, transferred._objects.data());
 }
 
 TEST(MetalSceneTests, liveSceneExportRetainsStaticAndUnreadyCellsWithoutRetainingDeadAncestors)
