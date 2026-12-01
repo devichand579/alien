@@ -65,6 +65,8 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/SignalCellKernels.metal" METAL_SIGNAL_CEL
 string(REPLACE "#include \"MetalMath.h\"" "" METAL_SIGNAL_CELL_SOURCE "${METAL_SIGNAL_CELL_SOURCE}")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/CommunicationKernels.metal" METAL_COMMUNICATION_SOURCE)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/ConstructorBirthKernels.metal" METAL_CONSTRUCTOR_BIRTH_SOURCE)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/GenomeNodeGrowthKernels.metal" METAL_GENOME_NODE_GROWTH_SOURCE)
+string(REPLACE "#include \"GenomeNodeGrowthKernels.metal\"" "${METAL_GENOME_NODE_GROWTH_SOURCE}" METAL_CONSTRUCTOR_BIRTH_SOURCE "${METAL_CONSTRUCTOR_BIRTH_SOURCE}")
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/GenomeGraphKernels.metal" METAL_GENOME_GRAPH_SOURCE)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/GenomeMutationKernels.metal" METAL_GENOME_MUTATION_SOURCE)
 file(READ "${PROJECT_SOURCE_DIR}/source/Data/CellTypeConstants.h" METAL_CELL_CONSTANTS)
@@ -75,7 +77,7 @@ foreach(defaultName DepotStorageLimit_Default SensorAutoTrigger_Default SensorTa
     DigestorRawEnergyConductivity_Default SignalDelay_Default CommunicatorRange_Default CommunicatorOneway_Default RestrictToColors_Default
     DetectEnergyMinDensity_Default DetectFreeCellMinDensity_Default MuscleMaxDistanceDeviation_Default MuscleAttractionRepulsionRatio_Default
     SignalIntegratorNewSignalWeight_Default ConstructorAutoTriggerInterval_Default ConstructorAutoTriggerInterval_Min
-    ConstructorConstructionAngle_Min ConstructorConstructionAngle_Max)
+    ConstructorConstructionAngle_Min ConstructorConstructionAngle_Max ConnectionWeight_Min ConnectionWeight_Max)
     string(REGEX MATCH "auto constexpr ${defaultName} = ([^;]+);" defaultMatch "${METAL_CELL_CONSTANTS}")
     if(NOT defaultMatch)
         message(FATAL_ERROR "Missing shared genome default ${defaultName}")
@@ -140,6 +142,9 @@ set_source_files_properties(ConstructorKernels.metal ConstructorBirthKernels.met
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ConstructorKernels.metal ConstructorBirthKernels.metal)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS GenomeGraphKernels.metal)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS GenomeMutationKernels.metal)
+target_sources(EngineMetal PRIVATE GenomeNodeGrowthKernels.metal)
+set_source_files_properties(GenomeNodeGrowthKernels.metal PROPERTIES HEADER_FILE_ONLY ON)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS GenomeNodeGrowthKernels.metal)
 set_source_files_properties(ReconnectorKernels.metal PROPERTIES HEADER_FILE_ONLY ON)
 target_sources(EngineMetal PRIVATE DetonatorKernels.metal)
 set_source_files_properties(DetonatorKernels.metal PROPERTIES HEADER_FILE_ONLY ON)

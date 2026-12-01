@@ -4433,6 +4433,40 @@ The ten remaining structural operators and active meta-mutations still stop
 explicitly. Their guards are covered individually. These two operators alone
 do not yet unblock the full unmodified Hanging Garden duration tests.
 
+## Gene extension and node addition
+
+Extend-gene and add-node mutations now execute on Metal. Extension adds one
+endpoint to each selected gene; addition visits the original insertion slots
+in reverse order, after extension. Both respect the CUDA 2,000-node mutation
+limit while preserving larger imported genes. New nodes inherit neighboring
+colors and receive a random non-void cell type and mode. Half retain default
+properties and identity networks; half receive sparse random networks and
+random properties in the shared value ranges. Memory-cell entries are reserved
+before dispatch. Feedback weights reach successor nodes, non-separated
+constructors, and concatenated copies in the same cases as CUDA.
+
+Capacity planning uses current gene sizes and the enabled operators. It does
+not reserve 2,000 nodes for every small gene. Insertion shifts only the selected
+gene, and nodes and constructor records are compacted together before graph
+cleanup. Readback validates structural count bounds and reconstructs the
+resulting node payloads. Mutation accounting uses the final structural size
+before graph cleanup.
+
+Six new GPU regression cases cover payload preservation, insertion order,
+sparse/default networks and properties, feedback connections, size limits,
+combined growth and removal, and extension of an empty referenced gene. The
+original CUDA growth and new-node suites passed all 29 tests on the authorized
+NVIDIA GPU. The native build, all 46 Metal/rendering groups, and all 106
+constructor-birth cases passed. The largest guarded initial focused
+case group peaked at 326 MiB process footprint with normal memory pressure
+and no additional swap. The small growth case also passed with Metal API and
+shader validation enabled. Reports are under
+`build-agent-tools/local-stability/mutation-support/`.
+
+Eight structural operators and active meta-mutations remain explicitly gated.
+Full original-scene duration validation and sustained GUI responsiveness remain
+open requirements.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

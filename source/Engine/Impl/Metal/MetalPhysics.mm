@@ -4242,7 +4242,18 @@ namespace AlienMetal
                 newGenes += found->geneCount;
                 newNodes += found->nodeCount;
                 newEntries += found->entryCount;
-                if (found->rates.structural[2] > 0 || found->rates.structural[3] > 0)
+                if (found->rates.structural[0] > 0 || found->rates.structural[1] > 0)
+                {
+                    auto ranges = static_cast<ConstructorGeneData const*>(constructorGenes.contents);
+                    for (UInt gene = 0; gene < found->geneCount; ++gene)
+                    {
+                        auto count = ranges[found->geneStart + gene].nodeCount;
+                        auto additional = std::uint64_t(maximumMutatedGeneNodes(count, found->rates)) - count;
+                        newNodes += additional;
+                        newEntries += additional * MEMORY_ENTRY_LIMIT;
+                    }
+                }
+                if (std::ranges::any_of(std::span(found->rates.structural, 4), [](float rate) { return rate > 0; }))
                 {
                     newEntries += std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
                 }

@@ -35,12 +35,26 @@ namespace AlienMetal
     {
         for (UInt i = 0; i < 12; ++i)
         {
-            if (i != 2 && i != 3 && rates.structural[i] > 0)
+            if (i >= 4 && rates.structural[i] > 0)
             {
                 return true;
             }
         }
         return false;
+    }
+
+    inline UInt maximumMutatedGeneNodes(UInt count, MutationRatesData const& rates)
+    {
+        auto result = std::uint64_t(count);
+        if (result < GENOME_MAX_MUTATED_NODES && rates.structural[0] > 0)
+        {
+            ++result;
+        }
+        if (result < GENOME_MAX_MUTATED_NODES && rates.structural[1] > 0)
+        {
+            result = std::min<std::uint64_t>(GENOME_MAX_MUTATED_NODES, result * 2 + 1);
+        }
+        return UInt(result);
     }
 
     inline bool isValidGenomeState(GenomeStateData const& state)

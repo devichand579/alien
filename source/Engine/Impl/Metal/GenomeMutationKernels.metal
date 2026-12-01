@@ -62,6 +62,75 @@ inline uint randomDifferentGenomeMode(uint current, uint count, thread RandomSta
     return mode >= current ? mode + 1u : mode;
 }
 
+inline uint selectGenomeMode(uint current, uint count, thread RandomState& random, bool excludeCurrent)
+{
+    return excludeCurrent ? randomDifferentGenomeMode(current, count, random) : (nextRandom(random) & 0x7fffffffu) % count;
+}
+
+inline float setGenomeCellMode(device GenomeNodeTemplate& node, thread RandomState& random, bool excludeCurrent)
+{
+    device auto& signal = node.signal;
+    switch (signal.type)
+    {
+    case SIGNAL_SENSOR_CELL:
+        node.sensor.mode = selectGenomeMode(node.sensor.mode, SENSOR_CREATURE + 1u, random, excludeCurrent);
+        node.sensor.minDensity =
+            node.sensor.mode == SENSOR_ENERGY ? GenomeDefaults::DetectEnergyMinDensity_Default : GenomeDefaults::DetectFreeCellMinDensity_Default;
+        node.sensor.restrictToColors = GenomeDefaults::RestrictToColors_Default;
+        node.sensor.restrictToLineage = 0;
+        node.sensor.minNumCells = 0;
+        node.sensor.maxNumCells = 0;
+        break;
+    case SIGNAL_GENERATOR_CELL:
+        signal.mode = selectGenomeMode(signal.mode, GENERATOR_SAWTOOTH + 1u, random, excludeCurrent);
+        signal.period = GenomeDefaults::GeneratorPeriod_Default;
+        break;
+    case SIGNAL_ATTACKER_CELL:
+        signal.mode = selectGenomeMode(signal.mode, ATTACK_CREATURE + 1u, random, excludeCurrent);
+        signal.attackColors = GenomeDefaults::RestrictToColors_Default;
+        break;
+    case SIGNAL_MUSCLE_CELL: {
+        auto mode = selectGenomeMode(node.muscle.mode, MUSCLE_MODE_COUNT, random, excludeCurrent);
+        node.muscle = {};
+        node.muscle.mode = mode;
+        node.muscle.initialValue = BIOLOGY_UNSET_FRONT_ANGLE;
+        node.muscle.forward = 1;
+        node.muscle.maxDeviation = mode == MUSCLE_AUTO_CRAWLING || mode == MUSCLE_MANUAL_CRAWLING ? GenomeDefaults::MuscleMaxDistanceDeviation_Default
+                                                                                                  : GenomeDefaults::MuscleMaxAngleDeviation_Default;
+        node.muscle.ratio =
+            mode == MUSCLE_ANGLE_BENDING ? GenomeDefaults::MuscleAttractionRepulsionRatio_Default : GenomeDefaults::MuscleForwardBackwardRatio_Default;
+        break;
+    }
+    case SIGNAL_DEFENDER_CELL:
+        signal.mode = selectGenomeMode(signal.mode, DEFEND_AGAINST_INJECTOR + 1u, random, excludeCurrent);
+        break;
+    case SIGNAL_RECONNECTOR_CELL:
+        signal.mode = selectGenomeMode(signal.mode, RECONNECT_CREATURE + 1u, random, excludeCurrent);
+        signal.reconnectorColors = GenomeDefaults::RestrictToColors_Default;
+        signal.reconnectorMinCells = 0;
+        signal.reconnectorMaxCells = 0;
+        signal.lineageRestriction = 0;
+        break;
+    case SIGNAL_MEMORY_CELL:
+        signal.mode = selectGenomeMode(signal.mode, MEMORY_INTEGRATOR + 1u, random, excludeCurrent);
+        signal.delay = GenomeDefaults::SignalDelay_Default;
+        signal.flags = signal.mode == MEMORY_RECORDER || signal.mode == MEMORY_STORAGE ? uint(SIGNAL_READ_ONLY) : 0u;
+        signal.written = 0;
+        signal.newSignalWeight = GenomeDefaults::SignalIntegratorNewSignalWeight_Default;
+        break;
+    case SIGNAL_COMMUNICATOR_CELL:
+        signal.mode = selectGenomeMode(signal.mode, COMMUNICATOR_RECEIVER + 1u, random, excludeCurrent);
+        signal.senderRange = GenomeDefaults::CommunicatorRange_Default;
+        signal.flags = signal.mode == COMMUNICATOR_SENDER && GenomeDefaults::CommunicatorOneway_Default ? uint(COMMUNICATOR_ONEWAY) : 0u;
+        signal.receiverColors = GenomeDefaults::RestrictToColors_Default;
+        signal.lineageRestriction = 0;
+        break;
+    default:
+        return 0;
+    }
+    return 1;
+}
+
 inline float mutateGenomeCellModes(device GenomeNodeTemplate* nodes, uint count, float probability, thread RandomState& random)
 {
     if (probability <= 0)
@@ -75,68 +144,7 @@ inline float mutateGenomeCellModes(device GenomeNodeTemplate* nodes, uint count,
         {
             continue;
         }
-        device auto& node = nodes[i];
-        device auto& signal = node.signal;
-        switch (signal.type)
-        {
-        case SIGNAL_SENSOR_CELL:
-            node.sensor.mode = randomDifferentGenomeMode(node.sensor.mode, SENSOR_CREATURE + 1u, random);
-            node.sensor.minDensity = node.sensor.mode == SENSOR_ENERGY ? GenomeDefaults::DetectEnergyMinDensity_Default
-                : GenomeDefaults::DetectFreeCellMinDensity_Default;
-            node.sensor.restrictToColors = GenomeDefaults::RestrictToColors_Default;
-            node.sensor.restrictToLineage = 0;
-            node.sensor.minNumCells = 0;
-            node.sensor.maxNumCells = 0;
-            break;
-        case SIGNAL_GENERATOR_CELL:
-            signal.mode = randomDifferentGenomeMode(signal.mode, GENERATOR_SAWTOOTH + 1u, random);
-            signal.period = GenomeDefaults::GeneratorPeriod_Default;
-            break;
-        case SIGNAL_ATTACKER_CELL:
-            signal.mode = randomDifferentGenomeMode(signal.mode, ATTACK_CREATURE + 1u, random);
-            signal.attackColors = GenomeDefaults::RestrictToColors_Default;
-            break;
-        case SIGNAL_MUSCLE_CELL:
-        {
-            auto mode = randomDifferentGenomeMode(node.muscle.mode, MUSCLE_MODE_COUNT, random);
-            node.muscle = {};
-            node.muscle.mode = mode;
-            node.muscle.initialValue = BIOLOGY_UNSET_FRONT_ANGLE;
-            node.muscle.forward = 1;
-            node.muscle.maxDeviation = mode == MUSCLE_AUTO_CRAWLING || mode == MUSCLE_MANUAL_CRAWLING
-                ? GenomeDefaults::MuscleMaxDistanceDeviation_Default : GenomeDefaults::MuscleMaxAngleDeviation_Default;
-            node.muscle.ratio = mode == MUSCLE_ANGLE_BENDING ? GenomeDefaults::MuscleAttractionRepulsionRatio_Default
-                : GenomeDefaults::MuscleForwardBackwardRatio_Default;
-            break;
-        }
-        case SIGNAL_DEFENDER_CELL:
-            signal.mode = randomDifferentGenomeMode(signal.mode, DEFEND_AGAINST_INJECTOR + 1u, random);
-            break;
-        case SIGNAL_RECONNECTOR_CELL:
-            signal.mode = randomDifferentGenomeMode(signal.mode, RECONNECT_CREATURE + 1u, random);
-            signal.reconnectorColors = GenomeDefaults::RestrictToColors_Default;
-            signal.reconnectorMinCells = 0;
-            signal.reconnectorMaxCells = 0;
-            signal.lineageRestriction = 0;
-            break;
-        case SIGNAL_MEMORY_CELL:
-            signal.mode = randomDifferentGenomeMode(signal.mode, MEMORY_INTEGRATOR + 1u, random);
-            signal.delay = GenomeDefaults::SignalDelay_Default;
-            signal.flags = signal.mode == MEMORY_RECORDER || signal.mode == MEMORY_STORAGE ? uint(SIGNAL_READ_ONLY) : 0u;
-            signal.written = 0;
-            signal.newSignalWeight = GenomeDefaults::SignalIntegratorNewSignalWeight_Default;
-            break;
-        case SIGNAL_COMMUNICATOR_CELL:
-            signal.mode = randomDifferentGenomeMode(signal.mode, COMMUNICATOR_RECEIVER + 1u, random);
-            signal.senderRange = GenomeDefaults::CommunicatorRange_Default;
-            signal.flags = signal.mode == COMMUNICATOR_SENDER && GenomeDefaults::CommunicatorOneway_Default ? uint(COMMUNICATOR_ONEWAY) : 0u;
-            signal.receiverColors = GenomeDefaults::RestrictToColors_Default;
-            signal.lineageRestriction = 0;
-            break;
-        default:
-            continue;
-        }
-        total += 1;
+        total += setGenomeCellMode(nodes[i], random, true);
     }
     return total;
 }

@@ -110,6 +110,211 @@ inline void mutateGenomePropertyMemory(device SignalCellData& signal, device Sig
     }
 }
 
+struct GenomePropertyOperation
+{
+    float sigma;
+    float enumProbability;
+    bool randomize;
+
+    float number(float value, float lower, float upper, thread RandomState& random, thread float& total) const
+    {
+        return randomize ? lower + genomeRandom(random) * (upper - lower) : mutateGenomePropertyNumber(value, lower, upper, sigma, random, total);
+    }
+
+    uint integer(uint value, int lower, int upper, thread RandomState& random, thread float& total) const
+    {
+        return randomize ? uint(lower) + (nextRandom(random) & 0x7fffffffu) % uint(upper - lower + 1)
+                         : mutateGenomePropertyInteger(value, lower, upper, sigma, random, total);
+    }
+
+    void flag(device uint& value, uint bit, thread RandomState& random, thread float& total) const
+    {
+        if (randomize)
+        {
+            value = (value & ~bit) | ((nextRandom(random) & 1u) != 0 ? bit : 0u);
+        }
+        else
+        {
+            mutateGenomePropertyFlag(value, bit, enumProbability, random, total);
+        }
+    }
+
+    void mask(device uint& value, uint bits, thread RandomState& random, thread float& total) const
+    {
+        if (randomize)
+        {
+            auto low = nextRandom(random) & 255u;
+            value = (low | ((nextRandom(random) & 255u) << 8u)) & bits;
+        }
+        else
+        {
+            mutateGenomePropertyMask(value, bits, enumProbability, random, total);
+        }
+    }
+
+    void enumeration(device uint& value, uint count, thread RandomState& random, thread float& total) const
+    {
+        if (randomize)
+        {
+            value = (nextRandom(random) & 0x7fffffffu) % count;
+        }
+        else
+        {
+            mutateGenomePropertyEnum(value, count, enumProbability, random, total);
+        }
+    }
+
+    void filter(device uint& minimum, device uint& maximum, device uint& colors, device uint& lineage, thread RandomState& random, thread float& total) const
+    {
+        if (!randomize)
+        {
+            mutateGenomePropertyFilter(minimum, maximum, colors, lineage, sigma, enumProbability, random, total);
+            return;
+        }
+        minimum = integer(minimum, 0, 100, random, total);
+        maximum = integer(maximum, 0, 100, random, total);
+        mask(colors, 1023u, random, total);
+        enumeration(lineage, 3u, random, total);
+        if (maximum > 0 && minimum > maximum)
+        {
+            auto previous = minimum;
+            minimum = maximum;
+            maximum = previous;
+        }
+    }
+
+    void memory(device SignalCellData& signal, device SignalEntryData* entries, uint entryBase, thread RandomState& random, thread float& total) const
+    {
+        if (!randomize)
+        {
+            mutateGenomePropertyMemory(signal, entries, entryBase, sigma, random, total);
+            return;
+        }
+        signal.entryCount = integer(signal.entryCount, 0, int(MEMORY_ENTRY_LIMIT), random, total);
+        auto start = signal.entryStart - entryBase;
+        for (uint i = 0; i < signal.entryCount; ++i)
+        {
+            for (uint channel = 0; channel < NEURAL_SIGNAL_COUNT; ++channel)
+            {
+                entries[start + i].channels[channel] = number(0, -2, 2, random, total);
+            }
+        }
+    }
+};
+
+inline void applyGenomeProperties(
+    device GenomeNodeTemplate& node,
+    uint geneCount,
+    device SignalEntryData* entries,
+    uint entryBase,
+    thread const GenomePropertyOperation& operation,
+    thread RandomState& random,
+    thread float& total)
+{
+    device auto& signal = node.signal;
+    switch (signal.type)
+    {
+    case SIGNAL_DEPOT_CELL:
+        signal.depotLimit = operation.number(signal.depotLimit, 0, 1000, random, total);
+        break;
+    case SIGNAL_SENSOR_CELL:
+        operation.flag(node.sensor.flags, SENSOR_AUTO_TRIGGER, random, total);
+        operation.flag(node.sensor.flags, SENSOR_TAG_FOR_ATTACKERS, random, total);
+        node.sensor.minRange = operation.integer(node.sensor.minRange, 0, int(node.sensor.maxRange), random, total);
+        node.sensor.maxRange = operation.integer(node.sensor.maxRange, int(node.sensor.minRange), 512, random, total);
+        if (node.sensor.mode == SENSOR_ENERGY || node.sensor.mode == SENSOR_FREE_CELL)
+        {
+            node.sensor.minDensity = operation.number(node.sensor.minDensity, 0, 1, random, total);
+        }
+        if (node.sensor.mode == SENSOR_FREE_CELL)
+        {
+            operation.mask(node.sensor.restrictToColors, 1023u, random, total);
+        }
+        if (node.sensor.mode == SENSOR_CREATURE)
+        {
+            operation.filter(node.sensor.minNumCells, node.sensor.maxNumCells, node.sensor.restrictToColors, node.sensor.restrictToLineage, random, total);
+        }
+        break;
+    case SIGNAL_GENERATOR_CELL:
+        operation.flag(signal.flags, SIGNAL_ADDITIVE, random, total);
+        signal.minimum = operation.number(signal.minimum, -2, 2, random, total);
+        signal.maximum = operation.number(signal.maximum, -2, 2, random, total);
+        signal.timeOffset = int(operation.integer(uint(signal.timeOffset), 0, 100, random, total));
+        signal.period = int(operation.integer(uint(signal.period), 1, 100, random, total));
+        if (signal.minimum > signal.maximum)
+        {
+            auto previous = signal.minimum;
+            signal.minimum = signal.maximum;
+            signal.maximum = previous;
+        }
+        break;
+    case SIGNAL_ATTACKER_CELL:
+        if (signal.mode == ATTACK_FREE_CELL)
+        {
+            operation.mask(signal.attackColors, 1023u, random, total);
+        }
+        break;
+    case SIGNAL_INJECTOR_CELL:
+        signal.injectorGeneIndex = operation.integer(signal.injectorGeneIndex, 0, int(max(1u, geneCount) - 1u), random, total);
+        break;
+    case SIGNAL_MUSCLE_CELL:
+        if (node.muscle.mode != MUSCLE_DIRECT_MOVEMENT)
+        {
+            node.muscle.maxDeviation = operation.number(node.muscle.maxDeviation, 0, 1, random, total);
+            node.muscle.ratio = operation.number(node.muscle.ratio, 0, 1, random, total);
+        }
+        break;
+    case SIGNAL_RECONNECTOR_CELL:
+        if (signal.mode == RECONNECT_FREE_CELL)
+        {
+            operation.mask(signal.reconnectorColors, 1023u, random, total);
+        }
+        if (signal.mode == RECONNECT_CREATURE)
+        {
+            operation.filter(signal.reconnectorMinCells, signal.reconnectorMaxCells, signal.reconnectorColors, signal.lineageRestriction, random, total);
+        }
+        break;
+    case SIGNAL_DETONATOR_CELL:
+        signal.detonatorCountdown = int(operation.integer(uint(signal.detonatorCountdown), 1, 100, random, total));
+        break;
+    case SIGNAL_DIGESTOR_CELL:
+        node.cell.rawEnergyConductivity = operation.number(node.cell.rawEnergyConductivity, 0, 1, random, total);
+        break;
+    case SIGNAL_MEMORY_CELL:
+        operation.mask(signal.channelMask, 65535u, random, total);
+        operation.memory(signal, entries, entryBase, random, total);
+        if (signal.mode == MEMORY_DELAY)
+        {
+            signal.delay = operation.integer(signal.delay, 0, int(MEMORY_ENTRY_LIMIT), random, total);
+        }
+        if (signal.mode == MEMORY_RECORDER || signal.mode == MEMORY_STORAGE)
+        {
+            operation.flag(signal.flags, SIGNAL_READ_ONLY, random, total);
+            if (signal.mode == MEMORY_RECORDER)
+            {
+                signal.written = operation.integer(signal.written, 0, int(signal.entryCount), random, total);
+            }
+        }
+        if (signal.mode == MEMORY_INTEGRATOR)
+        {
+            signal.newSignalWeight = operation.number(signal.newSignalWeight, 0, 1, random, total);
+        }
+        break;
+    case SIGNAL_COMMUNICATOR_CELL:
+        if (signal.mode == COMMUNICATOR_SENDER)
+        {
+            signal.senderRange = operation.integer(signal.senderRange, 0, 20, random, total);
+            operation.flag(signal.flags, COMMUNICATOR_ONEWAY, random, total);
+        }
+        else
+        {
+            operation.mask(signal.receiverColors, 1023u, random, total);
+            operation.enumeration(signal.lineageRestriction, 3u, random, total);
+        }
+        break;
+    }
+}
+
 inline float mutateGenomeProperties(device GenomeNodeTemplate* nodes, uint count, uint geneCount,
     device SignalEntryData* entries, uint entryBase, thread const MutationRatesData& rates, thread RandomState& random)
 {
@@ -129,111 +334,8 @@ inline float mutateGenomeProperties(device GenomeNodeTemplate* nodes, uint count
             {
                 continue;
             }
-            device auto& node = nodes[i];
-            device auto& signal = node.signal;
-            switch (signal.type)
-            {
-            case SIGNAL_DEPOT_CELL:
-                signal.depotLimit = mutateGenomePropertyNumber(signal.depotLimit, 0, 1000, sigma, random, total);
-                break;
-            case SIGNAL_SENSOR_CELL:
-                mutateGenomePropertyFlag(node.sensor.flags, SENSOR_AUTO_TRIGGER, enumProbability, random, total);
-                mutateGenomePropertyFlag(node.sensor.flags, SENSOR_TAG_FOR_ATTACKERS, enumProbability, random, total);
-                node.sensor.minRange = mutateGenomePropertyInteger(node.sensor.minRange, 0, int(node.sensor.maxRange), sigma, random, total);
-                node.sensor.maxRange = mutateGenomePropertyInteger(node.sensor.maxRange, int(node.sensor.minRange), 512, sigma, random, total);
-                if (node.sensor.mode == SENSOR_ENERGY || node.sensor.mode == SENSOR_FREE_CELL)
-                {
-                    node.sensor.minDensity = mutateGenomePropertyNumber(node.sensor.minDensity, 0, 1, sigma, random, total);
-                }
-                if (node.sensor.mode == SENSOR_FREE_CELL)
-                {
-                    mutateGenomePropertyMask(node.sensor.restrictToColors, 1023u, enumProbability, random, total);
-                }
-                if (node.sensor.mode == SENSOR_CREATURE)
-                {
-                    mutateGenomePropertyFilter(node.sensor.minNumCells, node.sensor.maxNumCells, node.sensor.restrictToColors,
-                        node.sensor.restrictToLineage, sigma, enumProbability, random, total);
-                }
-                break;
-            case SIGNAL_GENERATOR_CELL:
-                mutateGenomePropertyFlag(signal.flags, SIGNAL_ADDITIVE, enumProbability, random, total);
-                signal.minimum = mutateGenomePropertyNumber(signal.minimum, -2, 2, sigma, random, total);
-                signal.maximum = mutateGenomePropertyNumber(signal.maximum, -2, 2, sigma, random, total);
-                signal.timeOffset = int(mutateGenomePropertyInteger(uint(signal.timeOffset), 0, 100, sigma, random, total));
-                signal.period = int(mutateGenomePropertyInteger(uint(signal.period), 1, 100, sigma, random, total));
-                if (signal.minimum > signal.maximum)
-                {
-                    auto previous = signal.minimum;
-                    signal.minimum = signal.maximum;
-                    signal.maximum = previous;
-                }
-                break;
-            case SIGNAL_ATTACKER_CELL:
-                if (signal.mode == ATTACK_FREE_CELL)
-                {
-                    mutateGenomePropertyMask(signal.attackColors, 1023u, enumProbability, random, total);
-                }
-                break;
-            case SIGNAL_INJECTOR_CELL:
-                signal.injectorGeneIndex = mutateGenomePropertyInteger(signal.injectorGeneIndex, 0, int(max(1u, geneCount) - 1u), sigma, random, total);
-                break;
-            case SIGNAL_MUSCLE_CELL:
-                if (node.muscle.mode != MUSCLE_DIRECT_MOVEMENT)
-                {
-                    node.muscle.maxDeviation = mutateGenomePropertyNumber(node.muscle.maxDeviation, 0, 1, sigma, random, total);
-                    node.muscle.ratio = mutateGenomePropertyNumber(node.muscle.ratio, 0, 1, sigma, random, total);
-                }
-                break;
-            case SIGNAL_RECONNECTOR_CELL:
-                if (signal.mode == RECONNECT_FREE_CELL)
-                {
-                    mutateGenomePropertyMask(signal.reconnectorColors, 1023u, enumProbability, random, total);
-                }
-                if (signal.mode == RECONNECT_CREATURE)
-                {
-                    mutateGenomePropertyFilter(signal.reconnectorMinCells, signal.reconnectorMaxCells, signal.reconnectorColors,
-                        signal.lineageRestriction, sigma, enumProbability, random, total);
-                }
-                break;
-            case SIGNAL_DETONATOR_CELL:
-                signal.detonatorCountdown = int(mutateGenomePropertyInteger(uint(signal.detonatorCountdown), 1, 100, sigma, random, total));
-                break;
-            case SIGNAL_DIGESTOR_CELL:
-                node.cell.rawEnergyConductivity = mutateGenomePropertyNumber(node.cell.rawEnergyConductivity, 0, 1, sigma, random, total);
-                break;
-            case SIGNAL_MEMORY_CELL:
-                mutateGenomePropertyMask(signal.channelMask, 65535u, enumProbability, random, total);
-                mutateGenomePropertyMemory(signal, entries, entryBase, sigma, random, total);
-                if (signal.mode == MEMORY_DELAY)
-                {
-                    signal.delay = mutateGenomePropertyInteger(signal.delay, 0, int(MEMORY_ENTRY_LIMIT), sigma, random, total);
-                }
-                if (signal.mode == MEMORY_RECORDER || signal.mode == MEMORY_STORAGE)
-                {
-                    mutateGenomePropertyFlag(signal.flags, SIGNAL_READ_ONLY, enumProbability, random, total);
-                    if (signal.mode == MEMORY_RECORDER)
-                    {
-                        signal.written = mutateGenomePropertyInteger(signal.written, 0, int(signal.entryCount), sigma, random, total);
-                    }
-                }
-                if (signal.mode == MEMORY_INTEGRATOR)
-                {
-                    signal.newSignalWeight = mutateGenomePropertyNumber(signal.newSignalWeight, 0, 1, sigma, random, total);
-                }
-                break;
-            case SIGNAL_COMMUNICATOR_CELL:
-                if (signal.mode == COMMUNICATOR_SENDER)
-                {
-                    signal.senderRange = mutateGenomePropertyInteger(signal.senderRange, 0, 20, sigma, random, total);
-                    mutateGenomePropertyFlag(signal.flags, COMMUNICATOR_ONEWAY, enumProbability, random, total);
-                }
-                else
-                {
-                    mutateGenomePropertyMask(signal.receiverColors, 1023u, enumProbability, random, total);
-                    mutateGenomePropertyEnum(signal.lineageRestriction, 3u, enumProbability, random, total);
-                }
-                break;
-            }
+            GenomePropertyOperation operation{sigma, enumProbability, false};
+            applyGenomeProperties(nodes[i], geneCount, entries, entryBase, operation, random, total);
         }
     }
     return total;
@@ -527,6 +629,8 @@ inline float mutateGenomeConstructors(thread const GenomeStateData& genome, devi
     return total;
 }
 
+#include "GenomeNodeGrowthKernels.metal"
+
 inline void removeGenomeNode(device ConstructorGeneData& range, device GenomeNodeTemplate* nodes, device ConstructorNodeData* constructors, uint position)
 {
     for (uint i = position; i + 1u < range.nodeCount; ++i)
@@ -548,7 +652,7 @@ inline float mutateGenomeNodeRemovals(
 {
     auto trim = genome.rates.structural[2];
     auto remove = genome.rates.structural[3];
-    if (trim <= 0 && remove <= 0)
+    if (trim <= 0 && remove <= 0 && genome.rates.structural[0] <= 0 && genome.rates.structural[1] <= 0)
     {
         return 0;
     }
@@ -737,6 +841,11 @@ kernel void mutateConstructorGenomes(
         total += mutateGenomeCustomization(nodes + nodeStart, source.nodeCount, source.rates.customization, arguments, random);
         total += mutateGenomeVoids(clone, ranges, constructors, nodes, genes, random);
         total += mutateGenomeConstructors(clone, ranges, constructors, nodes, random);
+        total += mutateGenomeNodeGrowth(clone, ranges, constructors, nodes, mutableEntries, arguments, mutableEntryStart, graphScratch, random, result);
+        if (result[4] != 0)
+        {
+            return;
+        }
         total += mutateGenomeNodeRemovals(clone, ranges, constructors, nodeCounts, genes, nodes, random);
         for (uint j = 0; j < clone.nodeCount; ++j)
         {

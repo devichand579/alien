@@ -970,6 +970,7 @@ namespace AlienMetal
         GENOME_RESTART_NODE = 4u,
         GENOME_HOMOGENEOUS_TYPE = 8u,
         GENOME_SHAPE_COUNT = 8u,
+        GENOME_MAX_MUTATED_NODES = 2000u,
         GENOME_MAX_SEPARATION_TARGETS = 2u
     };
 
