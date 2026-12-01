@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -276,6 +277,58 @@ namespace
         near(total, 51200);
     }
 
+    void largeCompactionPreservesEverySurvivingPlaneWithSharedScratch()
+    {
+        constexpr UInt COUNT = 270000;
+        Scene scene(COUNT, FREE_CELL_PARTICLE);
+        auto config = settings();
+        config.worldWidth = 2048;
+        config.worldHeight = 2048;
+        config.minCellEnergy.fill(50);
+        config.cellDeathProbability.fill(1);
+        std::vector<NeuralNetworkData> networks(COUNT);
+        std::vector<NeuralStateData> neural(COUNT);
+        for (UInt i = 0; i < COUNT; ++i)
+        {
+            scene.particles.at(i).position = {20 + 2 * float(i % 512), 20 + 2 * float(i / 512)};
+            scene.particles.at(i).velocity = {0.125f, 0.25f};
+            scene.energies.at(i).energy = i % 17 == 0 ? 49 : 100;
+            networks.at(i).weights[0] = Int8(i % 64);
+            networks.at(i).biases[0] = float(i % 32) * 0.125f;
+            neural.at(i).activity.signals[0] = float(i % 16) * 0.125f;
+            neural.at(i).activity.memory[0] = float(i % 8) * 0.25f;
+        }
+        MetalPhysics physics(config);
+        physics.setParticles(scene.particles, {}, scene.properties, scene.energies, scene.cells, scene.creatures, networks, neural);
+        physics.setEnergyParticles({}, {}, COUNT + 1);
+        physics.step();
+        auto view = physics.getSceneView();
+        UInt destination = 0;
+        for (UInt i = 0; i < COUNT; ++i)
+        {
+            if (i % 17 == 0)
+            {
+                continue;
+            }
+            require(view.objectEnergies[destination].id == i + 1, "Compaction changed the surviving object identity or order");
+            require(view.properties[destination].color == scene.properties.at(i).color, "Compaction lost a surviving color");
+            near(view.objectEnergies[destination].energy, 100);
+            near(view.particles[destination].position.x, scene.particles.at(i).position.x + config.timestepSize * 0.125f);
+            near(view.particles[destination].position.y, scene.particles.at(i).position.y + config.timestepSize * 0.25f);
+            near(view.particles[destination].velocity.x, 0.125f);
+            near(view.particles[destination].velocity.y, 0.25f);
+            require(std::memcmp(&view.neuralNetworks[destination], &networks.at(i), sizeof(NeuralNetworkData)) == 0,
+                "Compaction lost a surviving neural network");
+            require(std::memcmp(&view.neuralStates[destination], &neural.at(i), sizeof(NeuralStateData)) == 0,
+                "Compaction lost surviving neural activity");
+            ++destination;
+        }
+        require(destination == view.particles.size(), "Compaction retained a dead object or dropped a live object");
+        require(view.energies.size() == COUNT - destination, "Compaction lost death energy particles");
+        physics.step();
+        require(physics.getObjectIds().size() == destination, "Compacted objects did not survive the next timestep");
+    }
+
     void invalidProbabilitiesAreRejectedAndLayerOpacityScalesMortality()
     {
         for (int variant = 0; variant < 3; ++variant)
@@ -339,6 +392,7 @@ int main()
         {"preview-only cell override", previewForcesOnlyTheDyingCellProbabilityBranch},
         {"dying construction absorption", newlyDyingConstructionStateAllowsAbsorptionOnTheNextFrame},
         {"persistent stochastic death streams", independentDeathDrawsSurviveCompactionAndStepBatching},
+        {"large shared-scratch compaction preserves surviving planes", largeCompactionPreservesEverySurvivingPlaneWithSharedScratch},
         {"probability validation and opacity", invalidProbabilitiesAreRejectedAndLayerOpacityScalesMortality}};
     std::size_t passed = 0;
     for (auto const& [name, run] : tests)

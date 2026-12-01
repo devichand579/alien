@@ -3951,23 +3951,19 @@ namespace AlienMetal
             encodeArguments(commands, survivorFlagsPipeline, originalCount, {objectRemovalFlags, objectSurvivorFlags}, arguments);
             encodePrefixScan(commands, objectSurvivorFlags);
             auto objectOffsets = scanLevels.front().offsets;
-            struct BufferReplacement
+            struct CompactionPlane
             {
                 id<MTLBuffer> __strong* target;
-                id<MTLBuffer> replacement;
+                std::size_t stride;
             };
-            std::vector<BufferReplacement> replacements;
+            std::vector<CompactionPlane> planes;
             auto scatter = [&](id<MTLBuffer> __strong& buffer, std::size_t stride)
             {
                 if (buffer.length < std::size_t(originalCount) * stride || stride % sizeof(UInt) != 0)
                 {
                     throw std::runtime_error("Metal object compaction has an invalid plane size");
                 }
-                auto replacement = makeBuffer(buffer.length);
-                auto planeArguments = arguments;
-                planeArguments.strideWords = UInt(stride / sizeof(UInt));
-                encodeArguments(commands, scatterObjectPlanePipeline, originalCount, {buffer, replacement, objectSurvivorFlags, objectOffsets}, planeArguments);
-                replacements.push_back({&buffer, replacement});
+                planes.push_back({&buffer, stride});
             };
             scatter(properties, sizeof(ParticleProperties));
             scatter(objectEnergies, sizeof(ObjectEnergy));
@@ -4008,9 +4004,44 @@ namespace AlienMetal
             {
                 scatter(muscleRandomStates, sizeof(RandomState));
             }
+            std::size_t scratchBytes = 0;
+            std::uint64_t planeBytes = 0;
+            for (auto const& plane : planes)
+            {
+                scratchBytes = std::max(scratchBytes, std::size_t(newCount) * plane.stride);
+                planeBytes += (*plane.target).length;
+            }
+            auto scratch = makeBuffer(scratchBytes);
+            if (profileSteps)
+            {
+                std::clog << "metal_object_compaction_profile timestep=" << timestep << " removed=" << pendingObjectRemovals
+                          << " plane_mib=" << double(planeBytes) / (1024 * 1024)
+                          << " scratch_mib=" << double(scratch.length) / (1024 * 1024) << std::endl;
+            }
+            for (auto const& plane : planes)
+            {
+                auto buffer = *plane.target;
+                auto planeArguments = arguments;
+                planeArguments.strideWords = UInt(plane.stride / sizeof(UInt));
+                encodeArguments(commands, scatterObjectPlanePipeline, originalCount, {buffer, scratch, objectSurvivorFlags, objectOffsets}, planeArguments);
+                if (newCount != 0)
+                {
+                    auto blit = [commands blitCommandEncoder];
+                    if (blit == nil)
+                    {
+                        throw std::runtime_error("Could not create a Metal object compaction encoder");
+                    }
+                    [blit copyFromBuffer:scratch sourceOffset:0 toBuffer:buffer destinationOffset:0 size:std::size_t(newCount) * plane.stride];
+                    [blit endEncoding];
+                }
+            }
             auto newParticles = makeBuffer(particles.length);
             auto newConnections = makeBuffer(connections.length);
             auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create a Metal object compaction encoder");
+            }
             [blit fillBuffer:newConnections range:NSMakeRange(0, newConnections.length) value:0];
             [blit endEncoding];
             std::memset(compactedCounters.contents, 0, 8 * sizeof(UInt));
@@ -4021,10 +4052,6 @@ namespace AlienMetal
                 {particles, connections, newParticles, newConnections, objectSurvivorFlags, objectOffsets, compactedCounters},
                 arguments);
             complete(commands);
-            for (auto const& replacement : replacements)
-            {
-                *replacement.target = replacement.replacement;
-            }
             particles = newParticles;
             connections = newConnections;
             parameters.particleCount = newCount;

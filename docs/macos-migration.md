@@ -4847,6 +4847,73 @@ settings must remain enabled. Checkpoint reload, resource monitoring, and usable
 GUI/pause controls are also required. Millions of objects for 10-15 minutes and
 smooth large-scene rendering remain unverified.
 
+## Shared scratch storage for object removal
+
+Object removal now scatters one data plane into a shared GPU scratch buffer,
+then copies its surviving prefix back before reusing that scratch for the next
+plane. The scratch is sized for the largest surviving plane, rather than
+allocating replacements for every plane together. Particles and connections
+still use separate output buffers to remap topology safely. The scan, scatter,
+copy, and connection remap remain in one command submission; simulation flags,
+random streams, validation, and active mutation settings are unchanged.
+
+The worker also releases temporary import planes immediately after upload,
+before copying the host description. That copy reserves initial object spare
+capacity of 25 percent capped at 65,536 slots, so the first birth does not require
+reallocating the entire host object vector. Invalid replacement continues to
+preserve the preceding simulation. The final native build and worker, selection,
+and CLI integration checks passed with API/shader validation after this import
+change, peaking at 767.14 MiB with normal pressure and unchanged swap.
+
+A controlled 270,000-free-cell diagnostic compared a frozen executable from
+`4c4d66c2a` with this implementation. Each run advanced eight GPU steps and saved
+its output. These synthetic checks isolate removal and are not a substitute for
+large original-scene acceptance:
+
+| Measurement | Previous removal | Shared scratch |
+| --- | ---: | ---: |
+| Simulation times | 325 / 463 / 318 ms | 337 / 290 / 286 ms |
+| Peak process footprint | 2,217.38 / 2,209.99 / 2,150.38 MiB | 2,070.27 / 2,070.08 / 2,070.13 MiB |
+| Median peak footprint | 2,209.99 MiB | 2,070.13 MiB |
+
+Median process peak fell 6.3 percent. These short timings varied and do not prove
+a general throughput improvement. All runs had normal pressure and no added
+swap. The first saved-state pair matched exactly for complete content, timestep,
+world size, and parameters; wall-clock duration intentionally differed. In this
+diagnostic, roughly 255 MiB of replacement planes became at most roughly 80 MiB
+of scratch, while other engine, host, and import allocations remained.
+
+A new 270,000-object GPU regression forces every seventeenth free cell to die and
+checks every surviving ID/order, position, velocity, color, energy, neural
+network, and neural activity, then advances another step. The complete native
+app/CLI build and all 53 lightweight CTest groups passed, peaking at 681.86 MiB
+with normal pressure and unchanged swap. The three larger reference/comparator
+groups were excluded due to current RAM headroom; no fresh full reference pass
+is claimed. All 11 decay, 25 worker, and 152 constructor-birth cases also passed
+with Metal API and shader validation, peaking at 865.47 MiB with normal pressure
+and no added swap. Reports and frozen diagnostic inputs/executables are under
+`build-agent-tools/local-stability/compaction-batching/` and the `compaction-`
+reports under `mutation-support/`.
+
+The original 806,537-object resource 139 scene then completed an eight-step
+production-worker GPU run with its original active settings. It ended with
+806,523 objects after 3.885 seconds of simulation-only wall time, peaking at
+5,877.14 MiB process footprint under a 6 GiB guard. All pressure samples were
+normal and swap did not grow. This no-export worker probe is a short-run
+checkpoint, not a save/reload, duration, or GUI acceptance result. Earlier
+5.25/5.5 GiB pilot ceilings stopped their owned processes at the budget while
+pressure stayed normal; neither was an eight-step pass. The guard's sleep
+interval was shortened from 50 ms to 10 ms for these final ceiling checks.
+
+The production CLI also completed all eight simulation steps in 3.973 seconds,
+but saving crossed the 6 GiB process ceiling at 6,226.63 MiB. Pressure remained
+normal and swap did not grow. The owned process was stopped; its incomplete
+output is not a valid checkpoint and no reload success is claimed.
+`SerializationScope::addDesc` first encodes each size-prefixed description into a
+`SerializationBuffer`. Nested content and object-vector payloads can therefore
+coexist in memory even when the worker snapshot is borrowed. Bounded-memory
+payload serialization remains necessary before larger save/duration acceptance.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

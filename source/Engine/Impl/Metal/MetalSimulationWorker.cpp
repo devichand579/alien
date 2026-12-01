@@ -373,12 +373,23 @@ namespace AlienMetal
 
         void replaceData(ContentDesc const& content)
         {
-            auto buffers = MetalSceneConverter::toBuffers(content);
             auto settings = _settingsForSimulation;
             settings.simulationParameters = currentParameters();
             auto physics = std::make_unique<MetalPhysics>(makeSettings(settings, _physics->getTimestep()));
-            uploadScene(*physics, buffers);
-            auto description = readScene(*physics, content);
+            {
+                auto buffers = MetalSceneConverter::toBuffers(content);
+                uploadScene(*physics, buffers);
+            }
+            ContentDesc description;
+            constexpr std::size_t MAX_INITIAL_GROWTH_SPARE = 65536;
+            auto count = content._objects.size();
+            auto spare = std::min(count / 4, MAX_INITIAL_GROWTH_SPARE);
+            description._objects.reserve(std::min(std::size_t(INVALID_INDEX), count + spare));
+            description._objects = content._objects;
+            description._energies = content._energies;
+            description._creatures = content._creatures;
+            description._genomes = content._genomes;
+            description = readScene(*physics, std::move(description));
             auto totals = eventTotals();
             _physics = std::move(physics);
             _description = std::move(description);
