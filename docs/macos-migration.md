@@ -4594,6 +4594,61 @@ unverified.
 The complete native app and CLI build, all 46 Metal/rendering groups, and all
 133 constructor-birth cases passed after these changes.
 
+## Gene addition and duplication
+
+The final two structural mutation families now execute on Metal. Addition
+selects an eligible node from each original gene, appends a default one-node
+gene with an inherited color, and installs a default constructor pointing to
+it. Selection respects homogeneous cell types and skips empty or effectively
+void genes. Addition stops at CUDA's 1,000-gene limit and preserves imported
+genomes already above that limit. Duplication independently considers each
+gene after addition, requires at least two constructor or injector references,
+copies all selected payloads before redirecting references, and moves one
+chosen reference to each copy. It does not borrow addition's 1,000-gene cap.
+The existing backend index and buffer limits still apply.
+
+GPU gene metadata carries a creation ordinal in addition to original ancestry.
+Readback derives the lowest unused `Mutation_<number>` names from the original
+gene names, including numeric names with leading zeroes. Creation ordinals
+preserve naming gaps when earlier additions are later deleted or pruned, and
+duplicates retain their source names, including names generated in the same
+mutation pass. Original, added, and duplicated genes keep this metadata through
+deletion and swapping. Readback rejects invalid ordinals, missing origins, and
+unpermitted repeated ancestry. Reconstructed structural genes copy metadata
+from immutable ancestors and fill their node payloads from the checked GPU
+tables.
+
+Allocation includes possible added and duplicated gene, node, and memory-entry
+storage, plus scratch bounds after preceding growth. Copies get independent
+packed memory-entry blocks. Constructor availability caches are refreshed when
+an added gene makes a previously missing target available; a focused regression
+reproduced and fixed the stale-cache failure. Structural mutation accounting
+still uses the node count after all operators and before graph cleanup.
+
+Thirteen new GPU regression cases cover default builders, inherited colors,
+names and numeric collisions, donor eligibility, independent memory payloads,
+copy-before-reference-update ordering, injector references, imported genomes
+above the addition cap, duplication beyond 1,000 genes, naming after pruning,
+copies of newly added genes, malformed metadata, simultaneous parents, and
+all twelve structural rates enabled together. The 28 original CUDA addition,
+duplication, new-node, and new-gene feedback tests passed on the authorized
+NVIDIA GPU. Reports are under
+`build-agent-tools/local-stability/mutation-support/`.
+
+The clean native build passed. The full Metal/rendering run passed 45 of 46
+groups, including all 146 constructor-birth cases and the reference comparison.
+The remaining preview fixture expected gene addition to be unsupported; it now
+uses entity-ID exhaustion to exercise error isolation and recovery. All seven
+preview cases passed after rebuilding that target. All thirteen new mutation
+cases then passed with Metal API and shader validation on the final binaries,
+with a peak process footprint of 808.16 MiB, normal memory pressure, and no
+additional swap. The focused preview run peaked at 330.36 MiB under the same
+memory guards. These checks do not measure sustained simulation throughput.
+
+All twelve structural operators are implemented. Active meta-mutations remain
+explicitly gated. Original-scene minute-long GPU runs, sustained memory use,
+and GUI responsiveness remain unverified.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

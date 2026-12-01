@@ -4236,9 +4236,9 @@ namespace AlienMetal
                 {
                     throw std::runtime_error("Metal constructor refers to unknown genome metadata");
                 }
-                if (unsupportedMutationRates(found->rates) || (found->applyMetaMutations != 0 && genomeMetaMutationsActive))
+                if (found->applyMetaMutations != 0 && genomeMetaMutationsActive)
                 {
-                    throw std::runtime_error("Metal active genome mutation operators are not implemented");
+                    throw std::runtime_error("Metal active genome meta-mutations are not implemented");
                 }
                 ++newGenomes;
                 newGenes += found->geneCount;
@@ -4324,7 +4324,17 @@ namespace AlienMetal
                     auto entries = (newEntries - precedingEntries) * repeatFactor + std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
                     newEntries = precedingEntries + std::min(entries, after * MEMORY_ENTRY_LIMIT);
                 }
-                if (found->rates.structural[11] > 0 && found->geneCount > 1)
+                auto addedGenes = maximumAddedGenomeGenes(found->geneCount, found->rates);
+                auto maximumGenes = maximumExpandedGenomeGenes(found->geneCount, found->rates);
+                newGenes += maximumGenes - found->geneCount;
+                newNodes += addedGenes;
+                newEntries += std::uint64_t(addedGenes) * MEMORY_ENTRY_LIMIT;
+                if (found->rates.structural[9] > 0)
+                {
+                    newNodes += newNodes - precedingNodes;
+                    newEntries += newEntries - precedingEntries;
+                }
+                if (found->rates.structural[11] > 0 && maximumGenes > 1)
                 {
                     sectionNodeCapacity = std::max(sectionNodeCapacity, newNodes - precedingNodes);
                 }
@@ -4389,7 +4399,7 @@ namespace AlienMetal
                 UInt(sectionNodeCapacity)};
             std::ranges::copy(customizationTransitions, arguments.customizationTransitions);
             std::memset(genomeAllocationResult.contents, 0, 8 * sizeof(UInt));
-            auto graphScratch = makeBuffer(std::max({std::uint64_t(1), newGenes * 3 + newNodes, sectionGeneCapacity * 9}) * sizeof(UInt));
+            auto graphScratch = makeBuffer(std::max({std::uint64_t(1), newGenes * 3 + newNodes, newGenes * 4, sectionGeneCapacity * 9}) * sizeof(UInt));
             auto mutableEntries = makeBuffer(std::max(std::uint64_t(1), newEntries - genomeEntryCount) * sizeof(SignalEntryData));
             auto sectionNodes = makeBuffer(std::max(std::uint64_t(1), sectionNodeCapacity) * sizeof(GenomeNodeTemplate));
             auto sectionConstructors = makeBuffer(std::max(std::uint64_t(1), sectionNodeCapacity) * sizeof(ConstructorNodeData));

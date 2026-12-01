@@ -690,6 +690,7 @@ inline void refreshGenomeNodeLayout(
         device auto& cell = nodes[genome.nodeStart + i].cell;
         if ((cell.flags & BIOLOGY_CONSTRUCTOR) != 0 && cell.constructorGeneIndex < genome.geneCount)
         {
+            cell.flags |= BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE;
             cell.constructorNodeCount = ranges[genome.geneStart + cell.constructorGeneIndex].nodeCount;
         }
     }
@@ -743,6 +744,7 @@ inline float mutateGenomeNodeRemovals(
     return total;
 }
 
+#include "GenomeGeneGrowthKernels.metal"
 #include "GenomeGeneOrderKernels.metal"
 #include "GenomeNodeSectionKernels.metal"
 #include "GenomeRepeatKernels.metal"
@@ -826,6 +828,7 @@ kernel void mutateConstructorGenomes(
             genes[next] = genes[old];
             genes[next].genomeStart = geneStart;
             genes[next].ancestorGeneIndex = j;
+            genes[next].newGeneOrdinal = 0;
         }
         auto mutableEntryStart = entryStart;
         for (uint j = 0; j < source.nodeCount; ++j)
@@ -877,6 +880,12 @@ kernel void mutateConstructorGenomes(
             }
         }
         total += mutateGenomeRepetitions(clone, ranges, constructors, nodeCounts, genes, nodes, graphScratch, arguments, random, result);
+        if (result[4] != 0)
+        {
+            return;
+        }
+        total += mutateGenomeGeneGrowth(
+            clone, ranges, constructors, nodeCounts, genes, nodes, mutableEntries, graphScratch, arguments, mutableEntryStart, random, result);
         if (result[4] != 0)
         {
             return;

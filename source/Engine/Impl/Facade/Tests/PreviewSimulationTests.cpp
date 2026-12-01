@@ -177,8 +177,9 @@ TEST(PreviewSimulationTests, isolatesPreviewFailuresAndRecoversAfterReplacement)
     open(facade);
     auto content = seed().description;
     content._creatures.at(0)._mutationState = MutationState_NotMutated;
-    content._genomes.at(0)._applyMetaMutations = false;
-    content._genomes.at(0)._mutationRates._addGeneMutation._geneProbability = 1;
+    auto exhaustedId = ObjectDesc().pos({10, 10}).type(FreeCellDesc());
+    exhaustedId._id = std::numeric_limits<uint64_t>::max();
+    content._objects.push_back(exhaustedId);
     facade.setPreviewData(content);
     EXPECT_THROW(facade.calcTimestepsForPreview(1, false), std::runtime_error);
     EXPECT_THROW(facade.getPreviewData(), std::runtime_error);

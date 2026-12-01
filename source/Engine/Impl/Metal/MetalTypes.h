@@ -971,6 +971,7 @@ namespace AlienMetal
         GENOME_HOMOGENEOUS_TYPE = 8u,
         GENOME_SHAPE_COUNT = 8u,
         GENOME_MAX_MUTATED_NODES = 2000u,
+        GENOME_MAX_ADDED_GENES = 1000u,
         GENOME_MAX_MUTATED_CONCATENATIONS = 100u,
         GENOME_MAX_SEPARATION_TARGETS = 2u
     };
@@ -985,6 +986,7 @@ namespace AlienMetal
         UInt genomeSize;
         UInt geneIndex;
         UInt ancestorGeneIndex;
+        UInt newGeneOrdinal;
     };
 
     struct MutationRatesData
@@ -1136,7 +1138,7 @@ namespace AlienMetal
     static_assert(sizeof(FutureCellState) == 16 && sizeof(BiologyParameters) == 264);
     static_assert(sizeof(ConstructorParameters) == 432 && sizeof(ConstructorGeneData) == 16 && sizeof(ConstructorNodeData) == 24);
     static_assert(sizeof(ConstructorBirthParameters) == 512 && offsetof(ConstructorBirthParameters, firstId) == 432);
-    static_assert(sizeof(GenomeGeneData) == 32 && sizeof(GenomeNodeTemplate) == 712 && alignof(GenomeNodeTemplate) == 8);
+    static_assert(sizeof(GenomeGeneData) == 36 && sizeof(GenomeNodeTemplate) == 712 && alignof(GenomeNodeTemplate) == 8);
     static_assert(sizeof(MutationRatesData) == 192 && sizeof(GenomeStateData) == 248 && sizeof(GenomeAllocationParameters) == 104);
     static_assert(offsetof(GenomeNodeTemplate, sensor) == 440 && offsetof(GenomeNodeTemplate, cell) == 536
         && offsetof(GenomeNodeTemplate, referenceAngle) == 648);

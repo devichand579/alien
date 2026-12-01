@@ -31,16 +31,15 @@ namespace AlienMetal
             || std::ranges::any_of(rates.structural, [](float value) { return value > 0; });
     }
 
-    inline bool unsupportedMutationRates(MutationRatesData const& rates)
+    inline UInt maximumAddedGenomeGenes(UInt count, MutationRatesData const& rates)
     {
-        for (UInt i = 0; i < 12; ++i)
-        {
-            if ((i == 8 || i == 9) && rates.structural[i] > 0)
-            {
-                return true;
-            }
-        }
-        return false;
+        return rates.structural[8] > 0 && count < GENOME_MAX_ADDED_GENES ? std::min(count, UInt(GENOME_MAX_ADDED_GENES) - count) : 0u;
+    }
+
+    inline std::uint64_t maximumExpandedGenomeGenes(UInt count, MutationRatesData const& rates)
+    {
+        auto result = std::uint64_t(count) + maximumAddedGenomeGenes(count, rates);
+        return rates.structural[9] > 0 ? result * 2 : result;
     }
 
     inline UInt maximumMutatedGeneNodes(UInt count, MutationRatesData const& rates)

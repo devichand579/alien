@@ -238,8 +238,16 @@ namespace AlienMetal
             {
                 throw std::invalid_argument("Invalid Metal construction gene settings");
             }
-            genes.push_back({gene._stiffness, gene._connectionDistance, UInt(gene._shape), gene._homogeneousCellType ? 1u : 0u,
-                start, UInt(genome._genes.size()), geneIndex, geneIndex});
+            genes.push_back(
+                {gene._stiffness,
+                 gene._connectionDistance,
+                 UInt(gene._shape),
+                 gene._homogeneousCellType ? 1u : 0u,
+                 start,
+                 UInt(genome._genes.size()),
+                 geneIndex,
+                 geneIndex,
+                 0});
             ShapeGenerator generator;
             for (UInt nodeIndex = 0; nodeIndex < gene._nodes.size(); ++nodeIndex)
             {

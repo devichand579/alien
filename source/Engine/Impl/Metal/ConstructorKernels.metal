@@ -5,7 +5,7 @@ using namespace AlienMetal;
 
 static_assert(sizeof(ConstructorParameters) == 432 && sizeof(ConstructorGeneData) == 16 && sizeof(ConstructorNodeData) == 24,
     "Constructor layouts must match the host");
-static_assert(sizeof(GenomeGeneData) == 32 && sizeof(GenomeNodeTemplate) == 712, "Genome template layouts must match the host");
+static_assert(sizeof(GenomeGeneData) == 36 && sizeof(GenomeNodeTemplate) == 712, "Genome template layouts must match the host");
 
 inline uint4 nextConstructorIndices(uint index, uint nodeCount, device const Particle* particles, device const Connection* connections,
     device const ParticleProperties* properties, device const ObjectEnergy* energies, device const CellStateData* cells)

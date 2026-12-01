@@ -4,10 +4,14 @@
 #include <array>
 #include <bit>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
+#include <charconv>
 #include <span>
 
 #include <Data/Descs.h>
@@ -188,6 +192,42 @@ namespace AlienMetal
         return result;
     }
 
+    inline std::vector<std::string> newGenomeGeneNames(GenomeDesc const& source, UInt count)
+    {
+        if (count == 0)
+        {
+            return {};
+        }
+        std::unordered_set<UInt> used;
+        constexpr std::string_view prefix = "Mutation_";
+        for (auto const& gene : source._genes)
+        {
+            auto name = std::string_view(gene._name);
+            if (!name.starts_with(prefix))
+            {
+                continue;
+            }
+            UInt number = 0;
+            auto parsed = std::from_chars(name.data() + prefix.size(), name.data() + name.size(), number);
+            if (parsed.ec == std::errc{} && parsed.ptr == name.data() + name.size())
+            {
+                used.insert(number);
+            }
+        }
+        std::vector<std::string> result;
+        result.reserve(count);
+        UInt number = 1;
+        while (result.size() < count)
+        {
+            if (used.insert(number).second)
+            {
+                result.push_back(std::string(prefix) + std::to_string(number));
+            }
+            ++number;
+        }
+        return result;
+    }
+
     inline void appendGenomeReadback(
         ContentDesc& description,
         std::span<GenomeStateData const> states,
@@ -236,7 +276,10 @@ namespace AlienMetal
                 {
                     throw std::invalid_argument("New Metal genome has a colliding or invalid ID");
                 }
-                auto genome = description._genomes.at(ancestor->second);
+                auto const& originalGenome = description._genomes.at(ancestor->second);
+                auto genome = originalGenome;
+                auto structuralMutations = std::ranges::any_of(state.rates.structural, [](float rate) { return rate > 0; });
+                auto addedLimit = maximumAddedGenomeGenes(UInt(genome._genes.size()), state.rates);
                 std::uint64_t maximumNodes = 0;
                 std::uint64_t nodeLimit = 0;
                 std::vector<UInt> originalCounts;
@@ -262,31 +305,87 @@ namespace AlienMetal
                     maximumNodes = std::min(maximumNodes * 2, nodeLimit);
                 }
                 maximumNodes = maximumRepeatedGenomeNodes(originalCounts, originalConstructors, state.rates, maximumNodes);
+                maximumNodes += addedLimit;
+                if (state.rates.structural[9] > 0)
+                {
+                    maximumNodes *= 2;
+                }
                 if (state.nodeCount > maximumNodes)
                 {
                     throw std::invalid_argument("Metal mutated genome exceeds its node allocation bound");
                 }
-                if (state.geneCount > genome._genes.size() || std::uint64_t(state.geneStart) + state.geneCount > genes.size()
-                    || (state.geneCount == 0 && !genome._genes.empty()))
+                if (state.geneCount > maximumExpandedGenomeGenes(UInt(genome._genes.size()), state.rates)
+                    || std::uint64_t(state.geneStart) + state.geneCount > genes.size() || (state.geneCount == 0 && !genome._genes.empty()))
                 {
-                    throw std::invalid_argument("Invalid Metal pruned genome gene table");
+                    throw std::invalid_argument("Invalid Metal expanded genome gene table");
                 }
+                UInt largestOrdinal = 0;
+                for (UInt i = 0; i < state.geneCount; ++i)
+                {
+                    largestOrdinal = std::max(largestOrdinal, genes[state.geneStart + i].newGeneOrdinal);
+                }
+                if (largestOrdinal > addedLimit)
+                {
+                    throw std::invalid_argument("Invalid Metal generated gene ordinal");
+                }
+                auto names = newGenomeGeneNames(originalGenome, largestOrdinal);
                 std::vector<UInt> mapping(genome._genes.size(), INVALID_INDEX);
+                std::vector<UInt> originUses(genome._genes.size());
+                std::vector<UInt> ordinalUses(largestOrdinal + 1u);
+                std::vector<UInt> originalSizes;
                 std::vector<GeneDesc> retained;
-                UInt previous = 0;
+                originalSizes.reserve(state.geneCount);
+                retained.reserve(state.geneCount);
+                std::uint64_t previousOrigin = 0;
                 for (UInt i = 0; i < state.geneCount; ++i)
                 {
                     auto const& gene = genes[state.geneStart + i];
                     auto origin = gene.ancestorGeneIndex;
-                    if (origin >= genome._genes.size() || mapping.at(origin) != INVALID_INDEX
-                        || (state.rates.structural[11] <= 0 && i != 0 && origin <= previous) || gene.genomeStart != state.geneStart
-                        || gene.genomeSize != state.geneCount || gene.geneIndex != i)
+                    auto ordinal = gene.newGeneOrdinal;
+                    auto multiplicity = state.rates.structural[9] > 0 ? 2u : 1u;
+                    std::uint64_t order = origin;
+                    if (ordinal != 0)
                     {
-                        throw std::invalid_argument("Invalid Metal retained gene ancestry");
+                        if (origin != INVALID_INDEX || ++ordinalUses.at(ordinal) > multiplicity)
+                        {
+                            throw std::invalid_argument("Invalid Metal generated gene ancestry");
+                        }
+                        retained.push_back(GeneDesc().name(names.at(ordinal - 1u)));
+                        originalSizes.push_back(1);
+                        order = std::uint64_t(originalGenome._genes.size()) + ordinal - 1u;
                     }
-                    previous = origin;
-                    mapping.at(origin) = i;
-                    retained.push_back(std::move(genome._genes.at(origin)));
+                    else
+                    {
+                        if (origin >= originalGenome._genes.size() || ++originUses.at(origin) > multiplicity)
+                        {
+                            throw std::invalid_argument("Invalid Metal retained gene ancestry");
+                        }
+                        auto const& original = originalGenome._genes.at(origin);
+                        originalSizes.push_back(UInt(original._nodes.size()));
+                        if (structuralMutations)
+                        {
+                            retained.push_back(GeneDesc()
+                                                   .name(original._name)
+                                                   .shape(original._shape)
+                                                   .stiffness(original._stiffness)
+                                                   .connectionDistance(original._connectionDistance)
+                                                   .homogeneousCellType(original._homogeneousCellType));
+                        }
+                        else
+                        {
+                            retained.push_back(std::move(genome._genes.at(origin)));
+                        }
+                        if (mapping.at(origin) == INVALID_INDEX)
+                        {
+                            mapping.at(origin) = i;
+                        }
+                    }
+                    if ((state.rates.structural[9] <= 0 && state.rates.structural[11] <= 0 && i != 0 && order <= previousOrigin)
+                        || gene.genomeStart != state.geneStart || gene.genomeSize != state.geneCount || gene.geneIndex != i)
+                    {
+                        throw std::invalid_argument("Invalid Metal retained gene ancestry or ordering");
+                    }
+                    previousOrigin = order;
                 }
                 genome._genes = std::move(retained);
                 genome._id = state.id;
@@ -294,7 +393,6 @@ namespace AlienMetal
                 genome._resistanceToInjection = state.resistanceToInjection != 0;
                 genome._applyMetaMutations = state.applyMetaMutations != 0;
                 genome._mutationRates = fromMutationRatesData(state.rates);
-                auto structuralMutations = std::ranges::any_of(state.rates.structural, [](float rate) { return rate > 0; });
                 auto constructorMutations = structuralMutations || state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
                 if (constructorMutations && constructors.size() != nodes.size())
                 {
@@ -322,7 +420,7 @@ namespace AlienMetal
                     for (UInt i = 0; i < state.geneCount; ++i)
                     {
                         auto& gene = genome._genes.at(i);
-                        auto original = UInt(gene._nodes.size());
+                        auto original = originalSizes.at(i);
                         auto minimum =
                             state.rates.structural[2] > 0 || state.rates.structural[3] > 0 || state.rates.structural[5] > 0 || state.rates.structural[7] > 0
                             ? std::min(original, UInt(1))
@@ -330,6 +428,10 @@ namespace AlienMetal
                         auto maximum = state.rates.structural[4] > 0 || state.rates.structural[5] > 0 || state.rates.structural[6] > 0
                             ? std::max(original, UInt(GENOME_MAX_MUTATED_NODES))
                             : maximumMutatedGeneNodes(original, state.rates);
+                        if (genes[state.geneStart + i].newGeneOrdinal != 0)
+                        {
+                            minimum = maximum = 1;
+                        }
                         if (nodeCounts.at(i) < minimum || nodeCounts.at(i) > maximum)
                         {
                             throw std::invalid_argument("Metal mutated node count exceeds its permitted structural bounds");
