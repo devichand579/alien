@@ -45,21 +45,38 @@ enum class SerializationTask
     Save
 };
 
-// Deferred read operations are executed in a destructor, which must not throw: failures are collected here instead
-inline thread_local bool deserializationFailed = false;
+// Deferred operations run in a destructor, which must not throw: failures are collected here instead
+inline thread_local bool serializationFailed = false;
+
+class SerializationContext
+{
+public:
+    SerializationContext() { serializationFailed = false; }
+
+    SerializationContext(SerializationContext const&) = delete;
+    SerializationContext& operator=(SerializationContext const&) = delete;
+
+    void throwOnFailure() const
+    {
+        if (serializationFailed)
+        {
+            throw std::runtime_error("The file could not be written.");
+        }
+    }
+};
 
 // Provides the context for one deserialization
 class DeserializationContext
 {
 public:
-    DeserializationContext() { deserializationFailed = false; }
+    DeserializationContext() { serializationFailed = false; }
 
     DeserializationContext(DeserializationContext const&) = delete;
     DeserializationContext& operator=(DeserializationContext const&) = delete;
 
     void throwOnFailure() const
     {
-        if (deserializationFailed) {
+        if (serializationFailed) {
             throw std::runtime_error("The file could not be read.");
         }
     }
@@ -198,7 +215,7 @@ namespace cereal
 
         ~SerializationScope()
         {
-            if (_task == SerializationTask::Load && deserializationFailed) {
+            if (_task == SerializationTask::Load && serializationFailed) {
 
                 // Reading further would only operate on garbage
                 return;
@@ -207,8 +224,8 @@ namespace cereal
                 processDeferredDescOps();
             } catch (...) {
 
-                // A destructor must not throw: the failure is reported by the enclosing DeserializationContext
-                deserializationFailed = true;
+                // The enclosing serialization or deserialization context reports the failure
+                serializationFailed = true;
             }
         }
 

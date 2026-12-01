@@ -1892,7 +1892,8 @@ bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& 
             return false;
         }
         serializeSimulation(metadata, content, stream);
-        return true;
+        stream.close();
+        return static_cast<bool>(stream);
     } catch (...) {
         return false;
     }
@@ -1975,8 +1976,9 @@ bool SerializerService::serializeGenomeToFile(std::filesystem::path const& filen
             return false;
         }
         serializeDescription(description, stream);
+        stream.close();
 
-        return true;
+        return static_cast<bool>(stream);
     } catch (...) {
         return false;
     }
@@ -2080,8 +2082,9 @@ bool SerializerService::serializeContentToFile(std::filesystem::path const& file
             return false;
         }
         serializeDescription(content, fileStream);
+        fileStream.close();
 
-        return true;
+        return static_cast<bool>(fileStream);
     } catch (...) {
         return false;
     }
@@ -2191,9 +2194,11 @@ boost::json::value SerializerService::getJsonFormatOfGenome() const
 
 void SerializerService::serializeDescription(ContentDesc const& description, std::ostream& stream) const
 {
+    SerializationContext context;
     cereal::PortableBinaryOutputArchive archive(stream);
     archive(Const::ProgramVersion);
     archive(description);
+    context.throwOnFailure();
 }
 
 bool SerializerService::deserializeDescription(ContentDesc& description, std::filesystem::path const& filename) const
@@ -2773,16 +2778,20 @@ namespace cereal
 
 void SerializerService::serializeSimulation(SimulationDesc const& data, std::ostream& stream) const
 {
+    SerializationContext context;
     cereal::PortableBinaryOutputArchive archive(stream);
     archive(Const::ProgramVersion);
     archive(data);
+    context.throwOnFailure();
 }
 
 void SerializerService::serializeSimulation(SimulationDesc const& metadata, ContentDesc const& content, std::ostream& stream) const
 {
+    SerializationContext context;
     cereal::PortableBinaryOutputArchive archive(stream);
     archive(Const::ProgramVersion);
     archive(SimulationSaveView{metadata, content});
+    context.throwOnFailure();
 }
 
 void SerializerService::deserializeSimulation(SimulationDesc& data, std::istream& stream) const

@@ -4914,6 +4914,57 @@ output is not a valid checkpoint and no reload success is claimed.
 coexist in memory even when the worker snapshot is borrowed. Bounded-memory
 payload serialization remains necessary before larger save/duration acceptance.
 
+## Bounded temporary payloads during saves
+
+Size-prefixed nested descriptions no longer require an entire encoded payload
+in RAM. `SerializationBuffer` keeps up to 8 MiB per payload in memory, then
+spools to an exclusively created temporary file and copies it in 64 KiB chunks.
+The file has owner-only permissions and is unlinked immediately where supported;
+otherwise it is removed on close. Small records keep the existing inline and
+chunked path. This preserves the byte format and trades large temporary RAM
+allocations for temporary disk space and sequential I/O.
+
+Deferred save errors are now checked by the top-level save context, including
+failure to obtain temporary storage. Simulation, genome, and content file writers
+close their compressed output explicitly before reporting success. Compressed
+stream cleanup does not throw after a reported output error.
+
+All nine buffer tests passed, covering exact memory/spill boundaries, mixed
+writes, repeated reads, appending after a failed consumer, temporary-file cleanup,
+unavailable storage, deferred failure propagation, compressed-output failure,
+and byte-for-byte legacy encoding of a large nested payload. The complete native
+app/CLI build passed, followed by all 53 lightweight CTest groups at a 758.69 MiB
+peak with normal pressure and unchanged swap. The three heavy reference groups
+were excluded; no fresh complete reference comparison is claimed. The authorized
+NVIDIA host passed all 190 persistence cases, including the buffer tests, with
+one existing disabled test unchanged. Windows runtime behavior was not tested.
+
+The original resource 139 scene started with 806,537 objects and completed four
+GPU steps with its original active settings, ending with 806,510 objects at
+timestep 23,786,730. Simulation took 1.603 seconds and saving took 5.629 seconds.
+The combined process peaked at 5,127.71 MiB, with a 5,081.91 MiB peak during
+export; pressure stayed normal and swap did not grow under a 6 GiB guard.
+The compressed checkpoint is about 54 MiB.
+
+An older frozen reader loaded that checkpoint successfully at a 2,008.06 MiB
+peak. The production GPU CLI then reloaded and re-saved it without advancing the
+simulation, peaking at 4,542.38 MiB; saving took 5.468 seconds. A separate content
+comparison matched all 719,174,094 encoded content bytes after sorting only
+energy IDs. World size, timestep, and simulation parameters also matched. The
+comparison peaked at 2,704.99 MiB. All these checks had normal pressure and no
+added swap. Reports and checkpoints are under
+`build-agent-tools/local-stability/bounded-save/`, with `bounded-save-` resource
+reports under `larger-scenes/` and `mutation-support/`.
+
+This does not establish an eight-step combined pass on the final binary. Its
+original-scene eight-step attempt was stopped by the 6 GiB process guard at
+6,224.82 MiB during the sixth GPU step, before export; pressure remained normal
+and swap did not grow. The earlier eight-step no-export worker result remains a
+separate historical checkpoint. GPU reservation of worst-case energy births
+remains a memory and throughput target. More than one million objects, at least
+two million objects throughout 15 minutes, and usable large-scene GUI controls
+are still required for the end goal.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

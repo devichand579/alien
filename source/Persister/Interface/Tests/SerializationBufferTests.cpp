@@ -1,9 +1,12 @@
 #include <array>
+#include <filesystem>
+#include <random>
 #include <sstream>
 
 #include <gtest/gtest.h>
 
 #include <Persister/Interface/SerializationScope.h>
+#include <Persister/Interface/ZstdStream.h>
 
 namespace
 {
@@ -73,13 +76,29 @@ namespace
     template <bool Legacy>
     std::string encode(BufferNode<Legacy> const& node)
     {
+        SerializationContext context;
         std::ostringstream stream(std::ios::binary);
         {
             cereal::PortableBinaryOutputArchive archive(stream);
             archive(node);
         }
+        context.throwOnFailure();
         return std::move(stream).str();
     }
+
+    class FailingOutputBuffer : public std::streambuf
+    {
+        int sync() override { return -1; }
+    };
+
+    struct FailingDescription
+    {
+        template <typename Archive>
+        void serialize(Archive&)
+        {
+            throw std::runtime_error("Description failure");
+        }
+    };
 }
 
 TEST(SerializationBufferTests, ChunkBoundariesKeepTheLegacyWireFormat)
@@ -134,4 +153,107 @@ TEST(SerializationBufferTests, SingleCharacterAndBulkWritesKeepAllBytesInBounded
             actual.insert(actual.end(), chunk.begin(), chunk.end());
         });
     EXPECT_EQ(data, actual);
+}
+
+TEST(SerializationBufferTests, LargeNestedDescriptionsSpillWithoutChangingTheWireFormat)
+{
+    auto original = makeNode<false>(9 * 1024 * 1024, 2);
+    auto encoded = encode(original);
+    EXPECT_EQ(encode(makeNode<true>(9 * 1024 * 1024, 2)), encoded);
+    std::istringstream stream(std::move(encoded), std::ios::binary);
+    BufferNode<false> decoded;
+    DeserializationContext context;
+    cereal::PortableBinaryInputArchive archive(stream);
+    archive(decoded);
+    context.throwOnFailure();
+    EXPECT_EQ(original, decoded);
+}
+
+TEST(SerializationBufferTests, SpillBoundaryRepeatsReadsAndAllowsAppendingAfterAConsumerException)
+{
+    auto data = makeNode<false>(200000, 0).payload;
+    SerializationBuffer buffer(1024);
+    std::ostream stream(&buffer);
+    stream.write(reinterpret_cast<char const*>(data.data()), 1024);
+    EXPECT_FALSE(buffer.isFileBacked());
+    stream.put(char(data.at(1024)));
+    ASSERT_TRUE(buffer.isFileBacked());
+    stream.write(reinterpret_cast<char const*>(data.data() + 1025), data.size() - 1025);
+    stream.flush();
+    ASSERT_TRUE(stream);
+    EXPECT_EQ(data.size(), buffer.getSize());
+    auto read = [&]
+    {
+        std::vector<uint8_t> result;
+        buffer.forEachChunk(
+            [&](std::span<char const> chunk)
+            {
+                EXPECT_LE(chunk.size(), 64 * 1024);
+                result.insert(result.end(), chunk.begin(), chunk.end());
+            });
+        return result;
+    };
+    EXPECT_EQ(data, read());
+    EXPECT_EQ(data, read());
+    EXPECT_THROW(buffer.forEachChunk([](std::span<char const>) { throw std::runtime_error("Consumer failure"); }), std::runtime_error);
+    data.push_back(77);
+    stream.put(char(77));
+    ASSERT_TRUE(stream);
+    EXPECT_EQ(data.size(), buffer.getSize());
+    EXPECT_EQ(data, read());
+}
+
+TEST(SerializationBufferTests, TemporaryStorageIsRemovedAfterConsumerFailure)
+{
+    auto directory = std::filesystem::temp_directory_path() / ("alien-buffer-test-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(std::filesystem::create_directory(directory));
+    {
+        SerializationBuffer buffer(512, directory);
+        std::ostream stream(&buffer);
+        stream << std::string(10000, 'x');
+        ASSERT_TRUE(stream);
+        ASSERT_TRUE(buffer.isFileBacked());
+        EXPECT_THROW(buffer.forEachChunk([](std::span<char const>) { throw std::runtime_error("Consumer failure"); }), std::runtime_error);
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(directory));
+    std::filesystem::remove(directory);
+}
+
+TEST(SerializationBufferTests, MissingTemporaryDirectoryFailsInsteadOfGrowingMemoryWithoutABound)
+{
+    auto directory = std::filesystem::temp_directory_path() / ("alien-buffer-missing-" + std::to_string(std::random_device{}()));
+    ASSERT_FALSE(std::filesystem::exists(directory));
+    SerializationBuffer buffer(512, directory);
+    std::ostream stream(&buffer);
+    stream.exceptions(std::ios::badbit);
+    EXPECT_THROW(stream << std::string(10000, 'x'), std::runtime_error);
+    EXPECT_FALSE(stream);
+    EXPECT_FALSE(std::filesystem::exists(directory));
+}
+
+TEST(SerializationBufferTests, DeferredSaveFailureReachesTheCallerAndDoesNotPoisonTheNextSave)
+{
+    SerializationContext context;
+    std::ostringstream stream(std::ios::binary);
+    cereal::PortableBinaryOutputArchive archive(stream);
+    FailingDescription value;
+    {
+        auto scope = cereal::getSerializationScope(SerializationTask::Save, archive);
+        scope.addDesc(SerializationKey(1), value);
+    }
+    EXPECT_THROW(context.throwOnFailure(), std::runtime_error);
+    EXPECT_NO_THROW(encode(makeNode<false>(10000, 1)));
+}
+
+TEST(SerializationBufferTests, CompressedFileCloseReportsFailureAndCleanupDoesNotThrow)
+{
+    auto filename = std::filesystem::temp_directory_path() / ("alien-close-test-" + std::to_string(std::random_device{}()) + ".tmp");
+    {
+        zstd::ofstream stream(filename);
+        ASSERT_TRUE(stream.is_open());
+        delete stream.rdbuf(new FailingOutputBuffer());
+        EXPECT_THROW(stream.close(), std::ios_base::failure);
+        EXPECT_FALSE(stream);
+    }
+    EXPECT_TRUE(std::filesystem::remove(filename));
 }
