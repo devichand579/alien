@@ -35,7 +35,9 @@ private:
     struct RenderedActivity
     {
         uint8_t value = 0;
+        bool live = false;
         uint16_t timestep = 0;
     };
+    void clearLiveFlags();
     std::unordered_map<uint64_t, RenderedActivity> _activities;
 };

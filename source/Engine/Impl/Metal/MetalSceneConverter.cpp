@@ -85,6 +85,13 @@ namespace AlienMetal
             return result;
         }
 
+        void updateEnergiesAtObjectIndices(
+            ContentDesc& description,
+            std::span<EnergyParticle const> energies,
+            std::span<std::uint64_t const> energyIds,
+            bool allowNewParticles,
+            std::unordered_map<std::uint64_t, UInt> const& objectIndices);
+
         std::vector<UInt> destinationIndices(ContentDesc const& description, std::span<Particle const> particles, std::span<std::uint64_t const> objectIds)
         {
             if (particles.size() != objectIds.size() || particles.size() != description._objects.size())
@@ -549,13 +556,14 @@ namespace AlienMetal
         {
             throw std::invalid_argument("Metal scene planes must contain the same number of objects");
         }
-        auto indices = indexObjects(updated);
-        std::unordered_set<std::uint64_t> originalObjectIds;
-        originalObjectIds.reserve(updated._objects.size());
-        for (auto const& [id, index] : indices)
+        if (particles.size() >= INVALID_INDEX)
         {
-            originalObjectIds.insert(id);
+            throw std::length_error("Too many ALIEN objects for Metal indices");
         }
+        auto const indices = indexObjects(updated);
+        auto originalObjectCount = updated._objects.size();
+        std::vector<bool> survivingObjects(originalObjectCount);
+        std::size_t matchedObjects = 0;
         std::unordered_map<std::uint64_t, GenomeDesc const*> sourceGenomes;
         sourceGenomes.reserve(updated._genomes.size());
         for (auto const& genome : updated._genomes)
@@ -574,7 +582,10 @@ namespace AlienMetal
             originalEnergyIds.insert(energy._id);
         }
         std::vector<std::uint64_t> objectIds;
-        updateEnergies(updated, energies, energyIds, true);
+        objectIds.reserve(particles.size());
+        std::vector<UInt> destinations;
+        destinations.reserve(particles.size());
+        updateEnergiesAtObjectIndices(updated, energies, energyIds, true, indices);
         std::unordered_set<std::uint64_t> liveEnergyIds(energyIds.begin(), energyIds.end());
         for (std::size_t i = 0; i < particles.size(); ++i)
         {
@@ -582,7 +593,8 @@ namespace AlienMetal
             auto const& particle = particles[i];
             auto const& property = properties[i];
             if (!readbackIds.insert(id).second || liveEnergyIds.contains(id) || originalEnergyIds.contains(id) || property.type > CELL_PARTICLE
-                || property.color >= COLOR_COUNT || !std::isfinite(particle.stiffness) || particle.stiffness < 0
+                || property.color >= COLOR_COUNT || !std::isfinite(particle.stiffness) || particle.stiffness < 0 || !std::isfinite(particle.position.x)
+                || !std::isfinite(particle.position.y) || !std::isfinite(particle.velocity.x) || !std::isfinite(particle.velocity.y)
                 || (particle.flags & ~(STATIC_PARTICLE | DETACHED_PARTICLE | STICKY_PARTICLE)) != 0)
             {
                 throw std::invalid_argument("Invalid Metal scene object or colliding entity ID");
@@ -639,6 +651,11 @@ namespace AlienMetal
                 {
                     throw std::invalid_argument("New Metal scene objects must be free cells or genome-backed cells");
                 }
+                if (updated._objects.size() >= INVALID_INDEX)
+                {
+                    throw std::length_error("Too many ALIEN objects for Metal indices");
+                }
+                destinations.push_back(UInt(updated._objects.size()));
                 updated._objects.push_back(ObjectDesc()
                                                .id(id)
                                                .stiffness(particle.stiffness)
@@ -655,26 +672,46 @@ namespace AlienMetal
                     throw std::invalid_argument("Metal scene readback changed an existing object type");
                 }
                 object._color = int(property.color);
-                indices.erase(found);
+                survivingObjects.at(found->second) = true;
+                ++matchedObjects;
+                destinations.push_back(found->second);
             }
             objectIds.push_back(id);
         }
-        if (!indices.empty())
+        if (matchedObjects != originalObjectCount)
         {
             if (!allowObjectRemoval)
             {
                 throw std::invalid_argument("Metal scene readback is missing an existing object");
             }
-            for (auto const& [id, index] : indices)
+            for (std::size_t i = 0; i < originalObjectCount; ++i)
             {
-                if (updated._objects.at(index)._isStatic)
+                if (!survivingObjects.at(i) && updated._objects.at(i)._isStatic)
                 {
                     throw std::invalid_argument("Metal scene readback removed a static object");
                 }
             }
-            std::erase_if(updated._objects, [&](auto const& object) { return indices.contains(object._id); });
+            std::vector<UInt> compactedIndices(updated._objects.size());
+            UInt count = 0;
+            for (std::size_t i = 0; i < updated._objects.size(); ++i)
+            {
+                if (i < originalObjectCount && !survivingObjects.at(i))
+                {
+                    continue;
+                }
+                compactedIndices.at(i) = count;
+                if (i != count)
+                {
+                    updated._objects.at(count) = std::move(updated._objects.at(i));
+                }
+                ++count;
+            }
+            updated._objects.resize(count);
+            for (auto& destination : destinations)
+            {
+                destination = compactedIndices.at(destination);
+            }
         }
-        auto const destinations = destinationIndices(updated, particles, objectIds);
         updateDescriptionAtIndices(updated, particles, connections, objectIds, destinations, true);
         updateObjectEnergiesAtIndices(updated, objectEnergies, destinations);
         if (!cellStates.empty() || (!creatureStates.empty() && particles.empty()))
@@ -715,8 +752,7 @@ namespace AlienMetal
             }
             for (auto const& object : updated._objects)
             {
-                if (originalObjectIds.contains(object._id) && object.getObjectType() == ObjectType_Cell
-                    && !existingCreatures.contains(object.getCellRef()._creatureId))
+                if (indices.contains(object._id) && object.getObjectType() == ObjectType_Cell && !existingCreatures.contains(object.getCellRef()._creatureId))
                 {
                     implicitCreatures.insert(object.getCellRef()._creatureId);
                 }
@@ -1025,64 +1061,76 @@ namespace AlienMetal
         std::span<std::uint64_t const> energyIds,
         bool allowNewParticles)
     {
-        if ((!allowNewParticles && energies.size() > description._energies.size()) || energies.size() != energyIds.size())
+        updateEnergiesAtObjectIndices(description, energies, energyIds, allowNewParticles, indexObjects(description));
+    }
+
+    namespace
+    {
+        void updateEnergiesAtObjectIndices(
+            ContentDesc& description,
+            std::span<EnergyParticle const> energies,
+            std::span<std::uint64_t const> energyIds,
+            bool allowNewParticles,
+            std::unordered_map<std::uint64_t, UInt> const& objectIndices)
         {
-            throw std::invalid_argument("Metal energy IDs and ALIEN energy counts must match");
-        }
-        std::unordered_map<std::uint64_t, std::size_t> indices;
-        for (std::size_t i = 0; i < description._energies.size(); ++i)
-        {
-            if (!indices.emplace(description._energies.at(i)._id, i).second)
+            if ((!allowNewParticles && energies.size() > description._energies.size()) || energies.size() != energyIds.size())
             {
-                throw std::invalid_argument("Duplicate energy ID in the ALIEN scene");
+                throw std::invalid_argument("Metal energy IDs and ALIEN energy counts must match");
             }
-        }
-        std::vector<std::size_t> destinations;
-        auto objectIndices = indexObjects(description);
-        std::unordered_set<std::uint64_t> readbackIds;
-        for (std::size_t i = 0; i < energies.size(); ++i)
-        {
-            auto found = indices.find(energyIds[i]);
-            auto const& energy = energies[i];
-            if ((!allowNewParticles && found == indices.end()) || !readbackIds.insert(energyIds[i]).second || objectIndices.contains(energyIds[i])
-                || !std::isfinite(energy.position.x) || !std::isfinite(energy.position.y) || !std::isfinite(energy.velocity.x)
-                || !std::isfinite(energy.velocity.y) || !std::isfinite(energy.energy) || energy.energy < 0 || energy.color >= COLOR_COUNT)
+            std::unordered_map<std::uint64_t, std::size_t> indices;
+            for (std::size_t i = 0; i < description._energies.size(); ++i)
             {
-                throw std::invalid_argument("Invalid Metal energy readback or unknown energy ID");
+                if (!indices.emplace(description._energies.at(i)._id, i).second)
+                {
+                    throw std::invalid_argument("Duplicate energy ID in the ALIEN scene");
+                }
             }
-            destinations.push_back(found == indices.end() ? std::numeric_limits<std::size_t>::max() : found->second);
-            if (found != indices.end())
+            std::vector<std::size_t> destinations;
+            std::unordered_set<std::uint64_t> readbackIds;
+            for (std::size_t i = 0; i < energies.size(); ++i)
             {
-                indices.erase(found);
+                auto found = indices.find(energyIds[i]);
+                auto const& energy = energies[i];
+                if ((!allowNewParticles && found == indices.end()) || !readbackIds.insert(energyIds[i]).second || objectIndices.contains(energyIds[i])
+                    || !std::isfinite(energy.position.x) || !std::isfinite(energy.position.y) || !std::isfinite(energy.velocity.x)
+                    || !std::isfinite(energy.velocity.y) || !std::isfinite(energy.energy) || energy.energy < 0 || energy.color >= COLOR_COUNT)
+                {
+                    throw std::invalid_argument("Invalid Metal energy readback or unknown energy ID");
+                }
+                destinations.push_back(found == indices.end() ? std::numeric_limits<std::size_t>::max() : found->second);
+                if (found != indices.end())
+                {
+                    indices.erase(found);
+                }
             }
-        }
-        auto updated = description._energies;
-        for (std::size_t i = 0; i < energies.size(); ++i)
-        {
-            if (destinations.at(i) == std::numeric_limits<std::size_t>::max())
+            auto updated = description._energies;
+            for (std::size_t i = 0; i < energies.size(); ++i)
             {
-                continue;
+                if (destinations.at(i) == std::numeric_limits<std::size_t>::max())
+                {
+                    continue;
+                }
+                auto& energy = updated.at(destinations.at(i));
+                energy._pos = {energies[i].position.x, energies[i].position.y};
+                energy._vel = {energies[i].velocity.x, energies[i].velocity.y};
+                energy._energy = energies[i].energy;
+                energy._color = int(energies[i].color);
             }
-            auto& energy = updated.at(destinations.at(i));
-            energy._pos = {energies[i].position.x, energies[i].position.y};
-            energy._vel = {energies[i].velocity.x, energies[i].velocity.y};
-            energy._energy = energies[i].energy;
-            energy._color = int(energies[i].color);
-        }
-        std::erase_if(updated, [&](auto const& energy) { return indices.contains(energy._id); });
-        for (std::size_t i = 0; i < energies.size(); ++i)
-        {
-            if (destinations.at(i) == std::numeric_limits<std::size_t>::max())
+            std::erase_if(updated, [&](auto const& energy) { return indices.contains(energy._id); });
+            for (std::size_t i = 0; i < energies.size(); ++i)
             {
-                updated.push_back(EnergyDesc()
-                                      .id(energyIds[i])
-                                      .pos({energies[i].position.x, energies[i].position.y})
-                                      .vel({energies[i].velocity.x, energies[i].velocity.y})
-                                      .energy(energies[i].energy)
-                                      .color(int(energies[i].color)));
+                if (destinations.at(i) == std::numeric_limits<std::size_t>::max())
+                {
+                    updated.push_back(EnergyDesc()
+                                          .id(energyIds[i])
+                                          .pos({energies[i].position.x, energies[i].position.y})
+                                          .vel({energies[i].velocity.x, energies[i].velocity.y})
+                                          .energy(energies[i].energy)
+                                          .color(int(energies[i].color)));
+                }
             }
+            description._energies = std::move(updated);
         }
-        description._energies = std::move(updated);
     }
 
     void MetalSceneConverter::updateObjectEnergies(ContentDesc& description, std::span<ObjectEnergy const> energies, std::span<std::uint64_t const> objectIds)

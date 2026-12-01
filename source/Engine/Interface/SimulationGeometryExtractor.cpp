@@ -7,7 +7,6 @@
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -685,16 +684,23 @@ void SimulationGeometryExtractor::reset(ContentDesc const& scene)
 
 void SimulationGeometryExtractor::updateScene(ContentDesc const& scene)
 {
-    std::unordered_set<uint64_t> liveCells;
+    clearLiveFlags();
     for (auto const& object : scene._objects)
     {
         if (object.getObjectType() == ObjectType_Cell)
         {
-            liveCells.insert(object._id);
-            _activities.try_emplace(object._id, RenderedActivity{activityTarget(stateFromDescription(object)), 0});
+            _activities.try_emplace(object._id, RenderedActivity{activityTarget(stateFromDescription(object)), true, 0}).first->second.live = true;
         }
     }
-    std::erase_if(_activities, [&](auto const& item) { return !liveCells.contains(item.first); });
+    std::erase_if(_activities, [](auto const& item) { return !item.second.live; });
+}
+
+void SimulationGeometryExtractor::clearLiveFlags()
+{
+    for (auto& item : _activities)
+    {
+        item.second.live = false;
+    }
 }
 
 void SimulationGeometryExtractor::copy(
@@ -711,7 +717,7 @@ void SimulationGeometryExtractor::copy(
     }
     Extraction extraction(scene, settings, timestep, request, states);
     auto& output = extraction.data;
-    std::unordered_set<uint64_t> liveCells;
+    clearLiveFlags();
     for (size_t index = 0; index < extraction.objects.size(); ++index)
     {
         auto& object = extraction.objects.at(index);
@@ -719,8 +725,7 @@ void SimulationGeometryExtractor::copy(
         auto type = description.getObjectType();
         if (type == ObjectType_Cell)
         {
-            liveCells.insert(description._id);
-            _activities.try_emplace(description._id, RenderedActivity{activityTarget(object.state), 0});
+            _activities.try_emplace(description._id, RenderedActivity{activityTarget(object.state), true, 0}).first->second.live = true;
         }
         if (!extraction.visible(object.position))
         {
@@ -754,7 +759,7 @@ void SimulationGeometryExtractor::copy(
                 {
                     next += next < target ? 1 : -1;
                 }
-                rendered = {static_cast<uint8_t>(next), bits};
+                rendered = {static_cast<uint8_t>(next), true, bits};
             }
             activity = float(rendered.value) / 255;
         }
@@ -799,7 +804,7 @@ void SimulationGeometryExtractor::copy(
                 {description._id, {object.position.x, object.position.y}, settings.simulationParameters.detonatorRadius.value[description._color]});
         }
     }
-    std::erase_if(_activities, [&](auto const& item) { return !liveCells.contains(item.first); });
+    std::erase_if(_activities, [](auto const& item) { return !item.second.live; });
     std::vector<FluidParticleVertexData> energies;
     for (auto const& energy : scene._energies)
     {

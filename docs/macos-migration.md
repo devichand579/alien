@@ -4162,6 +4162,72 @@ smoothness and sustained throughput remain unverified; full scene conversion
 and host services are the main measured performance bottlenecks. Unsupported
 active mutation operators remain a separate migration gate.
 
+## Reusing readback indices and rendered activities
+
+Owned scene readback now builds its object-ID lookup once, sharing it with
+energy collision validation and original-object tracking. GPU rows record their
+destination indices while IDs are validated. A survivor bitmap and stable
+compaction remap those indices when objects disappear, retaining the previous
+ordering of surviving objects and appending births in GPU order. This avoids
+two additional full lookup builds and a separate original-ID set per step.
+Position/velocity, duplicate-ID, energy collision, static-removal, and plane-size
+checks remain in place. Standalone update entry points retain failure atomicity.
+
+Rendering activity tracking marks live entries in its existing cache instead
+of allocating a temporary cell-ID set on every scene refresh and geometry copy.
+Activity history survives scene updates and offscreen rendering; removed cells
+and cells replaced by other object types lose their cached activity.
+
+Six focused test groups passed: engine interface, Metal worker, geometry,
+geometry transfer, scene conversion, and CLI load/step/save/resume. New checks
+cover all six GPU orderings of a scene with simultaneous births and removals,
+including static-removal, reused energy IDs, duplicate IDs, and nonfinite
+positions. Two rendering-activity checks exercise history, offscreen cells,
+removal, and replacement.
+
+A separate large correctness check compiled the previous converter from
+`b7c807191` alongside the new implementation. Both consumed the same captured
+205,470-object state with reversed GPU ordering, three reconstructed biological
+cells, three removed objects, and one removed energy particle. All description
+fields matched after normalizing unused nonfinite event coordinates; active
+event coordinates had to remain finite. Peak sampled footprint was 1,521.4 MiB
+with normal pressure. This avoids treating separately evolved GPU runs as a
+readback equivalence test: two independent eight-step outputs had matching
+counts but 170,219 unequal objects, so determinism remains unproven.
+
+Three before/after production Metal CLI runs used the same resource-150 input
+and eight GPU steps, with profiling enabled. The baseline executable was saved
+before editing, at `b7c807191`. Median elapsed simulation time fell from 2,018 ms
+to 1,584 ms, a 21.5 percent reduction (approximately 4.0 to 5.1 TPS). Baseline
+times ranged from 2,001 to 2,079 ms; changed times ranged from 1,500 to 1,645 ms.
+Median per-run scene-conversion time fell from 148.3 to 108.9 ms, and median
+host-service time from 40.0 to 28.0 ms. These timings include the production GPU
+simulation and its host processing, rather than a CPU-only benchmark.
+
+An initial repeat reached warning-level system pressure during saving and was
+stopped by the monitor, which cancelled the remaining queued runs. Five timing
+diagnostics then deliberately omitted `-o` to avoid that export allocation peak.
+The existing CLI completes its simulation before reporting `No output file
+given.` and exiting with code 1; the harness accepted only this expected ending
+after exactly eight completed step reports. One baseline invocation also saved
+successfully after its timed simulation. These diagnostics do not count as
+successful save tests. All timing samples had normal pressure under the same
+4 GiB process and 30-second limits. Saving still needs its own memory work:
+nested serialization scopes buffer size-prefixed descriptions in memory.
+
+The rebuilt desktop also passed a separate 2,052-object probe with 53 API calls,
+pause, step, undo, and a 320 by 480 simulation image captured through the actual
+renderer. The image was inspected; the low-energy fixture is mostly dark, with
+its brighter objects visible. Median read latency was 34.4 ms, maximum 52.8 ms,
+peak sampled RSS 221.2 MiB, and memory pressure remained normal. The disposable
+process was closed. This does not establish large-scene interactive smoothness.
+
+Reports and reference-comparison artifacts are under
+`build-agent-tools/local-stability/readback-index/`; the desktop probe and image
+are under `build-agent-tools/local-stability/desktop-check/`. Sustained large
+simulation throughput, rendering responsiveness, save-memory peaks, and active
+mutation compatibility remain open requirements.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

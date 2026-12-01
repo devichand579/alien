@@ -56,6 +56,49 @@ TEST(MetalSceneTests, ownedReadbackReusesConnectionStorageAndUpdatesGraphValues)
     EXPECT_EQ(900000000001ull, scene._objects.at(1)._connections.at(0)._objectId);
 }
 
+TEST(MetalSceneTests, ownedReadbackRemapsBirthsAndRemovalsForEveryGpuOrdering)
+{
+    auto object = [](uint64_t id) { return ObjectDesc().id(id).pos({float(id), 10}).stiffness(0.5f).color(3).type(FreeCellDesc().energy(100)); };
+    auto original = ContentDesc().objects({object(10), object(20), object(30), object(40)}).energies({EnergyDesc().id(701).energy(100)});
+    auto expected = ContentDesc().objects({object(10), object(30), object(50)}).energies({EnergyDesc().id(702).pos({20, 20}).energy(150)});
+    for (size_t i = 0; i < expected._objects.size(); ++i)
+    {
+        expected._objects.at(i)._connections = {
+            ConnectionDesc().objectId(expected._objects.at((i + 1) % expected._objects.size())._id).distance(2).angleFromPrevious(360)};
+    }
+    std::array<size_t, 3> order{0, 1, 2};
+    do
+    {
+        auto gpuScene = expected;
+        for (size_t i = 0; i < order.size(); ++i)
+        {
+            gpuScene._objects.at(i) = expected._objects.at(order.at(i));
+        }
+        auto buffers = MetalSceneConverter::toBuffers(gpuScene);
+        SceneView view{
+            .particles = buffers.particles,
+            .connections = buffers.connections,
+            .properties = buffers.properties,
+            .objectEnergies = buffers.objectEnergies,
+            .energies = buffers.energies};
+        EXPECT_EQ(expected, MetalSceneConverter::updateOwnedScene(original, view, buffers.energyIds, true));
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(original, view, buffers.energyIds), std::invalid_argument);
+        auto staticRemoval = original;
+        staticRemoval._objects.at(1)._isStatic = true;
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(staticRemoval, view, buffers.energyIds, true), std::invalid_argument);
+        auto id = buffers.energyIds.at(0);
+        buffers.energyIds.at(0) = 20;
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(original, view, buffers.energyIds, true), std::invalid_argument);
+        buffers.energyIds.at(0) = id;
+        auto position = buffers.particles.at(0).position;
+        buffers.particles.at(0).position.x = std::numeric_limits<float>::quiet_NaN();
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(original, view, buffers.energyIds, true), std::invalid_argument);
+        buffers.particles.at(0).position = position;
+        buffers.objectEnergies.at(1).id = buffers.objectEnergies.at(0).id;
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(original, view, buffers.energyIds, true), std::invalid_argument);
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
 TEST(MetalSceneTests, energyFlowSettingsAndDigestorMetadataRoundTrip)
 {
     SimulationParameters parameters;
