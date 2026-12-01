@@ -4324,6 +4324,10 @@ namespace AlienMetal
                     auto entries = (newEntries - precedingEntries) * repeatFactor + std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
                     newEntries = precedingEntries + std::min(entries, after * MEMORY_ENTRY_LIMIT);
                 }
+                if (found->rates.structural[11] > 0 && found->geneCount > 1)
+                {
+                    sectionNodeCapacity = std::max(sectionNodeCapacity, newNodes - precedingNodes);
+                }
             }
             if (std::max({newGenomes, newGenes, newNodes, newEntries}) >= INVALID_INDEX)
             {

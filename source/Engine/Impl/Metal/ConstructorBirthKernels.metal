@@ -649,7 +649,8 @@ inline void refreshGenomeNodeLayout(
     device uint* nodeCounts,
     device GenomeGeneData* genes,
     device GenomeNodeTemplate* nodes,
-    thread RandomState& random)
+    thread RandomState& random,
+    bool correctBoundaries)
 {
     uint count = 0;
     for (uint i = 0; i < genome.geneCount; ++i)
@@ -661,7 +662,7 @@ inline void refreshGenomeNodeLayout(
         {
             auto value = nodes[range.nodeStart + j];
             auto constructor = constructors[range.nodeStart + j];
-            if ((j == 0 || j + 1u == range.nodeCount) && value.signal.type == SIGNAL_VOID_CELL)
+            if (correctBoundaries && (j == 0 || j + 1u == range.nodeCount) && value.signal.type == SIGNAL_VOID_CELL)
             {
                 auto type = (nextRandom(random) & 0x7fffffffu) % (SIGNAL_CELL_TYPE_COUNT - 1u);
                 if (type >= SIGNAL_VOID_CELL)
@@ -738,10 +739,11 @@ inline float mutateGenomeNodeRemovals(
             }
         }
     }
-    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random);
+    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random, true);
     return total;
 }
 
+#include "GenomeGeneOrderKernels.metal"
 #include "GenomeNodeSectionKernels.metal"
 #include "GenomeRepeatKernels.metal"
 
@@ -875,6 +877,12 @@ kernel void mutateConstructorGenomes(
             }
         }
         total += mutateGenomeRepetitions(clone, ranges, constructors, nodeCounts, genes, nodes, graphScratch, arguments, random, result);
+        if (result[4] != 0)
+        {
+            return;
+        }
+        total += mutateGenomeGeneOrder(
+            clone, ranges, constructors, nodeCounts, genes, nodes, sectionNodes, sectionConstructors, graphScratch, arguments, random, result);
         if (result[4] != 0)
         {
             return;

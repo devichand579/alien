@@ -4429,8 +4429,8 @@ On `apache_proxy`, the original CUDA trim-gene and delete-node suites passed all
 seven tests on the authorized GPU. Reports and the CUDA XML are in
 `build-agent-tools/local-stability/mutation-support/`.
 
-The ten remaining structural operators and active meta-mutations still stop
-explicitly. Their guards are covered individually. These two operators alone
+At that checkpoint, ten structural operators and active meta-mutations still stopped
+explicitly. Their guards were covered individually. These two operators alone
 do not yet unblock the full unmodified Hanging Garden duration tests.
 
 ## Gene extension and node addition
@@ -4463,7 +4463,7 @@ and no additional swap. The small growth case also passed with Metal API and
 shader validation enabled. Reports are under
 `build-agent-tools/local-stability/mutation-support/`.
 
-Eight structural operators and active meta-mutations remain explicitly gated.
+At that checkpoint, eight structural operators and active meta-mutations remained explicitly gated.
 Full original-scene duration validation and sustained GUI responsiveness remain
 open requirements.
 
@@ -4501,7 +4501,7 @@ shader validation enabled, peaking at 664 MiB process footprint with normal
 memory pressure and no additional swap. Reports are under
 `build-agent-tools/local-stability/mutation-support/`.
 
-Six structural operators remain gated: roll out gene, compact gene, add gene,
+At that checkpoint, six structural operators remained gated: roll out gene, compact gene, add gene,
 duplicate gene, delete gene, and swap gene. Active meta-mutations remain gated.
 Original-scene minute-long runs and sustained GUI responsiveness are still
 unverified.
@@ -4548,9 +4548,51 @@ tests passed on the authorized NVIDIA GPU. Reports are under
 The complete native app and CLI build, all 46 Metal/rendering test groups, and
 all 125 constructor-birth cases passed after these changes.
 
-Four structural operators remain gated: add gene, duplicate gene, delete gene,
+At that checkpoint, four structural operators remained gated: add gene, duplicate gene, delete gene,
 and swap gene. Active meta-mutations, original-scene minute-long runs, and
 sustained GUI responsiveness remain open.
+
+## Gene deletion and swapping
+
+Delete-gene and swap-gene mutations now run on Metal after rollout and
+compaction, in CUDA order. Deletion considers the root as well as other genes;
+if every gene is selected, the original root survives. Surviving constructor
+and injector references are remapped to the compacted indices. Constructors
+referencing deleted genes are disabled; injectors referencing them point to
+gene zero. Swapping chooses disjoint exchanges, moves gene contents and names,
+and preserves numeric references so they address the content now at each
+index. Gene operations do not introduce another void-boundary repair pass.
+
+Deletion packs nodes and constructor records in place. Swapping reuses the
+section operators' bounded scratch storage, sized for the largest selected
+genome after preceding node growth and rollout. Memory-entry pointers remain
+aligned with their node payloads until final packing. Constructor length
+caches and node indices are refreshed, while existing physical cells retain
+their original body indices.
+
+Readback accepts unique retained-gene permutations only when swapping is
+enabled. Duplicate, out-of-range, and unauthorized ancestry is rejected before
+committing scene changes. Names and geometry follow ancestry, while full GPU
+constructor and injector records supply the resulting references. Retained
+gene payloads are moved during ancestry resolution to avoid a second deep
+copy. Re-upload preserves the resulting genomes.
+
+Eight new GPU regression cases cover root fallback, partial deletion including
+root removal, reference remapping versus swapping, names and payloads,
+disjoint exchanges across 64 genes, mutation accounting, existing body
+indices, single-gene and disabled controls, malformed readback, prior rollout,
+and void handling. All eight passed with Metal API and shader validation,
+with peak process footprint below 768 MiB, normal memory pressure, and no
+additional swap. The seven original CUDA deletion/swapping tests passed on
+the authorized NVIDIA GPU. Reports are under
+`build-agent-tools/local-stability/mutation-support/`.
+
+Add-gene and duplicate-gene remain gated, along with active meta-mutations.
+Original-scene minute-long GPU runs and sustained GUI responsiveness remain
+unverified.
+
+The complete native app and CLI build, all 46 Metal/rendering groups, and all
+133 constructor-birth cases passed after these changes.
 
 ## Legacy cloud snapshots and large-scene validation
 

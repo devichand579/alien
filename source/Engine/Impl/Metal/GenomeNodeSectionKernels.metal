@@ -143,6 +143,6 @@ inline float mutateGenomeNodeSections(
         ranges[genome.geneStart + target].nodeCount = genome.nodeStart + written - start;
     }
     genome.nodeCount = written;
-    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random);
+    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random, true);
     return float(addedTotal);
 }

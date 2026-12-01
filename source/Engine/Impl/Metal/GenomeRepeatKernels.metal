@@ -225,6 +225,6 @@ inline float mutateGenomeRepetitions(
         return total;
     }
     total += compactGenomeGenes(genome, ranges, constructors, nodes, scratch, random);
-    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random);
+    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random, true);
     return total;
 }

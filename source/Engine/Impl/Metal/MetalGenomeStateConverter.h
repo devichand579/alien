@@ -278,14 +278,15 @@ namespace AlienMetal
                 {
                     auto const& gene = genes[state.geneStart + i];
                     auto origin = gene.ancestorGeneIndex;
-                    if (origin >= genome._genes.size() || (i != 0 && origin <= previous)
-                        || gene.genomeStart != state.geneStart || gene.genomeSize != state.geneCount || gene.geneIndex != i)
+                    if (origin >= genome._genes.size() || mapping.at(origin) != INVALID_INDEX
+                        || (state.rates.structural[11] <= 0 && i != 0 && origin <= previous) || gene.genomeStart != state.geneStart
+                        || gene.genomeSize != state.geneCount || gene.geneIndex != i)
                     {
                         throw std::invalid_argument("Invalid Metal retained gene ancestry");
                     }
                     previous = origin;
                     mapping.at(origin) = i;
-                    retained.push_back(genome._genes.at(origin));
+                    retained.push_back(std::move(genome._genes.at(origin)));
                 }
                 genome._genes = std::move(retained);
                 genome._id = state.id;
@@ -293,13 +294,13 @@ namespace AlienMetal
                 genome._resistanceToInjection = state.resistanceToInjection != 0;
                 genome._applyMetaMutations = state.applyMetaMutations != 0;
                 genome._mutationRates = fromMutationRatesData(state.rates);
-                auto nodeMutations = std::ranges::any_of(std::span(state.rates.structural, 8), [](float rate) { return rate > 0; });
-                auto constructorMutations = nodeMutations || state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
+                auto structuralMutations = std::ranges::any_of(state.rates.structural, [](float rate) { return rate > 0; });
+                auto constructorMutations = structuralMutations || state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
                 if (constructorMutations && constructors.size() != nodes.size())
                 {
                     throw std::invalid_argument("Metal genome mutation readback requires its complete constructor table");
                 }
-                if (nodeMutations)
+                if (structuralMutations)
                 {
                     if (std::uint64_t(state.nodeStart) + state.nodeCount > nodes.size())
                     {
@@ -369,7 +370,7 @@ namespace AlienMetal
                         }
                         node._color = int(value.color);
                         node._restartConstruction = (value.flags & GENOME_RESTART_NODE) != 0;
-                        if (nodeMutations)
+                        if (structuralMutations)
                         {
                             if (!std::isfinite(value.referenceAngle))
                             {
@@ -388,7 +389,7 @@ namespace AlienMetal
                             }
                             node._cellType = defaultGenomeCellType(value.signal.type);
                         }
-                        applyGenomeCellMode(node._cellType, value, nodeMutations || state.rates.cellTypeMode > 0);
+                        applyGenomeCellMode(node._cellType, value, structuralMutations || state.rates.cellTypeMode > 0);
                         if (constructorMutations)
                         {
                             auto const& constructor = constructors[index - 1];
@@ -451,13 +452,13 @@ namespace AlienMetal
                         {
                             throw std::invalid_argument("Metal graph cleanup introduced a constructor");
                         }
-                        if (auto injector = std::get_if<InjectorGenomeDesc>(&node._cellType); injector && !nodeMutations)
+                        if (auto injector = std::get_if<InjectorGenomeDesc>(&node._cellType); injector && !structuralMutations)
                         {
                             auto original = UInt(std::uint16_t(injector->_geneIndex));
                             auto mapped = original < mapping.size() ? mapping.at(original) : INVALID_INDEX;
                             injector->_geneIndex = mapped == INVALID_INDEX ? 0 : int(mapped);
                         }
-                        if (nodeMutations || state.rates.cellTypeProperties[0][0] > 0 || state.rates.cellTypeProperties[1][0] > 0)
+                        if (structuralMutations || state.rates.cellTypeProperties[0][0] > 0 || state.rates.cellTypeProperties[1][0] > 0)
                         {
                             applyGenomeCellProperties(node._cellType, value, entries);
                         }
