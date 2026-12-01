@@ -2,12 +2,13 @@
 
 #include <algorithm>
 #include <array>
-#include <span>
+#include <bit>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <span>
 
 #include <Data/Descs.h>
 
@@ -187,8 +188,13 @@ namespace AlienMetal
         return result;
     }
 
-    inline void appendGenomeReadback(ContentDesc& description, std::span<GenomeStateData const> states,
-        std::span<GenomeNodeTemplate const> nodes, std::span<GenomeGeneData const> genes, std::span<SignalEntryData const> entries = {})
+    inline void appendGenomeReadback(
+        ContentDesc& description,
+        std::span<GenomeStateData const> states,
+        std::span<GenomeNodeTemplate const> nodes,
+        std::span<GenomeGeneData const> genes,
+        std::span<SignalEntryData const> entries = {},
+        std::span<ConstructorNodeData const> constructors = {})
     {
         std::unordered_map<UInt64, std::size_t> indices;
         for (std::size_t i = 0; i < description._genomes.size(); ++i)
@@ -258,6 +264,11 @@ namespace AlienMetal
                 genome._resistanceToInjection = state.resistanceToInjection != 0;
                 genome._applyMetaMutations = state.applyMetaMutations != 0;
                 genome._mutationRates = fromMutationRatesData(state.rates);
+                auto constructorMutations = state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
+                if (constructorMutations && constructors.size() != nodes.size())
+                {
+                    throw std::invalid_argument("Metal constructor mutation readback requires its complete constructor table");
+                }
                 std::uint64_t count = 0;
                 for (auto& gene : genome._genes)
                 {
@@ -302,7 +313,45 @@ namespace AlienMetal
                             node._cellType = defaultGenomeCellType(value.signal.type);
                         }
                         applyGenomeCellMode(node._cellType, value, state.rates.cellTypeMode > 0);
-                        if (node._constructor)
+                        if (constructorMutations)
+                        {
+                            auto const& constructor = constructors[index - 1];
+                            auto const& cell = value.cell;
+                            auto available = (cell.flags & BIOLOGY_CONSTRUCTOR) != 0;
+                            if (!isValidCellState(cell) || constructor.available > 1 || available != (constructor.available != 0))
+                            {
+                                throw std::invalid_argument("Invalid Metal mutated constructor availability");
+                            }
+                            if (available)
+                            {
+                                if (constructor.geneIndex >= genome._genes.size() || constructor.numBranches > 255 || constructor.provideEnergy > 1
+                                    || constructor.separation > 1 || cell.constructorGeneIndex != constructor.geneIndex
+                                    || cell.constructorNumConcatenations != constructor.numConcatenations
+                                    || cell.constructorProvideEnergy != constructor.provideEnergy || cell.constructorSeparation != constructor.separation
+                                    || cell.constructorBranchLimit != (constructor.separation != 0 ? UInt(INVALID_INDEX) : constructor.numBranches)
+                                    || (cell.flags & BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE) == 0
+                                    || cell.constructorNodeCount != genome._genes.at(constructor.geneIndex)._nodes.size())
+                                {
+                                    throw std::invalid_argument("Metal mutated constructor differs from its configuration table");
+                                }
+                                node._constructor = ConstructorGenomeDesc()
+                                                        .autoTriggerInterval(
+                                                            cell.constructorAutoTriggerInterval == 0
+                                                                ? std::nullopt
+                                                                : std::optional<int>(std::bit_cast<int>(cell.constructorAutoTriggerInterval)))
+                                                        .geneIndex(int(constructor.geneIndex))
+                                                        .constructionAngle(cell.constructorAngle)
+                                                        .provideEnergy(ProvideEnergyGenome(constructor.provideEnergy))
+                                                        .numBranches(int(constructor.numBranches))
+                                                        .numConcatenations(std::bit_cast<int>(constructor.numConcatenations))
+                                                        .separation(constructor.separation != 0);
+                            }
+                            else
+                            {
+                                node._constructor.reset();
+                            }
+                        }
+                        else if (node._constructor)
                         {
                             auto original = UInt(std::uint16_t(node._constructor->_geneIndex));
                             auto mapped = original < mapping.size() ? mapping.at(original) : INVALID_INDEX;

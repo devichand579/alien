@@ -74,7 +74,8 @@ foreach(defaultName DepotStorageLimit_Default SensorAutoTrigger_Default SensorTa
     InjectorGeneIndex_Default MuscleMaxAngleDeviation_Default MuscleForwardBackwardRatio_Default DetonatorCountdown_Default
     DigestorRawEnergyConductivity_Default SignalDelay_Default CommunicatorRange_Default CommunicatorOneway_Default RestrictToColors_Default
     DetectEnergyMinDensity_Default DetectFreeCellMinDensity_Default MuscleMaxDistanceDeviation_Default MuscleAttractionRepulsionRatio_Default
-    SignalIntegratorNewSignalWeight_Default)
+    SignalIntegratorNewSignalWeight_Default ConstructorAutoTriggerInterval_Default ConstructorAutoTriggerInterval_Min
+    ConstructorConstructionAngle_Min ConstructorConstructionAngle_Max)
     string(REGEX MATCH "auto constexpr ${defaultName} = ([^;]+);" defaultMatch "${METAL_CELL_CONSTANTS}")
     if(NOT defaultMatch)
         message(FATAL_ERROR "Missing shared genome default ${defaultName}")

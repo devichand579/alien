@@ -111,7 +111,8 @@ namespace
             physics.getGenomeNodes(),
             physics.getNeuralNetworks(),
             physics.getGenomeGenes(),
-            physics.getGenomeEntries());
+            physics.getGenomeEntries(),
+            physics.getSceneView().genomeConstructors);
         return result;
     }
 
@@ -702,7 +703,7 @@ TEST(MetalConstructorBirthTests, mutationRatesPreserveEveryEncodedField)
 
 TEST(MetalConstructorBirthTests, unsupportedMutationAndMetaMutationRequestsDoNotSilentlyClone)
 {
-    for (UInt variant = 0; variant < 3; ++variant)
+    for (UInt variant = 0; variant < 2; ++variant)
     {
         auto input = rootScene({NodeDesc()});
         input._creatures.at(0)._mutationState = MutationState_NotMutated;
@@ -717,11 +718,6 @@ TEST(MetalConstructorBirthTests, unsupportedMutationAndMetaMutationRequestsDoNot
         {
             config.genomeMetaMutationsActive = true;
         }
-        else
-        {
-            buffers.genomeStates.at(0).rates.constructors[0][0] = 1;
-            buffers.genomeStates.at(0).activeMutations = 1;
-        }
         MetalPhysics physics(config);
         upload(physics, buffers);
         EXPECT_THROW(physics.step(), std::runtime_error);
@@ -730,6 +726,181 @@ TEST(MetalConstructorBirthTests, unsupportedMutationAndMetaMutationRequestsDoNot
         EXPECT_EQ(BIOLOGY_NOT_MUTATED, physics.getCreatureStates().at(0).mutationState);
         EXPECT_FLOAT_EQ(1000, physics.getObjectEnergies().at(0).usableEnergy);
     }
+}
+
+TEST(MetalConstructorBirthTests, constructorToggleMutationsUseDefaultsAndPreserveTheSharedParent)
+{
+    auto input = rootScene({NodeDesc(), NodeDesc().constructor(ConstructorGenomeDesc().numBranches(5).constructionAngle(42))});
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    input._genomes.at(0)._mutationRates._constructorMutations.at(0) = ConstructorMutationDesc().nodeProbability(1).constructorToggleProbability(1);
+    auto original = input._genomes.at(0);
+    MetalPhysics physics(allocationSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    ASSERT_EQ(2, output._genomes.size());
+    EXPECT_EQ(original, output._genomes.at(0));
+    auto const& nodes = output._genomes.at(1)._genes.at(0)._nodes;
+    EXPECT_EQ(std::optional<ConstructorGenomeDesc>(ConstructorGenomeDesc()), nodes.at(0)._constructor);
+    EXPECT_FALSE(nodes.at(1)._constructor);
+    EXPECT_FLOAT_EQ(1, physics.getCreatureStates().at(0).accumulatedMutations);
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, newbornCellsInheritTheMutatedConstructorConfiguration)
+{
+    auto input = rootScene({NodeDesc(), NodeDesc().constructor(ConstructorGenomeDesc().numBranches(5))});
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    input._genomes.at(0)._mutationRates._constructorMutations.at(0) = ConstructorMutationDesc().nodeProbability(1).constructorToggleProbability(1);
+    auto config = offspringSettings();
+    config.enableGenomeMutation = true;
+    MetalPhysics physics(config);
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    ASSERT_EQ(3, output._objects.size());
+    auto const& child = output._objects.at(2).getCellRef();
+    ASSERT_TRUE(child._constructor);
+    EXPECT_EQ(Const::ConstructorAutoTriggerInterval_Default, child._constructor->_autoTriggerInterval);
+    EXPECT_EQ(0, child._constructor->_geneIndex);
+    EXPECT_EQ(1, child._constructor->_numBranches);
+    EXPECT_EQ(1, child._constructor->_numConcatenations);
+    EXPECT_FALSE(child._constructor->_separation);
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, twoConstructorEnumPassesRestoreFieldsIncludingSeparatedBranchCounts)
+{
+    auto constructor = ConstructorGenomeDesc()
+                           .geneIndex(0)
+                           .autoTriggerInterval(std::nullopt)
+                           .provideEnergy(ProvideEnergyGenome_CellOnly)
+                           .numBranches(5)
+                           .numConcatenations(Infinity<int>::value)
+                           .constructionAngle(47)
+                           .separation(true);
+    auto input = rootScene({NodeDesc().constructor(constructor), NodeDesc()});
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    for (auto& rate : input._genomes.at(0)._mutationRates._constructorMutations)
+    {
+        rate = ConstructorMutationDesc().nodeProbability(1).enumChangeProbability(1);
+    }
+    MetalPhysics physics(allocationSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    auto const& actual = output._genomes.at(1)._genes.at(0)._nodes.at(0)._constructor;
+    ASSERT_TRUE(actual);
+    EXPECT_EQ(constructor, *actual);
+    EXPECT_FLOAT_EQ(4, physics.getCreatureStates().at(0).accumulatedMutations);
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, constructorNumericMutationsClampFieldsAndRetainInfiniteConcatenations)
+{
+    auto constructor = ConstructorGenomeDesc().autoTriggerInterval(1000).numBranches(255).numConcatenations(10000).constructionAngle(10000);
+    auto nodes = std::vector<NodeDesc>(32, NodeDesc().constructor(constructor));
+    nodes.at(0)._constructor->_numConcatenations = Infinity<int>::value;
+    auto input = rootScene(nodes);
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    input._genomes.at(0)._mutationRates._constructorMutations.at(0) = ConstructorMutationDesc().nodeProbability(1).valueChangeSigma(10);
+    MetalPhysics physics(allocationSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    auto const& actual = output._genomes.at(1)._genes.at(0)._nodes;
+    ASSERT_EQ(nodes.size(), actual.size());
+    for (size_t i = 0; i < actual.size(); ++i)
+    {
+        ASSERT_TRUE(actual.at(i)._constructor);
+        auto const& value = *actual.at(i)._constructor;
+        ASSERT_TRUE(value._autoTriggerInterval);
+        EXPECT_GE(*value._autoTriggerInterval, Const::ConstructorAutoTriggerInterval_Min);
+        EXPECT_LE(*value._autoTriggerInterval, Const::ConstructorAutoTriggerInterval_Min + 100);
+        EXPECT_GE(value._constructionAngle, Const::ConstructorConstructionAngle_Min);
+        EXPECT_LE(value._constructionAngle, Const::ConstructorConstructionAngle_Max);
+        EXPECT_GE(value._numBranches, 1);
+        EXPECT_LE(value._numBranches, 6);
+        if (i == 0)
+        {
+            EXPECT_EQ(Infinity<int>::value, value._numConcatenations);
+        }
+        else
+        {
+            EXPECT_GE(value._numConcatenations, 1);
+            EXPECT_LE(value._numConcatenations, 100);
+        }
+    }
+    EXPECT_GT(physics.getCreatureStates().at(0).accumulatedMutations, 0);
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, constructorTogglesUseTheEffectiveHomogeneousCellType)
+{
+    for (bool voidType : {false, true})
+    {
+        auto nodes = voidType ? std::vector<NodeDesc>{NodeDesc().cellType(VoidGenomeDesc()), NodeDesc()}
+                              : std::vector<NodeDesc>{NodeDesc(), NodeDesc().cellType(VoidGenomeDesc())};
+        auto input = rootScene(nodes);
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        for (auto& gene : input._genomes.at(0)._genes)
+        {
+            gene._homogeneousCellType = true;
+        }
+        input._genomes.at(0)._mutationRates._constructorMutations.at(0) = ConstructorMutationDesc().nodeProbability(1).constructorToggleProbability(1);
+        MetalPhysics physics(allocationSettings());
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        for (auto const& node : output._genomes.at(1)._genes.at(0)._nodes)
+        {
+            EXPECT_EQ(!voidType, node._constructor.has_value());
+        }
+        EXPECT_FLOAT_EQ(voidType ? 0 : 1, physics.getCreatureStates().at(0).accumulatedMutations);
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+}
+
+TEST(MetalConstructorBirthTests, constructorRatesWithoutEffectiveChangesPreserveConfigurationsAndCostNothing)
+{
+    for (bool disabled : {false, true})
+    {
+        auto input = rootScene({NodeDesc().constructor(ConstructorGenomeDesc().numBranches(4).numConcatenations(3)), NodeDesc()});
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        input._genomes.at(0)._mutationRates._constructorMutations.at(0) = disabled
+            ? ConstructorMutationDesc().valueChangeSigma(1).enumChangeProbability(1).constructorToggleProbability(1)
+            : ConstructorMutationDesc().nodeProbability(1);
+        auto original = input._genomes.at(0);
+        MetalPhysics physics(allocationSettings());
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        EXPECT_EQ(original, output._genomes.at(0));
+        EXPECT_EQ(original._genes.at(0), output._genomes.at(1)._genes.at(0));
+        EXPECT_FLOAT_EQ(0, physics.getCreatureStates().at(0).accumulatedMutations);
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+}
+
+TEST(MetalConstructorBirthTests, constructorMutationReadbackRejectsMissingOrInconsistentRecords)
+{
+    auto input = rootScene({NodeDesc()});
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    input._genomes.at(0)._mutationRates._constructorMutations.at(0) = ConstructorMutationDesc().nodeProbability(1).constructorToggleProbability(1);
+    MetalPhysics physics(allocationSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto view = physics.getSceneView();
+    auto records = std::vector<ConstructorNodeData>(view.genomeConstructors.begin(), view.genomeConstructors.end());
+    auto original = input;
+    view.genomeConstructors = {};
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(input, view, physics.getEnergyIds(), true), std::invalid_argument);
+    EXPECT_EQ(original, input);
+    auto start = physics.getGenomeStates().at(1).nodeStart;
+    records.at(start).numBranches = 256;
+    view.genomeConstructors = records;
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(input, view, physics.getEnergyIds(), true), std::invalid_argument);
+    EXPECT_EQ(original, input);
 }
 
 TEST(MetalConstructorBirthTests, invalidGenomeMetadataRejectsUploadWithoutChangingTheScene)

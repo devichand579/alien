@@ -5316,7 +5316,8 @@ namespace AlienMetal
             .genomeNodes = sharedBufferView<GenomeNodeTemplate>(_impl->genomeNodes, _impl->genomeNodeCount),
             .neuralNetworks = sharedBufferView<NeuralNetworkData>(_impl->neuralNetworks, count),
             .genomeGenes = sharedBufferView<GenomeGeneData>(_impl->genomeGenes, _impl->genomeGeneCount),
-            .genomeEntries = sharedBufferView<SignalEntryData>(_impl->genomeEntries, _impl->genomeEntryCount)};
+            .genomeEntries = sharedBufferView<SignalEntryData>(_impl->genomeEntries, _impl->genomeEntryCount),
+            .genomeConstructors = sharedBufferView<ConstructorNodeData>(_impl->constructorNodes, _impl->genomeNodeCount)};
     }
 
     std::vector<Particle> MetalPhysics::getParticles() const

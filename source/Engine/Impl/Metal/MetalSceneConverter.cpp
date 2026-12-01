@@ -466,7 +466,8 @@ namespace AlienMetal
         std::span<GenomeNodeTemplate const> genomeNodes,
         std::span<NeuralNetworkData const> neuralNetworks,
         std::span<GenomeGeneData const> genomeGenes,
-        std::span<SignalEntryData const> genomeEntries)
+        std::span<SignalEntryData const> genomeEntries,
+        std::span<ConstructorNodeData const> genomeConstructors)
     {
         SceneView view{
             .particles = particles,
@@ -485,7 +486,8 @@ namespace AlienMetal
             .genomeNodes = genomeNodes,
             .neuralNetworks = neuralNetworks,
             .genomeGenes = genomeGenes,
-            .genomeEntries = genomeEntries};
+            .genomeEntries = genomeEntries,
+            .genomeConstructors = genomeConstructors};
         description = updateOwnedScene(description, view, energyIds, allowObjectRemoval);
     }
 
@@ -527,7 +529,7 @@ namespace AlienMetal
                     throw std::invalid_argument("Metal genome ID collides with a live entity");
                 }
             }
-            appendGenomeReadback(updated, genomeStates, genomeNodes, genomeGenes, genomeEntries);
+            appendGenomeReadback(updated, genomeStates, genomeNodes, genomeGenes, genomeEntries, view.genomeConstructors);
         }
         std::unordered_map<UInt64, GenomeStateData const*> genomeStatesById;
         genomeStatesById.reserve(genomeStates.size());

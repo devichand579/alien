@@ -33,13 +33,6 @@ namespace AlienMetal
 
     inline bool unsupportedMutationRates(MutationRatesData const& rates)
     {
-        for (UInt i = 0; i < 2; ++i)
-        {
-            if (rates.constructors[i][0] > 0)
-            {
-                return true;
-            }
-        }
         return std::ranges::any_of(rates.structural, [](float value) { return value > 0; });
     }
 

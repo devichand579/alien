@@ -436,6 +436,97 @@ inline float mutateGenomeCustomization(device GenomeNodeTemplate* nodes, uint co
     return 1;
 }
 
+inline float mutateGenomeConstructors(thread const GenomeStateData& genome, device const ConstructorGeneData* ranges,
+    device ConstructorNodeData* constructors, device GenomeNodeTemplate* nodes, thread RandomState& random)
+{
+    float total = 0;
+    for (uint rateIndex = 0; rateIndex < 2; ++rateIndex)
+    {
+        auto probability = genome.rates.constructors[rateIndex][0];
+        auto sigma = genome.rates.constructors[rateIndex][1];
+        auto enumProbability = genome.rates.constructors[rateIndex][2];
+        auto toggleProbability = genome.rates.constructors[rateIndex][3];
+        if (probability <= 0 || (sigma <= 0 && enumProbability <= 0 && toggleProbability <= 0))
+        {
+            continue;
+        }
+        for (uint geneIndex = 0; geneIndex < genome.geneCount; ++geneIndex)
+        {
+            auto range = ranges[genome.geneStart + geneIndex];
+            for (uint nodeIndex = 0; nodeIndex < range.nodeCount; ++nodeIndex)
+            {
+                if (genomeRandom(random) >= probability)
+                {
+                    continue;
+                }
+                auto index = range.nodeStart + nodeIndex;
+                device auto& constructor = constructors[index];
+                device auto& node = nodes[index];
+                device auto& cell = node.cell;
+                if (constructor.available != 0)
+                {
+                    auto interval = cell.constructorAutoTriggerInterval;
+                    if ((interval == 0 || interval == uint(GenomeDefaults::ConstructorAutoTriggerInterval_Default))
+                        && genomeRandom(random) < enumProbability)
+                    {
+                        interval = interval == 0 ? uint(GenomeDefaults::ConstructorAutoTriggerInterval_Default) : 0u;
+                        total += 1;
+                    }
+                    if (interval > 0)
+                    {
+                        interval = mutateGenomePropertyInteger(interval, GenomeDefaults::ConstructorAutoTriggerInterval_Min,
+                            GenomeDefaults::ConstructorAutoTriggerInterval_Min + 100, sigma, random, total);
+                    }
+                    cell.constructorAutoTriggerInterval = interval;
+                    if (genome.geneCount > 1)
+                    {
+                        mutateGenomePropertyEnum(constructor.geneIndex, genome.geneCount, enumProbability, random, total);
+                    }
+                    cell.constructorAngle = mutateGenomePropertyNumber(cell.constructorAngle, GenomeDefaults::ConstructorConstructionAngle_Min,
+                        GenomeDefaults::ConstructorConstructionAngle_Max, sigma, random, total);
+                    mutateGenomePropertyEnum(constructor.provideEnergy, 2u, enumProbability, random, total);
+                    constructor.numBranches = mutateGenomePropertyInteger(constructor.numBranches, 1, 6, sigma, random, total);
+                    if (constructor.numConcatenations != 0x7fffffffu)
+                    {
+                        constructor.numConcatenations = mutateGenomePropertyInteger(constructor.numConcatenations, 1, 100, sigma, random, total);
+                    }
+                    mutateGenomePropertyFlag(constructor.separation, 1u, enumProbability, random, total);
+                }
+                auto effectiveType = (node.flags & GENOME_HOMOGENEOUS_TYPE) != 0 ? nodes[range.nodeStart].signal.type : node.signal.type;
+                if (effectiveType != SIGNAL_VOID_CELL && genomeRandom(random) < toggleProbability)
+                {
+                    constructor.available ^= 1u;
+                    if (constructor.available != 0)
+                    {
+                        constructor = {1, 0, 1, 1, 0, 0};
+                        cell.constructorAutoTriggerInterval = GenomeDefaults::ConstructorAutoTriggerInterval_Default;
+                        cell.constructorAngle = 0;
+                    }
+                    total += 1;
+                }
+                if (constructor.available == 0)
+                {
+                    disableGenomeConstructor(constructor, node);
+                    continue;
+                }
+                cell.flags |= BIOLOGY_CONSTRUCTOR;
+                cell.flags &= ~uint(BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE);
+                cell.constructorGeneIndex = constructor.geneIndex;
+                cell.constructorNumConcatenations = constructor.numConcatenations;
+                cell.constructorProvideEnergy = constructor.provideEnergy;
+                cell.constructorSeparation = constructor.separation;
+                cell.constructorBranchLimit = constructor.separation != 0 ? INVALID_INDEX : constructor.numBranches;
+                if (constructor.geneIndex < genome.geneCount)
+                {
+                    cell.flags |= BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE;
+                    cell.constructorNodeCount = ranges[genome.geneStart + constructor.geneIndex].nodeCount;
+                }
+            }
+        }
+    }
+    return total;
+}
+
 kernel void mutateConstructorGenomes(
     device const CellStateData* cells [[buffer(0)]],
     device CreatureStateData* creatures [[buffer(1)]],
@@ -547,6 +638,7 @@ kernel void mutateConstructorGenomes(
         total += mutateGenomeCellTypes(clone, ranges, nodes, genes, random);
         total += mutateGenomeCustomization(nodes + nodeStart, source.nodeCount, source.rates.customization, arguments, random);
         total += mutateGenomeVoids(clone, ranges, constructors, nodes, genes, random);
+        total += mutateGenomeConstructors(clone, ranges, constructors, nodes, random);
         for (uint j = 0; j < clone.nodeCount; ++j)
         {
             device auto& node = nodes[nodeStart + j];

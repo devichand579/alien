@@ -25,5 +25,6 @@ namespace AlienMetal
         std::span<NeuralNetworkData const> neuralNetworks;
         std::span<GenomeGeneData const> genomeGenes;
         std::span<SignalEntryData const> genomeEntries;
+        std::span<ConstructorNodeData const> genomeConstructors;
     };
 }

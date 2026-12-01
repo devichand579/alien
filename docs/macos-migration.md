@@ -4369,6 +4369,40 @@ saved checkpoints, and `verified-summary.json` are in the ignored directory
 short-duration scaling checks, not proof of smooth large-scene GUI rendering,
 backend equivalence, or completed Metal migration.
 
+## Constructor mutation execution and readback
+
+Constructor mutations now run on the Metal GPU during private genome cloning.
+Both configured passes support node selection, constructor presence toggles,
+numeric attributes, gene and energy-mode changes, trigger-mode changes, and
+separation changes. Numeric bounds and the infinite-concatenation sentinel follow
+the CUDA implementation. Enabling a constructor uses the shared defaults, and
+toggles respect a homogeneous gene's effective cell type.
+
+The budget record and newborn cell template stay synchronized. Readback now
+borrows the constructor table as another scene-view span, preserving branch
+counts even when separation makes the runtime branch limit unlimited. It checks
+availability, references, budget fields, and gene caches before reconstructing
+the description, and rejects missing or inconsistent records.
+
+Seven new GPU regression cases cover toggles and defaults, newborn inheritance, two enum passes,
+numeric bounds and infinite concatenations, homogeneous void types, disabled
+or ineffective rates, and adversarial readback. The full clean native build
+completed with one build job. All 45 Metal test groups passed, including worker,
+scene, CLI load/step/save/resume, readback-memory, constructor birth, and reference
+capture/comparison. RenderingTests also passed with the local MoltenVK driver
+configured; the first renderer attempt lacked that driver environment.
+
+On `apache_proxy`, the original CUDA constructor-mutation suite passed all six
+tests on GPU UUID `GPU-e5b45b3f-b263-45a2-cb86-a428df930559`. Its mutation processor
+source hash matched the local CUDA source. This checks the original baseline
+and implemented invariants, without claiming identical random sequences across
+CUDA and Metal. Logs and the CUDA XML report are under
+`build-agent-tools/local-stability/mutation-support/`.
+
+Structural operators and meta-mutations remain explicitly gated. Removing the
+constructor restriction alone does not make the unmodified Hanging Garden
+snapshots capable of minute-long evolved runs.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
@@ -4407,9 +4441,9 @@ four-step check after that change took 1,954 ms; these short observations are no
 a controlled sustained-performance benchmark.
 
 A 20-step attempt stops explicitly at an active unported genome mutation family.
-Constructor mutation parameters, structural mutations, and meta-mutations still
-need implementation. Their execution is not silently disabled to make the scene
-continue. General editing and dragging also remain unsupported.
+At that checkpoint, constructor mutation parameters, structural mutations, and
+meta-mutations still needed implementation. Their execution was not silently
+disabled to make the scene continue. General editing and dragging also remain unsupported.
 
 The final full rebuild and regression pass all 54 registered macOS targets in
 390.90 seconds, including a fresh reference capture/comparison and the comparator

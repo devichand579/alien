@@ -69,7 +69,8 @@ namespace AlienMetal
             std::span<GenomeNodeTemplate const> genomeNodes = {},
             std::span<NeuralNetworkData const> neuralNetworks = {},
             std::span<GenomeGeneData const> genomeGenes = {},
-            std::span<SignalEntryData const> genomeEntries = {});
+            std::span<SignalEntryData const> genomeEntries = {},
+            std::span<ConstructorNodeData const> genomeConstructors = {});
         static void updateEnergies(
             ContentDesc& description,
             std::span<EnergyParticle const> energies,
