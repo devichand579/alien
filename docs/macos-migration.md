@@ -4646,8 +4646,9 @@ with a peak process footprint of 808.16 MiB, normal memory pressure, and no
 additional swap. The focused preview run peaked at 330.36 MiB under the same
 memory guards. These checks do not measure sustained simulation throughput.
 
-All twelve structural operators are implemented. Original-scene minute-long
-GPU runs, sustained memory use, and GUI responsiveness remain unverified.
+All twelve structural operators are implemented. At this checkpoint,
+original-scene minute-long GPU runs, sustained memory use, and GUI responsiveness
+remained unverified. Later duration checks are recorded below.
 
 ## Meta-mutations
 
@@ -4687,6 +4688,43 @@ validation, peaking at 771.19 MiB with normal pressure and unchanged swap.
 Reports are under `build-agent-tools/local-stability/mutation-support/`, with
 the `meta-` and `cuda-meta-` prefixes. These checks do not yet establish sustained
 large-scene performance or complete backend equivalence.
+
+## First minute-long original-scene run after mutation support
+
+On the M5 Pro with 24 GiB unified memory, the original Hanging Garden resource
+138 scene started with 410,350 objects. After all mutation families were
+implemented, guarded GPU runs completed and saved at these durations:
+
+| Steps | Simulation time | Throughput | Peak process footprint |
+| --- | ---: | ---: | ---: |
+| 8 | 2.25 s | 3.6 TPS | 4,087.28 MiB |
+| 128 | 35.84 s | 3.6 TPS | 4,152.14 MiB |
+| 256 | 72.49 s | 3.5 TPS | 4,155.00 MiB |
+
+Each run started from the same original input and used its mutation settings.
+The 128-step run passed the previous unsupported-mutation failure at step 94.
+All pressure samples were normal and system swap did not grow. The process
+ceiling was 6 GiB, with pressure, swap-growth, and duration stops. Loading and
+saving are excluded from the simulation times above.
+
+Both longer checkpoints reloaded successfully. The 256-step checkpoint contains
+410,431 objects at timestep 78,210,709. A complete saved-parameter comparison
+found only expected runtime changes: the external-energy pool and four moving
+layer x coordinates. All other parameters were preserved.
+
+During the 256-step run, median process footprint increased from 3,304.53 MiB
+in steps 1-64 to 3,308.86 MiB in steps 193-256. Saving caused the higher peak
+in the table. This short window does not establish indefinite memory stability.
+Median GPU time was 21.80 ms, with individual mutation steps reaching 300.21 ms.
+Median host readback/scene refresh was 206.02 ms and accounted for 72.1% of
+measured worker step time. Host refresh and pause responsiveness remain the next
+performance targets; these CLI results do not establish smooth large-scene GUI
+operation or full CUDA equivalence.
+
+Logs, checkpoints, resource samples, settings audit, and
+`post-mutations-summary.json` are under
+`build-agent-tools/local-stability/larger-scenes/`. The executable was built
+from `4f04fd28fcb064a7e4d6a274290af1d88e55a402`.
 
 ## Legacy cloud snapshots and large-scene validation
 
