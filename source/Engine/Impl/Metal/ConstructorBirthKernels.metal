@@ -4,7 +4,7 @@ using namespace metal;
 using namespace AlienMetal;
 
 static_assert(sizeof(ConstructorBirthParameters) == 512, "Constructor birth parameters must match the host");
-static_assert(sizeof(GenomeStateData) == 248 && sizeof(GenomeAllocationParameters) == 96, "Genome layouts must match the host");
+static_assert(sizeof(GenomeStateData) == 248 && sizeof(GenomeAllocationParameters) == 104, "Genome layouts must match the host");
 
 inline float genomeRandom(thread RandomState& random)
 {
@@ -641,6 +641,58 @@ inline void removeGenomeNode(device ConstructorGeneData& range, device GenomeNod
     --range.nodeCount;
 }
 
+inline void refreshGenomeNodeLayout(
+    thread GenomeStateData& genome,
+    device ConstructorGeneData* ranges,
+    device ConstructorNodeData* constructors,
+    device uint* nodeCounts,
+    device GenomeGeneData* genes,
+    device GenomeNodeTemplate* nodes,
+    thread RandomState& random)
+{
+    uint count = 0;
+    for (uint i = 0; i < genome.geneCount; ++i)
+    {
+        auto geneIndex = genome.geneStart + i;
+        auto range = ranges[geneIndex];
+        auto start = genome.nodeStart + count;
+        for (uint j = 0; j < range.nodeCount; ++j)
+        {
+            auto value = nodes[range.nodeStart + j];
+            auto constructor = constructors[range.nodeStart + j];
+            if ((j == 0 || j + 1u == range.nodeCount) && value.signal.type == SIGNAL_VOID_CELL)
+            {
+                auto type = (nextRandom(random) & 0x7fffffffu) % (SIGNAL_CELL_TYPE_COUNT - 1u);
+                if (type >= SIGNAL_VOID_CELL)
+                {
+                    ++type;
+                }
+                resetGenomeCellType(nodes[range.nodeStart + j], type);
+                value = nodes[range.nodeStart + j];
+            }
+            value.geneIndex = i;
+            value.nodeIndex = j;
+            value.cell.geneIndex = ushort(i);
+            value.cell.nodeIndex = ushort(j);
+            nodes[start + j] = value;
+            constructors[start + j] = constructor;
+        }
+        ranges[geneIndex].nodeStart = start;
+        nodeCounts[geneIndex] = range.nodeCount;
+        rebuildGenomeShape(genes[geneIndex], nodes + start, range.nodeCount);
+        count += range.nodeCount;
+    }
+    genome.nodeCount = count;
+    for (uint i = 0; i < genome.nodeCount; ++i)
+    {
+        device auto& cell = nodes[genome.nodeStart + i].cell;
+        if ((cell.flags & BIOLOGY_CONSTRUCTOR) != 0 && cell.constructorGeneIndex < genome.geneCount)
+        {
+            cell.constructorNodeCount = ranges[genome.geneStart + cell.constructorGeneIndex].nodeCount;
+        }
+    }
+}
+
 inline float mutateGenomeNodeRemovals(
     thread GenomeStateData& genome,
     device ConstructorGeneData* ranges,
@@ -685,49 +737,11 @@ inline float mutateGenomeNodeRemovals(
             }
         }
     }
-    uint count = 0;
-    for (uint i = 0; i < genome.geneCount; ++i)
-    {
-        auto geneIndex = genome.geneStart + i;
-        auto range = ranges[geneIndex];
-        auto start = genome.nodeStart + count;
-        for (uint j = 0; j < range.nodeCount; ++j)
-        {
-            auto value = nodes[range.nodeStart + j];
-            auto constructor = constructors[range.nodeStart + j];
-            if ((j == 0 || j + 1u == range.nodeCount) && value.signal.type == SIGNAL_VOID_CELL)
-            {
-                auto type = (nextRandom(random) & 0x7fffffffu) % (SIGNAL_CELL_TYPE_COUNT - 1u);
-                if (type >= SIGNAL_VOID_CELL)
-                {
-                    ++type;
-                }
-                resetGenomeCellType(nodes[range.nodeStart + j], type);
-                value = nodes[range.nodeStart + j];
-            }
-            value.geneIndex = i;
-            value.nodeIndex = j;
-            value.cell.geneIndex = ushort(i);
-            value.cell.nodeIndex = ushort(j);
-            nodes[start + j] = value;
-            constructors[start + j] = constructor;
-        }
-        ranges[geneIndex].nodeStart = start;
-        nodeCounts[geneIndex] = range.nodeCount;
-        rebuildGenomeShape(genes[geneIndex], nodes + start, range.nodeCount);
-        count += range.nodeCount;
-    }
-    genome.nodeCount = count;
-    for (uint i = 0; i < genome.nodeCount; ++i)
-    {
-        device auto& cell = nodes[genome.nodeStart + i].cell;
-        if ((cell.flags & BIOLOGY_CONSTRUCTOR) != 0 && cell.constructorGeneIndex < genome.geneCount)
-        {
-            cell.constructorNodeCount = ranges[genome.geneStart + cell.constructorGeneIndex].nodeCount;
-        }
-    }
+    refreshGenomeNodeLayout(genome, ranges, constructors, nodeCounts, genes, nodes, random);
     return total;
 }
+
+#include "GenomeNodeSectionKernels.metal"
 
 kernel void mutateConstructorGenomes(
     device const CellStateData* cells [[buffer(0)]],
@@ -743,7 +757,9 @@ kernel void mutateConstructorGenomes(
     device RandomState* randomStates [[buffer(10)]],
     device uint* graphScratch [[buffer(11)]],
     device SignalEntryData* mutableEntries [[buffer(12)]],
-    constant GenomeAllocationParameters& arguments [[buffer(13)]],
+    device GenomeNodeTemplate* sectionNodes [[buffer(13)]],
+    device ConstructorNodeData* sectionConstructors [[buffer(14)]],
+    constant GenomeAllocationParameters& arguments [[buffer(15)]],
     uint index [[thread_position_in_grid]])
 {
     if (index != 0)
@@ -847,6 +863,15 @@ kernel void mutateConstructorGenomes(
             return;
         }
         total += mutateGenomeNodeRemovals(clone, ranges, constructors, nodeCounts, genes, nodes, random);
+        for (uint phase = 0; phase < 2; ++phase)
+        {
+            total += mutateGenomeNodeSections(
+                clone, ranges, constructors, nodeCounts, genes, nodes, sectionNodes, sectionConstructors, graphScratch, arguments, phase != 0, random, result);
+            if (result[4] != 0)
+            {
+                return;
+            }
+        }
         for (uint j = 0; j < clone.nodeCount; ++j)
         {
             device auto& node = nodes[nodeStart + j];

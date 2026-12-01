@@ -1033,6 +1033,7 @@ namespace AlienMetal
         float newLineageThreshold;
         UInt firstLineageId;
         UInt customizationTransitions[COLOR_COUNT];
+        UInt sectionNodeCapacity;
     };
 
     struct GenomeNodeTemplate
@@ -1135,7 +1136,7 @@ namespace AlienMetal
     static_assert(sizeof(ConstructorParameters) == 432 && sizeof(ConstructorGeneData) == 16 && sizeof(ConstructorNodeData) == 24);
     static_assert(sizeof(ConstructorBirthParameters) == 512 && offsetof(ConstructorBirthParameters, firstId) == 432);
     static_assert(sizeof(GenomeGeneData) == 32 && sizeof(GenomeNodeTemplate) == 712 && alignof(GenomeNodeTemplate) == 8);
-    static_assert(sizeof(MutationRatesData) == 192 && sizeof(GenomeStateData) == 248 && sizeof(GenomeAllocationParameters) == 96);
+    static_assert(sizeof(MutationRatesData) == 192 && sizeof(GenomeStateData) == 248 && sizeof(GenomeAllocationParameters) == 104);
     static_assert(offsetof(GenomeNodeTemplate, sensor) == 440 && offsetof(GenomeNodeTemplate, cell) == 536
         && offsetof(GenomeNodeTemplate, referenceAngle) == 648);
     static_assert(offsetof(CellStateData, constructorAutoTriggerInterval) == 80 && offsetof(CreatureStateData, constructorInflowCellId) == 80);

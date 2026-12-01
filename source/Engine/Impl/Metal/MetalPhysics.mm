@@ -4215,6 +4215,8 @@ namespace AlienMetal
             std::uint64_t newGenes = genomeGeneCount;
             std::uint64_t newNodes = genomeNodeCount;
             std::uint64_t newEntries = genomeEntryCount;
+            std::uint64_t sectionNodeCapacity = 0;
+            std::uint64_t sectionGeneCapacity = 0;
             for (UInt i = 0; i < parameters.particleCount; ++i)
             {
                 auto const& cell = cells[i];
@@ -4240,6 +4242,8 @@ namespace AlienMetal
                 }
                 ++newGenomes;
                 newGenes += found->geneCount;
+                auto precedingNodes = newNodes;
+                auto precedingEntries = newEntries;
                 newNodes += found->nodeCount;
                 newEntries += found->entryCount;
                 if (found->rates.structural[0] > 0 || found->rates.structural[1] > 0)
@@ -4275,6 +4279,29 @@ namespace AlienMetal
                             }
                         }
                     }
+                }
+                if (found->rates.structural[4] > 0)
+                {
+                    std::uint64_t maximumNodes = 0;
+                    auto ranges = static_cast<ConstructorGeneData const*>(constructorGenes.contents);
+                    for (UInt gene = 0; gene < found->geneCount; ++gene)
+                    {
+                        maximumNodes += std::max(UInt(GENOME_MAX_MUTATED_NODES), ranges[found->geneStart + gene].nodeCount);
+                    }
+                    auto before = newNodes - precedingNodes;
+                    newNodes += std::min(before * 2, maximumNodes) - before;
+                    newEntries += newEntries - precedingEntries;
+                    newEntries += std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
+                }
+                if (found->rates.structural[5] > 0)
+                {
+                    newEntries += std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
+                }
+                if (found->rates.structural[4] > 0 || found->rates.structural[5] > 0)
+                {
+                    sectionNodeCapacity = std::max(sectionNodeCapacity, newNodes - precedingNodes);
+                    sectionGeneCapacity = std::max(sectionGeneCapacity, std::uint64_t(found->geneCount));
+                    newEntries = std::min(newEntries, precedingEntries + (newNodes - precedingNodes) * MEMORY_ENTRY_LIMIT);
                 }
             }
             if (std::max({newGenomes, newGenes, newNodes, newEntries}) >= INVALID_INDEX)
@@ -4333,11 +4360,14 @@ namespace AlienMetal
                 first,
                 newLineageThreshold,
                 nextLineageId,
-                {}};
+                {},
+                UInt(sectionNodeCapacity)};
             std::ranges::copy(customizationTransitions, arguments.customizationTransitions);
             std::memset(genomeAllocationResult.contents, 0, 8 * sizeof(UInt));
-            auto graphScratch = makeBuffer(std::max(std::size_t(1), std::size_t(newGenes) * 3 + std::size_t(newNodes)) * sizeof(UInt));
+            auto graphScratch = makeBuffer(std::max({std::uint64_t(1), newGenes * 3 + newNodes, sectionGeneCapacity * 9}) * sizeof(UInt));
             auto mutableEntries = makeBuffer(std::max(std::uint64_t(1), newEntries - genomeEntryCount) * sizeof(SignalEntryData));
+            auto sectionNodes = makeBuffer(std::max(std::uint64_t(1), sectionNodeCapacity) * sizeof(GenomeNodeTemplate));
+            auto sectionConstructors = makeBuffer(std::max(std::uint64_t(1), sectionNodeCapacity) * sizeof(ConstructorNodeData));
             encodeArguments(
                 commands,
                 mutateConstructorGenomesPipeline,
@@ -4354,7 +4384,9 @@ namespace AlienMetal
                  genomeAllocationResult,
                  randomStates,
                  graphScratch,
-                 mutableEntries},
+                 mutableEntries,
+                 sectionNodes,
+                 sectionConstructors},
                 arguments);
             std::vector<float> previousMutations;
             if (collectStatistics)

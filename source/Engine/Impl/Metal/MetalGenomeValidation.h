@@ -35,7 +35,7 @@ namespace AlienMetal
     {
         for (UInt i = 0; i < 12; ++i)
         {
-            if (i >= 4 && rates.structural[i] > 0)
+            if (i >= 6 && rates.structural[i] > 0)
             {
                 return true;
             }

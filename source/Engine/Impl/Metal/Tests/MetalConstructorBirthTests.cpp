@@ -703,7 +703,7 @@ TEST(MetalConstructorBirthTests, mutationRatesPreserveEveryEncodedField)
 
 TEST(MetalConstructorBirthTests, unsupportedMutationAndMetaMutationRequestsDoNotSilentlyClone)
 {
-    std::array<UInt, 8> unsupportedOperators{4, 5, 6, 7, 8, 9, 10, 11};
+    std::array<UInt, 6> unsupportedOperators{6, 7, 8, 9, 10, 11};
     for (UInt variant = 0; variant <= unsupportedOperators.size(); ++variant)
     {
         auto input = rootScene({NodeDesc()});
@@ -1270,6 +1270,339 @@ TEST(MetalConstructorBirthTests, extendingAnEmptyReferencedGeneUsesTheGenomesExi
     ASSERT_EQ(1, nodes.size());
     EXPECT_EQ(7, nodes.at(0)._color);
     EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, sectionMutationsPreserveMemoryAndNeuralPayloadsAcrossGenes)
+{
+    std::vector<NodeDesc> originals;
+    for (int i = 0; i < 5; ++i)
+    {
+        auto node = NodeDesc().referenceAngle(10 + i).color(i).cellType(
+            MemoryGenomeDesc().mode(SignalStorageGenomeDesc()).signalEntries({SignalEntryGenomeDesc().channels({float(i) / 8, -0.5f, 0, 0, 0, 0, 0, 0})}));
+        node._neuralNetwork.weight(0, 1, NeuralNetWeight(-0.75f)).bias(0, float(i) / 4).connectionWeight(2, -0.375f);
+        originals.push_back(node);
+    }
+    for (bool move : {false, true})
+    {
+        auto input = rootScene({NodeDesc().constructor(ConstructorGenomeDesc().geneIndex(1))});
+        input._genomes.at(0)._genes.at(1)._nodes = originals;
+        auto& rates = input._genomes.at(0)._mutationRates;
+        rates._copyNodeSectionMutation._geneProbability = move ? 0 : 1;
+        rates._moveNodeSectionMutation._geneProbability = move ? 1 : 0;
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        auto original = input._genomes.at(0);
+        MetalPhysics physics(allocationSettings());
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        EXPECT_EQ(original, output._genomes.at(0));
+        auto const& genome = output._genomes.at(1);
+        ASSERT_EQ(2, genome._genes.size());
+        size_t count = 0;
+        std::array<size_t, 5> seen{};
+        for (auto const& gene : genome._genes)
+        {
+            EXPECT_FALSE(gene._nodes.empty());
+            count += gene._nodes.size();
+            for (auto const& node : gene._nodes)
+            {
+                if (node._referenceAngle >= 10)
+                {
+                    auto index = size_t(node._referenceAngle - 10);
+                    ASSERT_LT(index, originals.size());
+                    EXPECT_EQ(originals.at(index), node);
+                    ++seen.at(index);
+                }
+            }
+        }
+        for (auto occurrences : seen)
+        {
+            if (move)
+            {
+                EXPECT_EQ(1, occurrences);
+            }
+            else
+            {
+                EXPECT_GE(occurrences, 1);
+            }
+        }
+        if (move)
+        {
+            EXPECT_EQ(6, count);
+            EXPECT_GT(physics.getCreatureStates().at(0).accumulatedMutations, 0);
+            EXPECT_LT(physics.getCreatureStates().at(0).accumulatedMutations, 1);
+        }
+        else
+        {
+            EXPECT_GT(count, 6);
+            EXPECT_LE(count, 12);
+            EXPECT_NEAR(float(count - 6) / count, physics.getCreatureStates().at(0).accumulatedMutations, 1e-6);
+        }
+        auto entries = physics.getGenomeEntries();
+        auto state = physics.getGenomeStates().at(1);
+        auto templates = physics.getGenomeNodes();
+        std::vector<UInt> starts;
+        for (UInt i = 0; i < state.nodeCount; ++i)
+        {
+            auto const& node = templates.at(state.nodeStart + i);
+            if (node.signal.type == SIGNAL_MEMORY_CELL)
+            {
+                EXPECT_LE(std::uint64_t(node.signal.entryStart) + MEMORY_ENTRY_LIMIT, entries.size());
+                starts.push_back(node.signal.entryStart);
+            }
+        }
+        std::ranges::sort(starts);
+        EXPECT_EQ(starts.end(), std::unique(starts.begin(), starts.end()));
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+}
+
+TEST(MetalConstructorBirthTests, sectionMutationsPreserveOrderOrConserveNodesInASingleGene)
+{
+    std::vector<NodeDesc> originals;
+    for (int i = 0; i < 5; ++i)
+    {
+        originals.push_back(NodeDesc().referenceAngle(10 + i).color(i));
+    }
+    for (bool move : {false, true})
+    {
+        auto input = rootScene(originals);
+        input._genomes.at(0)._genes.resize(1);
+        auto& rates = input._genomes.at(0)._mutationRates;
+        rates._copyNodeSectionMutation._geneProbability = move ? 0 : 1;
+        rates._moveNodeSectionMutation._geneProbability = move ? 1 : 0;
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        MetalPhysics physics(allocationSettings());
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        auto const& actual = output._genomes.at(1)._genes.at(0)._nodes;
+        for (auto const& node : actual)
+        {
+            EXPECT_NE(originals.end(), std::ranges::find(originals, node));
+        }
+        if (move)
+        {
+            EXPECT_EQ(5, actual.size());
+            for (auto const& node : originals)
+            {
+                EXPECT_EQ(1, std::ranges::count(actual, node));
+            }
+        }
+        else
+        {
+            ASSERT_GT(actual.size(), 5);
+            EXPECT_LE(actual.size(), 10);
+            auto next = actual.begin();
+            for (auto const& node : originals)
+            {
+                next = std::find(next, actual.end(), node);
+                ASSERT_NE(actual.end(), next);
+                ++next;
+            }
+            EXPECT_NEAR(float(actual.size() - 5) / actual.size(), physics.getCreatureStates().at(0).accumulatedMutations, 1e-6);
+        }
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+}
+
+TEST(MetalConstructorBirthTests, sectionMutationsRejectIncomingSectionsAtTheCapWithoutLosingSourceNodes)
+{
+    for (UInt count : {UInt(GENOME_MAX_MUTATED_NODES), GENOME_MAX_MUTATED_NODES + 1u})
+    {
+        auto input = rootScene(std::vector<NodeDesc>(count, NodeDesc().referenceAngle(45)));
+        input._genomes.at(0)._genes.resize(1);
+        auto original = input._genomes.at(0)._genes.at(0);
+        input._genomes.at(0)._mutationRates._copyNodeSectionMutation._geneProbability = 1;
+        input._genomes.at(0)._mutationRates._moveNodeSectionMutation._geneProbability = 1;
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        MetalPhysics physics(allocationSettings());
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        EXPECT_EQ(original, output._genomes.at(1)._genes.at(0));
+        EXPECT_FLOAT_EQ(0, physics.getCreatureStates().at(0).accumulatedMutations);
+    }
+}
+
+TEST(MetalConstructorBirthTests, sectionMutationsRestoreExposedVoidsToDefaultNonVoidTypes)
+{
+    size_t repaired = 0;
+    for (UInt seed = 0; seed < 24; ++seed)
+    {
+        auto input = rootScene(
+            {NodeDesc().referenceAngle(10),
+             NodeDesc().referenceAngle(20).cellType(VoidGenomeDesc()),
+             NodeDesc().referenceAngle(30).cellType(VoidGenomeDesc()),
+             NodeDesc().referenceAngle(40)});
+        input._genomes.at(0)._genes.resize(1);
+        input._genomes.at(0)._mutationRates._copyNodeSectionMutation._geneProbability = 1;
+        input._genomes.at(0)._mutationRates._moveNodeSectionMutation._geneProbability = 1;
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        auto config = allocationSettings();
+        config.randomSeed = seed;
+        MetalPhysics physics(config);
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        auto const& nodes = output._genomes.at(1)._genes.at(0)._nodes;
+        ASSERT_FALSE(nodes.empty());
+        // Graph cleanup may void a disconnected prefix of the retained root.
+        EXPECT_NE(CellType_Void, nodes.back().getCellType());
+        for (auto const& node : nodes)
+        {
+            if ((node._referenceAngle == 20 || node._referenceAngle == 30) && node.getCellType() != CellType_Void)
+            {
+                ++repaired;
+                EXPECT_EQ(defaultGenomeCellType(UInt(node.getCellType())), node._cellType);
+            }
+        }
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
+    EXPECT_GT(repaired, 0);
+}
+
+TEST(MetalConstructorBirthTests, sectionMutationsAllocateForPriorGrowthAndUseTheFinalStructuralCount)
+{
+    auto input = rootScene(std::vector<NodeDesc>(3, NodeDesc().referenceAngle(45)));
+    input._genomes.at(0)._genes.resize(1);
+    auto& rates = input._genomes.at(0)._mutationRates;
+    rates._extendGeneMutation._geneProbability = 1;
+    rates._addNodeMutation._nodeProbability = 1;
+    rates._copyNodeSectionMutation._geneProbability = 1;
+    rates._moveNodeSectionMutation._geneProbability = 1;
+    input._creatures.at(0)._mutationState = MutationState_NotMutated;
+    MetalPhysics physics(allocationSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    auto const& nodes = output._genomes.at(1)._genes.at(0)._nodes;
+    EXPECT_GT(nodes.size(), 9);
+    EXPECT_LE(nodes.size(), 18);
+    EXPECT_GE(std::ranges::count(nodes, 45.0f, &NodeDesc::_referenceAngle), 3);
+    EXPECT_GT(physics.getCreatureStates().at(0).accumulatedMutations, float(nodes.size() - 3) / nodes.size());
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, sectionScratchIsReusedSafelyAcrossSimultaneousParents)
+{
+    ContentDesc input;
+    for (int i = 0; i < 8; ++i)
+    {
+        auto node = NodeDesc().color(i).referenceAngle(10 + i).cellType(
+            MemoryGenomeDesc().mode(SignalStorageGenomeDesc()).signalEntries({SignalEntryGenomeDesc().channels({float(i) / 8, -0.5f, 0, 0, 0, 0, 0, 0})}));
+        auto genome = GenomeDesc().id(1000 + i).genes({GeneDesc().nodes(std::vector<NodeDesc>(3 + i, node))});
+        auto& rates = genome._mutationRates;
+        rates._extendGeneMutation._geneProbability = 1;
+        rates._addNodeMutation._nodeProbability = 1;
+        rates._copyNodeSectionMutation._geneProbability = 1;
+        rates._moveNodeSectionMutation._geneProbability = 1;
+        auto position = RealVector2D{16 + float(i % 4) * 25, 16 + float(i / 4) * 40};
+        auto host =
+            ObjectDesc().id(2 * i + 1).pos(position).stiffness(0).type(CellDesc()
+                                                                           .usableEnergy(1000)
+                                                                           .constructor(ConstructorDesc().geneIndex(0).autoTriggerInterval(std::nullopt))
+                                                                           .neuralActivity({1, 0, 0, 0, 0, 0, 0, 0}));
+        auto anchor = ObjectDesc().id(2 * i + 2).pos({position.x - 1, position.y}).stiffness(0).type(CellDesc());
+        input.addCreature({host, anchor}, CreatureDesc().id(2000 + i).mutationState(MutationState_NotMutated), genome);
+        input.addConnection(2 * i + 1, 2 * i + 2);
+    }
+    MetalPhysics physics(allocationSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto output = readback(input, physics);
+    ASSERT_EQ(16, output._genomes.size());
+    for (int i = 0; i < 8; ++i)
+    {
+        auto creature = std::ranges::find(output._creatures, uint64_t(2000 + i), &CreatureDesc::_id);
+        ASSERT_NE(output._creatures.end(), creature);
+        auto genome = std::ranges::find(output._genomes, creature->_genomeId, &GenomeDesc::_id);
+        ASSERT_NE(output._genomes.end(), genome);
+        ASSERT_EQ(1, genome->_genes.size());
+        auto const& nodes = genome->_genes.at(0)._nodes;
+        EXPECT_GT(nodes.size(), 2 * (3 + i) + 3);
+        EXPECT_LE(nodes.size(), 4 * (3 + i) + 6);
+        EXPECT_GE(std::ranges::count(nodes, float(10 + i), &NodeDesc::_referenceAngle), 3 + i);
+        for (auto const& node : nodes)
+        {
+            EXPECT_EQ(i, node._color);
+            if (node._referenceAngle == 10 + i)
+            {
+                ASSERT_EQ(CellType_Memory, node.getCellType());
+                auto const& memory = std::get<MemoryGenomeDesc>(node._cellType);
+                ASSERT_EQ(1, memory._signalEntries.size());
+                EXPECT_FLOAT_EQ(float(i) / 8, memory._signalEntries.at(0)._channels.at(0));
+            }
+        }
+    }
+    EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+}
+
+TEST(MetalConstructorBirthTests, sectionMutationsCaptureAllSourcesBeforeRebuildingTargets)
+{
+    for (UInt variant = 0; variant < 3; ++variant)
+    {
+        auto input = rootScene({NodeDesc()});
+        auto& genome = input._genomes.at(0);
+        genome._genes.clear();
+        std::vector<NodeDesc> originals;
+        for (int i = 0; i < 64; ++i)
+        {
+            auto node = NodeDesc().referenceAngle(10 + i).color(i % 10).cellType(
+                MemoryGenomeDesc()
+                    .mode(SignalStorageGenomeDesc())
+                    .signalEntries({SignalEntryGenomeDesc().channels({float(i) / 128, -0.5f, 0, 0, 0, 0, 0, 0})}));
+            originals.push_back(node);
+            if (i < 63)
+            {
+                node._constructor = ConstructorGenomeDesc().geneIndex(i + 1);
+            }
+            genome._genes.push_back(GeneDesc().nodes(std::vector<NodeDesc>(3, node)));
+        }
+        genome._mutationRates._copyNodeSectionMutation._geneProbability = variant != 1 ? 1 : 0;
+        genome._mutationRates._moveNodeSectionMutation._geneProbability = variant != 0 ? 1 : 0;
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        MetalPhysics physics(allocationSettings());
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        physics.step();
+        auto output = readback(input, physics);
+        auto const& actual = output._genomes.at(1);
+        ASSERT_EQ(64, actual._genes.size());
+        std::array<size_t, 64> counts{};
+        size_t total = 0;
+        for (auto const& gene : actual._genes)
+        {
+            EXPECT_FALSE(gene._nodes.empty());
+            total += gene._nodes.size();
+            for (auto node : gene._nodes)
+            {
+                auto index = size_t(node._referenceAngle - 10);
+                ASSERT_LT(index, originals.size());
+                ++counts.at(index);
+                node._constructor.reset();
+                EXPECT_EQ(originals.at(index), node);
+            }
+        }
+        for (auto count : counts)
+        {
+            EXPECT_GE(count, 3);
+            EXPECT_LE(count, variant == 1 ? 3 : 6);
+        }
+        if (variant == 1)
+        {
+            EXPECT_EQ(192, total);
+        }
+        else
+        {
+            EXPECT_GE(total, 256);
+            EXPECT_LE(total, 384);
+        }
+        if (variant == 0)
+        {
+            EXPECT_NEAR(float(total - 192) / total, physics.getCreatureStates().at(0).accumulatedMutations, 1e-6);
+        }
+        EXPECT_NO_THROW(MetalSceneConverter::toBuffers(output));
+    }
 }
 
 TEST(MetalConstructorBirthTests, invalidGenomeMetadataRejectsUploadWithoutChangingTheScene)

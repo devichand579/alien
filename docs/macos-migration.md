@@ -4467,6 +4467,45 @@ Eight structural operators and active meta-mutations remain explicitly gated.
 Full original-scene duration validation and sustained GUI responsiveness remain
 open requirements.
 
+## Copying and moving node sections
+
+Metal now implements copy-node-section and move-node-section mutations after
+node growth and removal, in CUDA order. Each source chooses one contiguous
+section and a target insertion slot from the pre-phase genome. Sections are
+accepted against the target's original size and the 2,000-node mutation limit.
+A rejected move keeps its source nodes; accepted moves retain at least one
+source node and conserve the total number of nodes before graph cleanup.
+
+The GPU snapshots source nodes and constructor records before rebuilding any
+target. Incoming sections are linked by insertion slot, avoiding an all-gene
+scan for every emitted node. Scratch storage is reused between phases and
+parent creatures and is bounded by the largest selected genome's permitted
+size. Allocation respects aggregate gene limits and bounds memory-cell entry
+storage by the maximum possible node count. A memory node copied several times
+gets distinct packed entry storage for each copy. Shapes, indices, constructor
+length caches, and newly exposed void boundaries are refreshed after each
+phase. Subsequent graph cleanup may still void a disconnected root prefix.
+
+Readback accepts redistribution between retained genes while checking total
+and per-gene size bounds, grouped indices, complete constructor records, and
+payload validity. Structural mutation totals are normalized before graph
+cleanup, after both section operators.
+
+Seven new GPU regression cases cover payload preservation, independent memory
+copies, node ordering and conservation, cap rejection, exposed voids, combined
+growth, simultaneous parents, and conflicting source/target genes. The native
+app build, all 46 Metal/rendering groups, and all 113 constructor-birth cases
+passed. The two original CUDA section-mutation suites passed all six tests on
+the authorized NVIDIA GPU. All seven new Metal cases also passed with API and
+shader validation enabled, peaking at 664 MiB process footprint with normal
+memory pressure and no additional swap. Reports are under
+`build-agent-tools/local-stability/mutation-support/`.
+
+Six structural operators remain gated: roll out gene, compact gene, add gene,
+duplicate gene, delete gene, and swap gene. Active meta-mutations remain gated.
+Original-scene minute-long runs and sustained GUI responsiveness are still
+unverified.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
