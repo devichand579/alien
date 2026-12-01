@@ -1,6 +1,7 @@
 #include <Engine/Interface/SimulationWorker.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -30,6 +31,9 @@ namespace AlienMetal
 {
     namespace
     {
+        auto constexpr MAX_HOST_REFRESH_STEPS = UInt(4);
+        auto constexpr HOST_REFRESH_BUDGET = std::chrono::milliseconds(40);
+
         [[noreturn]] void unsupported(char const* operation)
         {
             throw std::runtime_error(std::string("The Metal backend does not yet implement ") + operation);
@@ -406,14 +410,22 @@ namespace AlienMetal
             _statistics = MetalStatisticsCollector::collect(_description, eventTotals());
         }
 
-        void step()
+        UInt step(UInt maxSteps = 1, bool allowPause = false)
         {
             if (_physics->getTimestep() == std::numeric_limits<uint64_t>::max())
             {
                 throw std::overflow_error("The Metal simulation timestep is exhausted");
             }
-            auto start = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            _physics->step();
+            auto start = std::chrono::steady_clock::now();
+            auto remaining = std::numeric_limits<uint64_t>::max() - _physics->getTimestep();
+            auto historyBoundary = 10 - _physics->getTimestep() % 10;
+            auto limit = std::min({uint64_t(maxSteps), uint64_t(MAX_HOST_REFRESH_STEPS), remaining, historyBoundary});
+            UInt steps = 0;
+            do
+            {
+                _physics->step();
+                ++steps;
+            } while (steps < limit && (!allowPause || !_pauseRequested.load()) && std::chrono::steady_clock::now() - start < HOST_REFRESH_BUDGET);
             auto physicsComplete = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             refreshScene();
             if (_physics->getTimestep() % 10 == 0)
@@ -424,10 +436,11 @@ namespace AlienMetal
             if (_profileSteps)
             {
                 auto complete = std::chrono::steady_clock::now();
-                std::clog << "metal_worker_profile timestep=" << _physics->getTimestep()
+                std::clog << "metal_worker_profile timestep=" << _physics->getTimestep() << " steps=" << steps
                           << " total_ms=" << std::chrono::duration<double, std::milli>(complete - start).count()
                           << " readback_ms=" << std::chrono::duration<double, std::milli>(complete - physicsComplete).count() << '\n';
             }
+            return steps;
         }
 
         mutable std::mutex _readMutex;
@@ -456,6 +469,7 @@ namespace AlienMetal
         std::exception_ptr _exception;
         bool _shutdown = false;
         bool _running = false;
+        std::atomic<bool> _pauseRequested = false;
         bool _syncRendering = false;
         int _tpsRestriction = 0;
         int _renderRatio = 1;
@@ -496,6 +510,7 @@ namespace AlienMetal
         _statistics = {};
         _historyService.setStatisticsHistory(_history, {}, timestep);
         _shutdown = false;
+        _pauseRequested.store(false);
         _running = false;
         _exception = {};
         resetTpsMeasurement();
@@ -580,18 +595,18 @@ namespace AlienMetal
             uint64_t steps = 0;
             try
             {
-                for (int i = 0; i < ratio && _running && _syncRendering && !_shutdown; ++i)
+                while (steps < uint64_t(ratio) && _running && _syncRendering && !_shutdown && !_pauseRequested.load())
                 {
                     auto stepStart = std::chrono::steady_clock::now();
-                    step();
-                    ++steps;
+                    auto limit = _tpsRestriction > 0 ? UInt(1) : UInt(std::min<uint64_t>(MAX_HOST_REFRESH_STEPS, ratio - steps));
+                    steps += step(limit, true);
                     if (_tpsRestriction > 0)
                     {
                         auto restriction = _tpsRestriction;
                         _condition.wait_until(
                             lock,
                             stepStart + std::chrono::duration<double>(1.0 / restriction),
-                            [&] { return _shutdown || !_running || !_syncRendering || _tpsRestriction != restriction; });
+                            [&] { return _shutdown || !_running || !_syncRendering || _pauseRequested.load() || _tpsRestriction != restriction; });
                     }
                 }
             }
@@ -782,9 +797,10 @@ namespace AlienMetal
         }
         try
         {
-            for (uint64_t i = 0; i < timesteps; ++i)
+            auto remaining = timesteps;
+            while (remaining > 0)
             {
-                step();
+                remaining -= step(UInt(std::min<uint64_t>(remaining, MAX_HOST_REFRESH_STEPS)));
             }
         }
         catch (...)
@@ -814,6 +830,8 @@ namespace AlienMetal
 
     void MetalSimulationWorker::beginShutdown()
     {
+        _pauseRequested.store(true);
+        _condition.notify_all();
         std::lock_guard lock(_mutex);
         _shutdown = true;
         _running = false;
@@ -1010,16 +1028,17 @@ namespace AlienMetal
         std::unique_lock lock(_mutex);
         while (!_shutdown)
         {
-            _condition.wait(lock, [&] { return _shutdown || (_running && !_syncRendering); });
+            _condition.wait(lock, [&] { return _shutdown || (_running && !_syncRendering && !_pauseRequested.load()); });
             if (_shutdown)
             {
                 break;
             }
             auto start = std::chrono::steady_clock::now();
+            UInt steps = 0;
             try
             {
                 requireSimulation();
-                step();
+                steps = step(_tpsRestriction > 0 ? 1 : MAX_HOST_REFRESH_STEPS, true);
             }
             catch (...)
             {
@@ -1029,13 +1048,14 @@ namespace AlienMetal
                 publishReadState();
                 continue;
             }
-            measureTps(1);
+            measureTps(steps);
             publishReadState();
             if (_tpsRestriction > 0)
             {
                 auto restriction = _tpsRestriction;
                 auto next = start + std::chrono::duration<double>(1.0 / restriction);
-                _condition.wait_until(lock, next, [&] { return _shutdown || !_running || _syncRendering || _tpsRestriction != restriction; });
+                _condition.wait_until(
+                    lock, next, [&] { return _shutdown || !_running || _syncRendering || _pauseRequested.load() || _tpsRestriction != restriction; });
             }
             else
             {
@@ -1059,6 +1079,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        _pauseRequested.store(false);
         _running = true;
         resetTpsMeasurement();
         publishReadState();
@@ -1067,6 +1088,8 @@ namespace AlienMetal
 
     void MetalSimulationWorker::pauseSimulation()
     {
+        _pauseRequested.store(true);
+        _condition.notify_all();
         std::lock_guard lock(_mutex);
         _running = false;
         resetTpsMeasurement();

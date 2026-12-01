@@ -4,6 +4,15 @@ The goal is a native Apple Silicon version of the complete ALIEN application,
 including its artificial-life engine, scene persistence, CLI, GUI, and rendering.
 The CUDA and HIP implementations must remain supported.
 
+The local performance target is a representative artificial-life simulation with
+at least two million objects running continuously on the GPU for fifteen minutes
+on the M5 Pro MacBook with 24 GiB unified memory. Loading and saving time do not
+count toward that duration. Counts and duration must increase gradually while
+monitoring memory pressure, swap growth, footprint, throughput, and pause/resume
+and GUI responsiveness. Active scene behavior must remain enabled; physics-only
+particle probes do not satisfy this target. Current large-scene checkpoints below
+are intermediate evidence, not completion of this target.
+
 ## Current implementation
 
 The implementation provides a Metal physics engine, a GPU-independent build of
@@ -4725,6 +4734,63 @@ Logs, checkpoints, resource samples, settings audit, and
 `post-mutations-summary.json` are under
 `build-agent-tools/local-stability/larger-scenes/`. The executable was built
 from `4f04fd28fcb064a7e4d6a274290af1d88e55a402`.
+
+## Bounded refreshes and compact readback indexing
+
+The Metal worker now advances up to four GPU steps before rebuilding the host
+scene. A batch ends at the requested timestep, the next ten-step history
+boundary, or after at least 40 ms of physics work. Individual GPU steps remain
+indivisible and can exceed that budget. Speed-limited execution retains one-step
+scheduling, and TPS accounting uses the actual completed step count.
+
+Pause and shutdown signal an atomic request before acquiring the worker mutex.
+Background and synchronized-render execution check it between GPU steps, and
+the background wait releases the mutex while a pause is pending. Explicit
+fixed-step calls still finish their requested count. Object-ID indexing and
+duplicate readback-ID checks now use contiguous Boost flat hash containers;
+the existing ID, range, type, and payload validation remains enabled.
+
+Three sequential paired GPU runs used the same original 410,350-object scene,
+with a frozen executable from before these changes. Loading and saving are
+excluded from the simulation times:
+
+| Measurement | Previous worker | Updated worker/readback |
+| --- | ---: | ---: |
+| 32-step times | 9,247 / 9,267 / 9,224 ms | 5,501 / 5,504 / 5,513 ms |
+| Median simulation time | 9,247 ms | 5,504 ms |
+| Throughput from median time | 3.46 TPS | 5.81 TPS |
+| Host refreshes per 32 steps | 32 | 19 |
+| Peak process footprint range | 4,108.94-4,129.83 MiB | 4,170.47-4,172.05 MiB |
+
+This is 40.5% less simulation time and 1.68 times the throughput in these short
+runs. Peak process memory was slightly higher; pressure remained normal and
+swap did not grow. A six-trial background-worker pause probe measured median
+195.31 ms and maximum 545.71 ms before the changes, versus median 190.97 ms and
+maximum 343.43 ms afterward. That small sample does not establish general GUI
+latency or smooth million-object rendering.
+
+A separate fidelity check fed exactly the same 128-step GPU trajectory into the
+previous converter after every step and the updated converter every four steps.
+After sorting only energy IDs, all 333,851,895 encoded content bytes matched,
+including evolved genomes beyond the former step-94 mutation failure. The check
+peaked at 4,993.21 MiB, with normal pressure and no additional swap. Independent
+GPU runs were not byte-identical: even two baseline repeats differed in the
+last decimal places of the external-energy pool. No independent-run bitwise
+equivalence is claimed from the paired timing runs.
+
+All 24 worker cases pass, including births/deaths and complete statistics-history
+comparison, timestep-limit handling, fixed synchronized ratios, repeated
+pause/resume/manual stepping, and interruption of a 10,000-step synchronized
+frame. The final full native app/CLI build and all 46 Metal/rendering CTest groups
+passed, including a fresh 572-scene capture and reference comparison. Peak
+process-group footprint during that suite was 6,402.08 MiB, with normal pressure
+and unchanged swap. All 24 worker cases also passed with Metal API and shader
+validation on the final binaries, peaking at 806.08 MiB with normal pressure and
+unchanged swap. Reports and private probes use the `dec2-`, `flat-`, and `pause-` prefixes under
+`build-agent-tools/local-stability/refresh-batching/`.
+
+The two-million-object, fifteen-minute target remains open. These 410,350-object
+checks verify an intermediate optimization, not completion of that target.
 
 ## Legacy cloud snapshots and large-scene validation
 

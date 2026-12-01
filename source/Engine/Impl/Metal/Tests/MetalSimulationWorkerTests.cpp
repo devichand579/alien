@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -7,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <Engine/Interface/GeometryBuffers.h>
+#include <Engine/Interface/StatisticsHistoryService.h>
 #include <Engine/Impl/SimulationFacadeImpl.h>
 #include <Engine/Impl/Metal/MetalPhysicsSettingsConverter.h>
 #include <Engine/Impl/Metal/MetalRandom.h>
@@ -200,6 +203,191 @@ TEST(MetalSimulationWorkerTests, loadsStepsAndExportsThroughProductionFacade)
     facade.newSimulation(0, {128, 128}, parameters());
     EXPECT_EQ(0, facade.getCurrentTimestep());
     EXPECT_TRUE(facade.getSimulationData().isEmpty());
+}
+
+TEST(MetalSimulationWorkerTests, batchedRefreshPreservesBirthsDeathsAndHistoryBoundaries)
+{
+    using namespace AlienMetal;
+    auto config = parameters();
+    config.freeCellMaxAge.value = ColorVector<int>::uniform(3);
+    auto input = scene();
+    auto& constructor = input._objects.at(3).getCellRef();
+    constructor._usableEnergy = 1000;
+    constructor._constructor = ConstructorDesc().geneIndex(0).autoTriggerInterval(6);
+    input._objects.push_back(ObjectDesc().id(20).pos({69, 70}).type(CellDesc().creatureId(input._creatures.at(0)._id)));
+    input._creatures.at(0)._numCells = 2;
+    input.addConnection(4, 20);
+    auto settings = MetalPhysicsSettingsConverter::convert({128, 128}, config, 7);
+    settings.enableGenomeMutation = true;
+    settings.collectStatistics = true;
+    MetalPhysics physics(settings);
+    upload(physics, input);
+    auto expected = MetalSceneConverter::updateOwnedScene(input, physics.getSceneView(), physics.getEnergyIds(), true);
+    StatisticsHistory history;
+    StatisticsHistoryService historyService;
+    historyService.setStatisticsHistory(history, {}, 7);
+    for (int i = 0; i < 35; ++i)
+    {
+        physics.step();
+        expected = MetalSceneConverter::updateOwnedScene(std::move(expected), physics.getSceneView(), physics.getEnergyIds(), true);
+        if (physics.getTimestep() % 10 == 0)
+        {
+            historyService.addDataPoint(history, MetalStatisticsCollector::collect(expected, physics.getLineageEventTotals()), physics.getTimestep());
+        }
+    }
+    historyService.addDataPoint(history, MetalStatisticsCollector::collect(expected, physics.getLineageEventTotals()), physics.getTimestep());
+    ASSERT_EQ(0, std::ranges::count(expected._objects, uint64_t(3), &ObjectDesc::_id));
+    ASSERT_GT(expected._creatures.size(), input._creatures.size());
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(7, {128, 128}, config);
+    facade.setSimulationData(input);
+    facade.calcTimesteps(35);
+    EXPECT_EQ(42, facade.getCurrentTimestep());
+    EXPECT_EQ(expected, facade.getSimulationData());
+    auto expectedHistory = history.getCopiedData();
+    auto actualHistory = facade.getStatisticsHistory().getCopiedData();
+    auto values = [](auto const& data)
+    {
+        return std::array<double, 11>{
+            data.numCreatures,
+            data.numGenomes,
+            data.sumCreatureCells,
+            data.sumCreatureGenerations,
+            data.sumGenomeNodes,
+            data.sumMutationRates,
+            data.sumCreatureEnergy,
+            data.numCreatedCreatures,
+            data.totalMutations,
+            data.totalAttackedEnergy,
+            data.totalMuscleActivity};
+    };
+    auto compareSamples = [&](auto const& expectedSamples, auto const& actualSamples)
+    {
+        ASSERT_EQ(expectedSamples.size(), actualSamples.size());
+        for (size_t i = 0; i < expectedSamples.size(); ++i)
+        {
+            auto const& expectedSample = expectedSamples.at(i);
+            auto const& actualSample = actualSamples.at(i);
+            EXPECT_DOUBLE_EQ(expectedSample.timestep, actualSample.timestep);
+            if constexpr (requires { expectedSample.data.numCreatures; })
+            {
+                EXPECT_EQ(values(expectedSample.data), values(actualSample.data));
+                EXPECT_EQ(expectedSample.data.colorBitset, actualSample.data.colorBitset);
+                EXPECT_EQ(expectedSample.data.representativeCellId, actualSample.data.representativeCellId);
+            }
+            else
+            {
+                ASSERT_EQ(expectedSample.data.size(), actualSample.data.size());
+                for (auto const& [color, data] : expectedSample.data)
+                {
+                    ASSERT_TRUE(actualSample.data.contains(color));
+                    EXPECT_EQ(values(data), values(actualSample.data.at(color)));
+                }
+            }
+        }
+    };
+    compareSamples(expectedHistory.colors, actualHistory.colors);
+    ASSERT_EQ(expectedHistory.lineages.size(), actualHistory.lineages.size());
+    for (auto const& [lineage, samples] : expectedHistory.lineages)
+    {
+        ASSERT_TRUE(actualHistory.lineages.contains(lineage));
+        compareSamples(samples, actualHistory.lineages.at(lineage));
+    }
+}
+
+TEST(MetalSimulationWorkerTests, batchedRefreshStopsAtTheTimestepLimit)
+{
+    _SimulationFacadeImpl facade;
+    auto last = std::numeric_limits<uint64_t>::max();
+    facade.newSimulation(last - 2, {64, 64}, parameters());
+    facade.calcTimesteps(2);
+    EXPECT_EQ(last, facade.getCurrentTimestep());
+    EXPECT_THROW(facade.calcTimesteps(1), std::overflow_error);
+    EXPECT_EQ(last, facade.getCurrentTimestep());
+}
+
+TEST(MetalSimulationWorkerTests, synchronizedBatchesRespectTheRequestedFrameRatio)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(7, {64, 64}, parameters());
+    facade.setSimulationData(scene());
+    facade.setSyncSimulationWithRendering(true);
+    facade.setSyncSimulationWithRenderingRatio(13);
+    facade.runSimulation();
+    facade.tryCopyBuffersFromCudaToRenderer(_HostGeometryBuffers::create(), GeometryRequest{.visibleWorldRect = {{0, 0}, {64, 64}}});
+    facade.pauseSimulation();
+    EXPECT_EQ(20, facade.getCurrentTimestep());
+}
+
+TEST(MetalSimulationWorkerTests, repeatedPausesReleaseTheWorkerAndAllowExactManualStepsAndRestart)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    facade.setSimulationData(scene());
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        facade.setTpsRestriction(attempt % 2 == 0 ? 0 : 5);
+        auto before = facade.getCurrentTimestep();
+        facade.runSimulation();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (facade.getCurrentTimestep() == before && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_GT(facade.getCurrentTimestep(), before);
+        auto pause = std::async(std::launch::async, [&] { facade.pauseSimulation(); });
+        EXPECT_EQ(std::future_status::ready, pause.wait_for(std::chrono::seconds(2)));
+        pause.get();
+        EXPECT_FALSE(facade.isSimulationRunning());
+        auto stoppedAt = facade.getCurrentTimestep();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EXPECT_EQ(stoppedAt, facade.getCurrentTimestep());
+        facade.calcTimesteps(17);
+        EXPECT_EQ(stoppedAt + 17, facade.getCurrentTimestep());
+        EXPECT_FALSE(facade.isSimulationRunning());
+    }
+    facade.closeSimulation();
+    facade.newSimulation(0, {128, 128}, parameters());
+    facade.setSimulationData(scene());
+    facade.setTpsRestriction(0);
+    facade.runSimulation();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (facade.getCurrentTimestep() == 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    facade.pauseSimulation();
+    EXPECT_GT(facade.getCurrentTimestep(), 0);
+    EXPECT_FALSE(facade.isSimulationRunning());
+}
+
+TEST(MetalSimulationWorkerTests, pauseInterruptsASynchronizedFrameBeforeItsRequestedRatioCompletes)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    facade.setSimulationData(scene());
+    facade.setSyncSimulationWithRendering(true);
+    facade.setSyncSimulationWithRenderingRatio(10000);
+    facade.runSimulation();
+    auto frame = std::async(
+        std::launch::async,
+        [&] { facade.tryCopyBuffersFromCudaToRenderer(_HostGeometryBuffers::create(), GeometryRequest{.visibleWorldRect = {{0, 0}, {128, 128}}}); });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (facade.getCurrentTimestep() == 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_GT(facade.getCurrentTimestep(), 0);
+    auto pause = std::async(std::launch::async, [&] { facade.pauseSimulation(); });
+    EXPECT_EQ(std::future_status::ready, pause.wait_for(std::chrono::seconds(2)));
+    pause.get();
+    EXPECT_EQ(std::future_status::ready, frame.wait_for(std::chrono::seconds(2)));
+    frame.get();
+    EXPECT_LT(facade.getCurrentTimestep(), 10000);
+    EXPECT_FALSE(facade.isSimulationRunning());
+    auto stoppedAt = facade.getCurrentTimestep();
+    facade.calcTimesteps(13);
+    EXPECT_EQ(stoppedAt + 13, facade.getCurrentTimestep());
 }
 
 TEST(MetalSimulationWorkerTests, invalidReplacementPreservesCurrentSimulation)

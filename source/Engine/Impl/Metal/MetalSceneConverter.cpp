@@ -18,6 +18,9 @@
 #include <unordered_set>
 #include <utility>
 
+#include <boost/unordered/unordered_flat_map.hpp>
+#include <boost/unordered/unordered_flat_set.hpp>
+
 namespace AlienMetal
 {
     static_assert(ObjectType_Solid == UInt(SOLID_PARTICLE) && ObjectType_Fluid == UInt(FLUID_PARTICLE));
@@ -67,13 +70,13 @@ namespace AlienMetal
 
     namespace
     {
-        std::unordered_map<std::uint64_t, UInt> indexObjects(ContentDesc const& description)
+        boost::unordered_flat_map<std::uint64_t, UInt> indexObjects(ContentDesc const& description)
         {
             if (description._objects.size() >= INVALID_INDEX)
             {
                 throw std::length_error("Too many ALIEN objects for Metal indices");
             }
-            std::unordered_map<std::uint64_t, UInt> result;
+            boost::unordered_flat_map<std::uint64_t, UInt> result;
             result.reserve(description._objects.size());
             for (std::size_t i = 0; i < description._objects.size(); ++i)
             {
@@ -90,7 +93,7 @@ namespace AlienMetal
             std::span<EnergyParticle const> energies,
             std::span<std::uint64_t const> energyIds,
             bool allowNewParticles,
-            std::unordered_map<std::uint64_t, UInt> const& objectIndices);
+            boost::unordered_flat_map<std::uint64_t, UInt> const& objectIndices);
 
         std::vector<UInt> destinationIndices(ContentDesc const& description, std::span<Particle const> particles, std::span<std::uint64_t const> objectIds)
         {
@@ -575,7 +578,7 @@ namespace AlienMetal
                 throw std::invalid_argument("Duplicate ALIEN genome metadata during Metal readback");
             }
         }
-        std::unordered_set<std::uint64_t> readbackIds;
+        boost::unordered_flat_set<std::uint64_t> readbackIds;
         readbackIds.reserve(particles.size());
         std::unordered_set<std::uint64_t> originalEnergyIds;
         originalEnergyIds.reserve(updated._energies.size());
@@ -1073,7 +1076,7 @@ namespace AlienMetal
             std::span<EnergyParticle const> energies,
             std::span<std::uint64_t const> energyIds,
             bool allowNewParticles,
-            std::unordered_map<std::uint64_t, UInt> const& objectIndices)
+            boost::unordered_flat_map<std::uint64_t, UInt> const& objectIndices)
         {
             if ((!allowNewParticles && energies.size() > description._energies.size()) || energies.size() != energyIds.size())
             {
@@ -1088,7 +1091,7 @@ namespace AlienMetal
                 }
             }
             std::vector<std::size_t> destinations;
-            std::unordered_set<std::uint64_t> readbackIds;
+            boost::unordered_flat_set<std::uint64_t> readbackIds;
             for (std::size_t i = 0; i < energies.size(); ++i)
             {
                 auto found = indices.find(energyIds[i]);
