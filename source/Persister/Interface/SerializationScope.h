@@ -24,6 +24,7 @@
 
 #include <Data/NeuralNetWeight.h>
 
+#include "SerializationBuffer.h"
 #include "SerializedTypeIds.h"
 
 #define SPLIT_SERIALIZATION(Classname) \
@@ -238,20 +239,22 @@ namespace cereal
         {
             if (_task == SerializationTask::Save) {
                 // Defer the save operation
-                addDeferredDescOp(key.id, [this, &value]() {
-                    // Serialize to buffer
-                    std::ostringstream ss(std::ios::binary);
+                addDeferredDescOp(
+                    key.id,
+                    [this, &value]()
                     {
-                        cereal::PortableBinaryOutputArchive bufferAr(ss);
-                        bufferAr(value);
-                    }
-                    auto serializedData = std::move(ss).str();
-                    uint64_t dataSize = serializedData.size();
+                        SerializationBuffer buffer;
+                        std::ostream stream(&buffer);
+                        {
+                            cereal::PortableBinaryOutputArchive bufferAr(stream);
+                            bufferAr(value);
+                        }
+                        uint64_t dataSize = buffer.getSize();
 
-                    // Write size-prefixed data
-                    _ar(dataSize);
-                    _ar(cereal::binary_data(serializedData.data(), dataSize));
-                });
+                        // Write size-prefixed data
+                        _ar(dataSize);
+                        buffer.forEachChunk([&](std::span<char> data) { _ar(cereal::binary_data(data.data(), data.size())); });
+                    });
             } else {
                 // Defer the load operation
                 addDeferredDescOp(key.id, [this, &value]() {

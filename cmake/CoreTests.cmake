@@ -39,6 +39,12 @@ if(NOT ALIEN_BUILD_CUDA_TESTS_ONLY)
     add_executable(PersisterPrimitiveTests source/Persister/Interface/Tests/JsonPrimitiveTests.cpp)
     target_link_libraries(PersisterPrimitiveTests PRIVATE PersisterInterface GTest::GTest GTest::Main)
     add_test(NAME PersisterPrimitiveTests COMMAND PersisterPrimitiveTests)
+
+    add_executable(PersisterSerializationTests
+        source/Persister/Interface/Tests/SerializerServiceTest.cpp
+        source/Persister/Interface/Tests/SerializationBufferTests.cpp)
+    target_link_libraries(PersisterSerializationTests PRIVATE PersisterInterface EngineTestData GTest::GTest GTest::Main)
+    add_test(NAME PersisterSerializationTests COMMAND PersisterSerializationTests)
 endif()
 
 file(COPY resources DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")

@@ -4228,6 +4228,57 @@ are under `build-agent-tools/local-stability/desktop-check/`. Sustained large
 simulation throughput, rendering responsiveness, save-memory peaks, and active
 mutation compatibility remain open requirements.
 
+## Chunked buffers for binary saving
+
+Size-prefixed descriptions now accumulate their encoded bytes in a small inline
+buffer followed by payload chunks capped at 64 KiB. Growing a description no
+longer reallocates and copies its entire existing byte string. The writer emits
+the same size prefix followed by those chunks, preserving the existing format.
+Nested descriptions still stay buffered until their sizes are known, so total
+memory continues to grow with scene size. The reader and compression settings
+are unchanged.
+
+New tests compare the previous contiguous encoding byte-for-byte at 17 payload
+sizes around chunk boundaries and through nested descriptions. They also check
+single-character writes, bulk writes, and decoding. The existing parameterized
+serializer suite now runs in the portable build as `PersisterSerializationTests`.
+The native serializer suite, Metal scene suite, and CLI load/step/save/resume
+integration passed, and both the desktop and CLI rebuilt with one build job.
+
+For a captured 205,470-object state, separate executables using the previous
+library from `657582eb0` and the changed writer produced identical uncompressed
+content: 359,837,759 bytes. The functional encoding check's peak sampled footprint
+fell from 1,523.0 to 1,176.7 MiB, with normal pressure in both runs.
+
+On `apache_proxy`, 75 serialization tests passed with the Linux compiler. The
+previous and changed Linux writers produced the same bytes for that captured
+state. The previous Linux reader also loaded the new Mac content file and
+rewrote it to the same encoded content. The associated shared Base/Data source
+files and headers, plus the serializer implementation, matched the local
+versions used for these compatibility checks. The unit tests and encoders ran
+with GPU visibility disabled.
+
+An initial local GPU attempt was stopped by the resource monitor during its
+first step because system memory pressure reached warning level; the writer had
+not run. After pressure stayed normal for twenty seconds, the production Metal
+CLI loaded resource 150, completed eight steps, and saved successfully. Simulation
+took 1,408 ms and saving took 2,678 ms. Peak sampled process footprint was
+2,841.1 MiB (2.77 GiB), with every pressure sample normal under the 4 GiB and
+30-second limits. Earlier full GPU/save runs with the previous writer recorded
+peaks around 3.55 GiB; system memory conditions differed between those runs.
+These single-run timings do not establish another simulation speedup.
+
+The previous Metal CLI then loaded the new simulation and advanced to timestep
+38,034,647. Its export was deliberately omitted, with the expected missing-output
+ending accepted only after the step completed. The updated CLI independently
+resumed that checkpoint for one step and saved again, peaking at 2,556.1 MiB
+with normal pressure. No old-writer save is claimed by the missing-output check.
+
+Reports and compatibility artifacts are under
+`build-agent-tools/local-stability/save-memory/`. This reduces measured save
+memory; sustained large-scene throughput, interactive smoothness, and active
+mutation compatibility remain open requirements.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
