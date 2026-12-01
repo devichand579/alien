@@ -38,10 +38,17 @@ namespace AlienMetal
         std::uint64_t nextEntityId = 1;
     };
 
+    struct LiveSceneMetadata
+    {
+        std::vector<std::size_t> creatures;
+        std::vector<std::size_t> genomes;
+    };
+
     class MetalSceneConverter
     {
     public:
         static SceneBuffers toBuffers(ContentDesc const& description);
+        static LiveSceneMetadata selectLiveMetadata(ContentDesc const& description);
         static ContentDesc getLiveScene(ContentDesc description);
         // Passing an rvalue transfers storage; callers must discard that source if conversion fails.
         static ContentDesc updateOwnedScene(

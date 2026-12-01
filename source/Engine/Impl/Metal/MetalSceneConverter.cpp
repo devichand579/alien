@@ -398,8 +398,9 @@ namespace AlienMetal
         return result;
     }
 
-    ContentDesc MetalSceneConverter::getLiveScene(ContentDesc description)
+    LiveSceneMetadata MetalSceneConverter::selectLiveMetadata(ContentDesc const& description)
     {
+        LiveSceneMetadata result;
         indexObjects(description);
         std::unordered_set<std::uint64_t> neededCreatures;
         for (auto const& object : description._objects)
@@ -411,8 +412,9 @@ namespace AlienMetal
         }
         std::unordered_set<std::uint64_t> creatureIds;
         std::unordered_set<std::uint64_t> neededGenomes;
-        for (auto const& creature : description._creatures)
+        for (std::size_t index = 0; index < description._creatures.size(); ++index)
         {
+            auto const& creature = description._creatures.at(index);
             if (!creatureIds.insert(creature._id).second)
             {
                 throw std::invalid_argument("Duplicate creature metadata during Metal scene export");
@@ -420,6 +422,7 @@ namespace AlienMetal
             if (neededCreatures.contains(creature._id))
             {
                 neededGenomes.insert(creature._genomeId);
+                result.creatures.push_back(index);
             }
         }
         for (auto id : neededCreatures)
@@ -430,11 +433,16 @@ namespace AlienMetal
             }
         }
         std::unordered_set<std::uint64_t> genomeIds;
-        for (auto const& genome : description._genomes)
+        for (std::size_t index = 0; index < description._genomes.size(); ++index)
         {
+            auto const& genome = description._genomes.at(index);
             if (!genomeIds.insert(genome._id).second)
             {
                 throw std::invalid_argument("Duplicate genome metadata during Metal scene export");
+            }
+            if (neededGenomes.contains(genome._id))
+            {
+                result.genomes.push_back(index);
             }
         }
         for (auto id : neededGenomes)
@@ -444,8 +452,26 @@ namespace AlienMetal
                 throw std::invalid_argument("A live Metal creature refers to missing genome metadata");
             }
         }
-        std::erase_if(description._creatures, [&](auto const& creature) { return !neededCreatures.contains(creature._id); });
-        std::erase_if(description._genomes, [&](auto const& genome) { return !neededGenomes.contains(genome._id); });
+        return result;
+    }
+
+    ContentDesc MetalSceneConverter::getLiveScene(ContentDesc description)
+    {
+        auto selection = selectLiveMetadata(description);
+        std::vector<CreatureDesc> creatures;
+        std::vector<GenomeDesc> genomes;
+        creatures.reserve(selection.creatures.size());
+        genomes.reserve(selection.genomes.size());
+        for (auto index : selection.creatures)
+        {
+            creatures.push_back(std::move(description._creatures.at(index)));
+        }
+        for (auto index : selection.genomes)
+        {
+            genomes.push_back(std::move(description._genomes.at(index)));
+        }
+        description._creatures = std::move(creatures);
+        description._genomes = std::move(genomes);
         return description;
     }
 
@@ -659,6 +685,12 @@ namespace AlienMetal
                 if (updated._objects.size() >= INVALID_INDEX)
                 {
                     throw std::length_error("Too many ALIEN objects for Metal indices");
+                }
+                if (updated._objects.size() == updated._objects.capacity())
+                {
+                    constexpr std::size_t MAX_READBACK_GROWTH_SPARE = 65536;
+                    auto spare = std::max(std::size_t(1), std::min(updated._objects.size() / 4, MAX_READBACK_GROWTH_SPARE));
+                    updated._objects.reserve(std::min(std::size_t(INVALID_INDEX), updated._objects.size() + spare));
                 }
                 destinations.push_back(UInt(updated._objects.size()));
                 updated._objects.push_back(ObjectDesc()

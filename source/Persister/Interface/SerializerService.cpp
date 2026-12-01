@@ -42,6 +42,12 @@
 /************************************************************************/
 namespace
 {
+    struct SimulationSaveView
+    {
+        SimulationDesc const& metadata;
+        ContentDesc const& content;
+    };
+
     auto constexpr Id_Genome_Id = SerializationKey(0, "id");
     auto constexpr Id_Genome_Name = SerializationKey(1, "name");
     auto constexpr Id_Genome_FrontAngle = SerializationKey(2, "frontAngle");
@@ -1869,6 +1875,11 @@ namespace cereal
 
 bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& filename, SimulationDesc const& data) const
 {
+    return serializeSimulationToFiles(filename, data, data._mainData);
+}
+
+bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& filename, SimulationDesc const& metadata, ContentDesc const& content) const
+{
     try {
         log(Priority::Important, "save simulation to " + StringHelper::toUtf8(filename));
 
@@ -1880,7 +1891,7 @@ bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& 
         if (!stream) {
             return false;
         }
-        serializeSimulation(data, stream);
+        serializeSimulation(metadata, content, stream);
         return true;
     } catch (...) {
         return false;
@@ -2722,11 +2733,11 @@ namespace cereal
     SPLIT_SERIALIZATION(SimulationParameters)
 
     template <class Archive>
-    void loadSave(SerializationTask task, Archive& ar, SimulationDesc& data)
+    void loadSave(SerializationTask task, Archive& ar, SimulationDesc& data, ContentDesc& content)
     {
         StatisticsHistoryData statistics;
         if (task == SerializationTask::Save) {
-            statistics = selectStatisticsToSave(data._statistics, data._mainData);
+            statistics = selectStatisticsToSave(data._statistics, content);
         }
         {
             SimulationDesc defaultData;
@@ -2739,14 +2750,25 @@ namespace cereal
             scope.addMember(Id_Simulation_WorldSize, data._worldSize, defaultData._worldSize);
 
             scope.addDesc(Id_Simulation_SimulationParameters, data._simulationParameters);
-            scope.addDesc(Id_Simulation_Content, data._mainData);
+            scope.addDesc(Id_Simulation_Content, content);
             scope.addDesc(Id_Simulation_Statistics, statistics);
         }
         if (task == SerializationTask::Load) {
             data._statistics = std::move(statistics);
         }
     }
+    template <class Archive>
+    void loadSave(SerializationTask task, Archive& ar, SimulationDesc& data)
+    {
+        loadSave(task, ar, data, data._mainData);
+    }
     SPLIT_SERIALIZATION(SimulationDesc)
+
+    template <class Archive>
+    void save(Archive& ar, SimulationSaveView const& view)
+    {
+        loadSave(SerializationTask::Save, ar, const_cast<SimulationDesc&>(view.metadata), const_cast<ContentDesc&>(view.content));
+    }
 }
 
 void SerializerService::serializeSimulation(SimulationDesc const& data, std::ostream& stream) const
@@ -2754,6 +2776,13 @@ void SerializerService::serializeSimulation(SimulationDesc const& data, std::ost
     cereal::PortableBinaryOutputArchive archive(stream);
     archive(Const::ProgramVersion);
     archive(data);
+}
+
+void SerializerService::serializeSimulation(SimulationDesc const& metadata, ContentDesc const& content, std::ostream& stream) const
+{
+    cereal::PortableBinaryOutputArchive archive(stream);
+    archive(Const::ProgramVersion);
+    archive(SimulationSaveView{metadata, content});
 }
 
 void SerializerService::deserializeSimulation(SimulationDesc& data, std::istream& stream) const

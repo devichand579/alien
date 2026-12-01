@@ -38,6 +38,7 @@ public:
     void setSyncSimulationWithRenderingRatio(int value) override;
 
     ContentDesc getSimulationData() override;
+    void readSimulationData(std::function<void(ContentDesc const&)> const& reader) override;
     ContentDesc getSelectedSimulationData(bool includeClusters) override;
     ContentDesc getInspectedSimulationData(std::vector<uint64_t> objectIds) override;
 

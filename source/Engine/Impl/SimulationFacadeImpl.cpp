@@ -113,6 +113,14 @@ ContentDesc _SimulationFacadeImpl::getSimulationData()
     return _worker->getSimulationData({-10, -10}, {size.x + 10, size.y + 10});
 }
 
+void _SimulationFacadeImpl::readSimulationData(std::function<void(ContentDesc const&)> const& reader)
+{
+    if (!_worker->tryReadSimulationData(reader))
+    {
+        _SimulationFacade::readSimulationData(reader);
+    }
+}
+
 ContentDesc _SimulationFacadeImpl::getSelectedSimulationData(bool includeClusters)
 {
     _worker->updateSelection();

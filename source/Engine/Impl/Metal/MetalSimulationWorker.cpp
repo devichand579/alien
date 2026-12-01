@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_set>
 
 #include <Base/GlobalSettings.h>
@@ -54,6 +55,7 @@ namespace AlienMetal
         int getSyncSimulationWithRenderingRatio() const override;
         void setSyncSimulationWithRenderingRatio(int value) override;
         ContentDesc getSimulationData(IntVector2D const& rectUpperLeft, IntVector2D const& rectLowerRight) override;
+        bool tryReadSimulationData(std::function<void(ContentDesc const&)> const& reader) override;
         ContentDesc getSelectedSimulationData(bool includeClusters) override;
         ContentDesc getInspectedSimulationData(std::vector<uint64_t> objectsIds) override;
         StatisticsHistory const& getStatisticsHistory() const override;
@@ -397,7 +399,8 @@ namespace AlienMetal
             if (_profileSteps)
             {
                 std::clog << "metal_scene_profile conversion_ms=" << std::chrono::duration<double, std::milli>(converted - start).count()
-                          << " host_services_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converted).count() << '\n';
+                          << " host_services_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converted).count()
+                          << " object_capacity=" << _description._objects.capacity() << '\n';
             }
         }
 
@@ -650,6 +653,50 @@ namespace AlienMetal
         std::lock_guard lock(_mutex);
         _renderRatio = value;
         publishReadState();
+    }
+
+    bool MetalSimulationWorker::tryReadSimulationData(std::function<void(ContentDesc const&)> const& reader)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        auto selection = MetalSceneConverter::selectLiveMetadata(_description);
+        ContentDesc live;
+        live._creatures.reserve(selection.creatures.size());
+        live._genomes.reserve(selection.genomes.size());
+        static_assert(std::is_nothrow_move_constructible_v<CreatureDesc> && std::is_nothrow_move_assignable_v<CreatureDesc>);
+        static_assert(std::is_nothrow_move_constructible_v<GenomeDesc> && std::is_nothrow_move_assignable_v<GenomeDesc>);
+        for (auto index : selection.creatures)
+        {
+            live._creatures.push_back(std::move(_description._creatures.at(index)));
+        }
+        for (auto index : selection.genomes)
+        {
+            live._genomes.push_back(std::move(_description._genomes.at(index)));
+        }
+        live._objects.swap(_description._objects);
+        live._energies.swap(_description._energies);
+        struct RestoreScene
+        {
+            ContentDesc& owner;
+            ContentDesc& live;
+            LiveSceneMetadata const& selection;
+
+            ~RestoreScene() noexcept
+            {
+                for (std::size_t i = 0; i < selection.creatures.size(); ++i)
+                {
+                    owner._creatures.at(selection.creatures.at(i)) = std::move(live._creatures.at(i));
+                }
+                for (std::size_t i = 0; i < selection.genomes.size(); ++i)
+                {
+                    owner._genomes.at(selection.genomes.at(i)) = std::move(live._genomes.at(i));
+                }
+                live._objects.swap(owner._objects);
+                live._energies.swap(owner._energies);
+            }
+        } restore{_description, live, selection};
+        reader(live);
+        return true;
     }
 
     ContentDesc MetalSimulationWorker::getSimulationData(IntVector2D const& rectUpperLeft, IntVector2D const& rectLowerRight)

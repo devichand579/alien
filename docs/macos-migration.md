@@ -4792,6 +4792,61 @@ unchanged swap. Reports and private probes use the `dec2-`, `flat-`, and `pause-
 The two-million-object, fifteen-minute target remains open. These 410,350-object
 checks verify an intermediate optimization, not completion of that target.
 
+## Bounded scene growth and borrowed CLI saves
+
+Large-scene diagnosis identified transient allocation spikes rather than an
+unsupported mutation. Metal object growth previously allocated every replacement
+buffer together and added 25 percent spare capacity. Replacement buffers are now
+copied and adopted in 64 MiB groups; an individual larger buffer is processed
+alone. The complete old prefix is preserved and only the new tail is cleared.
+Spare capacity remains 25 percent for smaller scenes, capped at 65,536 objects.
+The host object vector uses the same spare cap instead of doubling on a birth.
+Profiling now reports entity counts, object capacity, and allocation sizes.
+
+Scene tiling transfers rvalue entity payloads and the completed result by move.
+The CLI save path can synchronously borrow the current Metal scene under the
+worker lock, avoiding a complete scene snapshot copy. The borrowed view contains
+only live creature/genome metadata, matching the snapshot export, while the
+worker retains its internal genome history after the callback. Metadata and body
+storage are restored even if the reader throws. Other workers retain the existing
+snapshot fallback. The serializer accepts borrowed content separately from clock,
+settings, and history and retains the original file format.
+
+A new 270,000-object GPU growth test verifies every original object across two
+steps, including an individual 99.84 MiB replacement larger than the batch budget.
+All 12 transformation cases passed, peaking at 487 MiB. All 152 constructor-birth
+cases passed. Save tests compare decompressed bytes with the existing writer,
+round-trip nondefault content and metadata, and check exception recovery and
+unreferenced metadata filtering. A guarded native suite completed its first 53
+CTest groups. The unchanged final `PhysicsReferenceComparatorTests` group was
+stopped by the predeclared 3 GiB process-group limit at 3,126.68 MiB; normal
+pressure and unchanged swap were observed. This is not a complete-suite pass.
+The final 25 worker cases and 12 transformation cases also passed with Metal
+API and shader validation, peaking at 812.53 MiB with normal pressure and no
+added swap. Remote regression checks on the authorized NVIDIA GPU passed 248
+data, 181 persistence, 5 facade, and 2,294 engine cases; the existing persistence
+disabled case, two engine skips, and two disabled engine cases remain unchanged.
+The large reference capture/comparison groups were excluded while RAM headroom
+was constrained; the preceding checkpoint's results above remain historical.
+
+The original 806,537-object resource 139 pilot reached GPU step five after bounded
+GPU growth, with 806,545 objects and 3,710.41 MiB Metal allocation, but host
+readback crossed its 6 GiB process ceiling at 6,225.11 MiB. After bounding the
+host vector too, the retry encountered warning system memory pressure at
+5,421.85 MiB after the first step, before growth. A further guarded retry after
+the RAM-freeing response again stopped on warning pressure after its first GPU
+step, at 5,646.55 MiB. All stopped under their resource guards with no added swap. These runs do not establish an eight-step
+pass or measure the final combined memory improvement. Larger GPU testing is
+held until enough RAM is available; normal pressure after ALIEN exits alone does
+not prove sufficient headroom. No user applications were terminated.
+
+The next acceptance stages remain the original roughly 806,000-object scene,
+then over one million, then at least two million actual objects throughout a
+15-minute continuous GPU run, excluding load/save. Active physics and mutation
+settings must remain enabled. Checkpoint reload, resource monitoring, and usable
+GUI/pause controls are also required. Millions of objects for 10-15 minutes and
+smooth large-scene rendering remain unverified.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

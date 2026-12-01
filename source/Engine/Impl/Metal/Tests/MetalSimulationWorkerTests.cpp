@@ -163,6 +163,35 @@ TEST(MetalSimulationWorkerTests, sharedReadbackHandlesEmptyAndEnergyOnlyWorlds)
     EXPECT_TRUE(replaced.energies.empty());
 }
 
+TEST(MetalSimulationWorkerTests, synchronousReadersPreserveTheSceneAndReleaseTheLockAfterExceptions)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(100, {128, 128}, parameters());
+    auto input = scene();
+    input._creatures.insert(input._creatures.begin(), CreatureDesc().id(10000).genomeId(10001));
+    input._genomes.insert(input._genomes.begin(), GenomeDesc().id(10001).genes({GeneDesc().nodes({NodeDesc().color(6)})}));
+    input._energies.push_back(EnergyDesc().id(10002).pos({100, 100}).energy(3));
+    facade.setSimulationData(input);
+    facade.calcTimesteps(2);
+    auto expected = facade.getSimulationData();
+    ASSERT_EQ(1, expected._creatures.size());
+    ASSERT_EQ(1, expected._genomes.size());
+    int calls = 0;
+    facade.readSimulationData(
+        [&](ContentDesc const& content)
+        {
+            ++calls;
+            EXPECT_EQ(expected, content);
+        });
+    EXPECT_EQ(1, calls);
+    EXPECT_EQ(102, facade.getCurrentTimestep());
+    EXPECT_THROW(facade.readSimulationData([](ContentDesc const&) { throw std::runtime_error("reader failure"); }), std::runtime_error);
+    EXPECT_EQ(expected, facade.getSimulationData());
+    facade.calcTimesteps(1);
+    EXPECT_EQ(103, facade.getCurrentTimestep());
+    facade.readSimulationData([](ContentDesc const& content) { EXPECT_EQ(4, content._objects.size()); });
+}
+
 TEST(MetalSimulationWorkerTests, loadsStepsAndExportsThroughProductionFacade)
 {
     _SimulationFacadeImpl facade;

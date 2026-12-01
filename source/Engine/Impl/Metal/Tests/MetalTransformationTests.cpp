@@ -154,6 +154,65 @@ namespace
         require(physics.getRigidityAnalysis().labels.size() == 1025, "Rigidity buffers did not follow object growth");
     }
 
+    void largeGrowthPreservesTheWholeObjectPrefixAcrossReplacementBatches()
+    {
+        constexpr UInt ORIGINAL_COUNT = 270000;
+        auto config = settings();
+        config.worldWidth = 2048;
+        config.worldHeight = 2048;
+        config.enableAngularForces = false;
+        MetalPhysics physics(config);
+        std::vector<Particle> original;
+        std::vector<ParticleProperties> properties;
+        std::vector<ObjectEnergy> energies;
+        original.reserve(ORIGINAL_COUNT);
+        properties.reserve(ORIGINAL_COUNT);
+        energies.reserve(ORIGINAL_COUNT);
+        for (UInt i = 0; i < ORIGINAL_COUNT; ++i)
+        {
+            original.push_back({{4 + float(i % 512) * 3, 4 + float(i / 512) * 3}, {float(i % 7) * 0.01f, -float(i % 5) * 0.02f}, 0, 0, 0, 0});
+            properties.push_back({SOLID_PARTICLE, 0, 0, 0, i % COLOR_COUNT});
+            energies.push_back({5 + float(i % 11), 0, 0, 0, 1000000ull + i});
+        }
+        physics.setParticles(original, {}, properties, energies);
+        std::array<NeuralNetworkData, 3> networks;
+        {
+            auto view = physics.getSceneView();
+            networks = {view.neuralNetworks[0], view.neuralNetworks[ORIGINAL_COUNT / 2], view.neuralNetworks[ORIGINAL_COUNT - 1]};
+        }
+        physics.setEnergyParticles(std::array{EnergyParticle{{1800, 1800}, {}, 100, 3}}, std::array<UInt64, 1>{4000000});
+        for (int step = 1; step <= 2; ++step)
+        {
+            physics.step();
+            auto particles = physics.getParticles();
+            auto actualEnergies = physics.getObjectEnergies();
+            auto actualProperties = physics.getParticleProperties();
+            require(particles.size() == ORIGINAL_COUNT + 1 && physics.getEnergyParticles().empty(), "Large growth lost an original or converted object");
+            for (UInt i = 0; i < ORIGINAL_COUNT; ++i)
+            {
+                auto const& before = original.at(i);
+                auto const& after = particles.at(i);
+                near(after.position.x, before.position.x + before.velocity.x * config.timestepSize * step, 0.001f);
+                near(after.position.y, before.position.y + before.velocity.y * config.timestepSize * step, 0.001f);
+                require(after.velocity.x == before.velocity.x && after.velocity.y == before.velocity.y, "Large growth changed an existing velocity");
+                require(actualEnergies.at(i).id == energies.at(i).id && actualEnergies.at(i).energy == energies.at(i).energy,
+                    "Large growth changed an existing ID or energy");
+                require(actualProperties.at(i).type == SOLID_PARTICLE && actualProperties.at(i).color == i % COLOR_COUNT,
+                    "Large growth changed an existing object type or color");
+            }
+            auto view = physics.getSceneView();
+            for (UInt i = 0; i < networks.size(); ++i)
+            {
+                auto index = i == 0 ? 0u : i == 1 ? ORIGINAL_COUNT / 2 : ORIGINAL_COUNT - 1;
+                auto const& actual = view.neuralNetworks[index];
+                require(std::equal(std::begin(actual.weights), std::end(actual.weights), std::begin(networks.at(i).weights)),
+                    "Large growth changed an existing neural network");
+            }
+            require(actualEnergies.back().id == 4000001 && actualEnergies.back().energy == 100, "Large growth did not initialize the newborn energy or ID");
+            require(actualProperties.back().type == FREE_CELL_PARTICLE, "Large growth did not initialize the converted free cell");
+        }
+    }
+
     void exhaustedObjectIdsKeepTheEnergyParticleAlive()
     {
         MetalPhysics physics(settings());
@@ -340,6 +399,7 @@ int main()
         {"converted split parent and retained child", convertedSplitParentDoesNotDeleteItsNewbornChild},
         {"source newborn exclusion", newbornSourceParticlesWaitUntilTheNextTimestep},
         {"multi-block object growth", manyBirthsRebuildTheGridAndGrowingConnectionStorage},
+        {"large growth across replacement batches", largeGrowthPreservesTheWholeObjectPrefixAcrossReplacementBatches},
         {"conversion ID exhaustion", exhaustedObjectIdsKeepTheEnergyParticleAlive},
         {"preserved existing physics during growth", growthPreservesExistingPhysicsGraphAndRandomState},
         {"repeated growth and batching", repeatedGrowthAndBatchedStepsProduceIdenticalCells},

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <Data/PreviewDesc.h>
 #include <Data/StatisticsHistory.h>
 
@@ -25,6 +27,8 @@ public:
     virtual void newSimulation(uint64_t timestep, IntVector2D const& worldSize, SimulationParameters const& simulationParameters) = 0;
     virtual int getSessionId() const = 0;
     virtual ContentDesc getSimulationData() = 0;
+    // The reader runs synchronously and must not retain the reference or call simulation methods.
+    virtual void readSimulationData(std::function<void(ContentDesc const&)> const& reader);
     virtual void setSimulationData(ContentDesc const& dataToUpdate) = 0;
     virtual void clear() = 0;
 

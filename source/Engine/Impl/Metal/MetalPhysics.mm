@@ -2696,26 +2696,23 @@ namespace AlienMetal
             {
                 throw std::length_error("Metal object growth exceeds the index limit");
             }
-            auto spare = std::max(std::uint64_t(1), std::uint64_t(objectCapacity) / 4);
+            constexpr std::uint64_t MAX_GROWTH_SPARE = 65536;
+            constexpr std::size_t REPLACEMENT_BATCH_BYTES = 64 * 1024 * 1024;
+            auto spare = std::max(std::uint64_t(1), std::min(std::uint64_t(objectCapacity) / 4, MAX_GROWTH_SPARE));
             auto capacity = UInt(std::min(limit, std::max(required, std::uint64_t(objectCapacity) + spare)));
-            struct BufferReplacement
+            struct BufferGrowth
             {
                 id<MTLBuffer> __strong* target;
-                id<MTLBuffer> replacement;
+                std::size_t bytes;
             };
-            std::vector<BufferReplacement> replacements;
-            auto commands = makeCommandBuffer();
-            auto blit = [commands blitCommandEncoder];
-            if (blit == nil)
-            {
-                throw std::runtime_error("Could not create a Metal object growth encoder");
-            }
+            std::vector<BufferGrowth> growths;
             auto grow = [&](id<MTLBuffer> __strong& buffer, std::size_t size)
             {
-                auto replacement = makeBuffer(size);
-                [blit fillBuffer:replacement range:NSMakeRange(0, replacement.length) value:0];
-                [blit copyFromBuffer:buffer sourceOffset:0 toBuffer:replacement destinationOffset:0 size:std::min(buffer.length, replacement.length)];
-                replacements.push_back({&buffer, replacement});
+                auto bytes = std::max(size, sizeof(NeuralNetworkData));
+                if (bytes > buffer.length)
+                {
+                    growths.push_back({&buffer, bytes});
+                }
             };
             auto count = std::size_t(capacity);
             grow(particles, count * sizeof(Particle));
@@ -2893,11 +2890,60 @@ namespace AlienMetal
                 grow(rigidMembers, count * sizeof(UInt));
                 grow(rigidTasks, count * sizeof(UInt));
             }
-            [blit endEncoding];
-            complete(commands);
-            for (auto const& replacement : replacements)
+            if (profileSteps)
             {
-                *replacement.target = replacement.replacement;
+                std::uint64_t addedBytes = 0;
+                std::size_t largest = 0;
+                for (auto const& growth : growths)
+                {
+                    addedBytes += growth.bytes - (*growth.target).length;
+                    largest = std::max(largest, growth.bytes);
+                }
+                std::clog << "metal_object_growth_profile timestep=" << timestep << " old_capacity=" << objectCapacity << " new_capacity=" << capacity
+                          << " buffers=" << growths.size() << " added_mib=" << double(addedBytes) / (1024 * 1024)
+                          << " largest_replacement_mib=" << double(largest) / (1024 * 1024) << std::endl;
+            }
+            std::size_t next = 0;
+            while (next < growths.size())
+            {
+                @autoreleasepool
+                {
+                    struct BufferReplacement
+                    {
+                        id<MTLBuffer> __strong* target;
+                        id<MTLBuffer> replacement;
+                    };
+                    std::vector<BufferReplacement> replacements;
+                    auto commands = makeCommandBuffer();
+                    auto blit = [commands blitCommandEncoder];
+                    if (blit == nil)
+                    {
+                        throw std::runtime_error("Could not create a Metal object growth encoder");
+                    }
+                    std::size_t batchBytes = 0;
+                    do
+                    {
+                        auto const& growth = growths.at(next);
+                        auto old = *growth.target;
+                        auto replacement = makeBuffer(growth.bytes);
+                        auto copied = std::min(old.length, replacement.length);
+                        if (copied < replacement.length)
+                        {
+                            [blit fillBuffer:replacement range:NSMakeRange(copied, replacement.length - copied) value:0];
+                        }
+                        [blit copyFromBuffer:old sourceOffset:0 toBuffer:replacement destinationOffset:0 size:copied];
+                        replacements.push_back({growth.target, replacement});
+                        batchBytes += growth.bytes;
+                        ++next;
+                    } while (next < growths.size() && growths.at(next).bytes <= REPLACEMENT_BATCH_BYTES
+                             && batchBytes <= REPLACEMENT_BATCH_BYTES - growths.at(next).bytes);
+                    [blit endEncoding];
+                    complete(commands);
+                    for (auto const& replacement : replacements)
+                    {
+                        *replacement.target = replacement.replacement;
+                    }
+                }
             }
             objectCapacity = capacity;
         }
@@ -4381,6 +4427,30 @@ namespace AlienMetal
             {
                 throw std::runtime_error("Metal genome allocation exhausted entity IDs");
             }
+            if (profileSteps)
+            {
+                std::uint64_t growthBytes = 0;
+                auto accountGrowth = [&](id<MTLBuffer> buffer, std::uint64_t required, std::size_t size)
+                {
+                    if (required * size > buffer.length)
+                    {
+                        growthBytes += required * size;
+                    }
+                };
+                accountGrowth(genomeStates, newGenomes, sizeof(GenomeStateData));
+                accountGrowth(constructorGenes, newGenes, sizeof(ConstructorGeneData));
+                accountGrowth(geneNodeCounts, newGenes, sizeof(UInt));
+                accountGrowth(genomeGenes, newGenes, sizeof(GenomeGeneData));
+                accountGrowth(constructorNodes, newNodes, sizeof(ConstructorNodeData));
+                accountGrowth(genomeNodes, newNodes, sizeof(GenomeNodeTemplate));
+                accountGrowth(genomeEntries, newEntries, sizeof(SignalEntryData));
+                auto scratchBytes = std::max({std::uint64_t(1), newGenes * 3 + newNodes, newGenes * 4, sectionGeneCapacity * 9}) * sizeof(UInt)
+                    + std::max(std::uint64_t(1), newEntries - genomeEntryCount) * sizeof(SignalEntryData)
+                    + std::max(std::uint64_t(1), sectionNodeCapacity) * (sizeof(GenomeNodeTemplate) + sizeof(ConstructorNodeData));
+                std::clog << "metal_genome_allocation_profile timestep=" << timestep << " parents=" << count << " node_capacity=" << newNodes
+                          << " entry_capacity=" << newEntries << " growth_mib=" << double(growthBytes) / (1024 * 1024)
+                          << " scratch_mib=" << double(scratchBytes) / (1024 * 1024) << std::endl;
+            }
             auto commands = makeCommandBuffer();
             auto blit = [commands blitCommandEncoder];
             if (blit == nil)
@@ -5356,6 +5426,8 @@ namespace AlienMetal
                               << " submit_wait_ms=" << state.profileWaitSeconds * 1000
                               << " physics_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
                               << " command_buffers=" << state.profileCommandBuffers << " timed_buffers=" << state.profileTimedBuffers
+                              << " objects=" << state.parameters.particleCount << " energies=" << state.energyCount << " genomes=" << state.genomeCount
+                              << " genome_nodes=" << state.genomeNodeCount
                               << " metal_allocated_mib=" << double(state.device.currentAllocatedSize) / (1024 * 1024) << '\n';
                 }
             }

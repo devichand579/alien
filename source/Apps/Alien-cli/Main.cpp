@@ -177,11 +177,16 @@ namespace
         }
         auto startTimepoint = std::chrono::steady_clock::now();
         simData.timestep(simulationFacade->getCurrentTimestep())
-            .mainData(simulationFacade->getSimulationData())
             .simulationParameters(simulationFacade->getSimulationParameters())
             .statistics(simulationFacade->getStatisticsHistory().getCopiedData())
             .realTime(simulationFacade->getRealTime());
-        if (!SerializerService::get().serializeSimulationToFiles(outputFilename, simData)) {
+        bool written = false;
+        simulationFacade->readSimulationData([&](ContentDesc const& content)
+        {
+            written = SerializerService::get().serializeSimulationToFiles(outputFilename, simData, content);
+        });
+        if (!written)
+        {
             ConsoleOutput::printError("Could not write to output files.");
             return false;
         }

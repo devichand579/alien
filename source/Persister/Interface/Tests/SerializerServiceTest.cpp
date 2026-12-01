@@ -9,6 +9,7 @@
 #include <Engine/Interface/TestData/DescTestDataFactory.h>
 
 #include <Persister/Interface/SerializerService.h>
+#include <Persister/Interface/ZstdStream.h>
 
 class SerializerServiceTests : public ::testing::Test
 {
@@ -162,6 +163,49 @@ protected:
     SerializerService* _serializerService;
     std::filesystem::path _testDirectory;
 };
+
+TEST_F(SerializerServiceTests, borrowedContentKeepsTheExistingSimulationWireFormatAndMetadata)
+{
+    ContentDesc content;
+    content.addCreature(
+        {ObjectDesc().id(7).pos({20, 30}).type(CellDesc().usableEnergy(42))},
+        CreatureDesc().id(17).lineageId(7),
+        GenomeDesc().id(23).name("Borrowed genome").genes({GeneDesc().nodes({NodeDesc().color(3)})}));
+    content._energies.push_back(_descTestDataFactory->createNonDefaultEnergyDesc().id(100));
+    auto beforeContent = content;
+    auto expected = SimulationDesc().timestep(1234).realTime(std::chrono::milliseconds(98765))
+                        .zoom(3.5f).center({111, 222}).worldSize({700, 300}).mainData(content);
+    expected._simulationParameters.timestepSize.value = 0.5f;
+    expected._simulationParameters.neuronsMetaMutationsSigma.value = 0.02f;
+    expected._statistics.colors.push_back(createOverallSample(100));
+    expected._statistics.lineages.emplace(7, std::vector{createLineageSample(1000)});
+    std::string legacy;
+    ASSERT_TRUE(_serializerService->serializeSimulationToString(legacy, expected));
+    auto metadata = expected;
+    metadata._mainData = ContentDesc().objects({ObjectDesc().id(999).type(SolidDesc())});
+    auto filename = _testDirectory / "borrowed.sim";
+    ASSERT_TRUE(_serializerService->serializeSimulationToFiles(filename, metadata, content));
+    std::istringstream legacyCompressed(legacy, std::ios::binary);
+    zstd::istream legacyStream(legacyCompressed);
+    zstd::ifstream borrowedStream(filename, std::ios::binary);
+    std::ostringstream legacyBytes;
+    std::ostringstream borrowedBytes;
+    legacyBytes << legacyStream.rdbuf();
+    borrowedBytes << borrowedStream.rdbuf();
+    EXPECT_EQ(legacyBytes.str(), borrowedBytes.str());
+    SimulationDesc actual;
+    ASSERT_TRUE(_serializerService->deserializeSimulationFromFiles(actual, filename));
+    EXPECT_EQ(expected._timestep, actual._timestep);
+    EXPECT_EQ(expected._realTime, actual._realTime);
+    EXPECT_EQ(expected._worldSize, actual._worldSize);
+    EXPECT_EQ(expected._zoom, actual._zoom);
+    EXPECT_EQ(expected._center, actual._center);
+    EXPECT_EQ(expected._simulationParameters, actual._simulationParameters);
+    EXPECT_TRUE(_descTestDataFactory->compare(content, actual._mainData));
+    EXPECT_EQ(beforeContent, content);
+    ASSERT_EQ(1, metadata._mainData._objects.size());
+    EXPECT_EQ(999, metadata._mainData._objects.at(0)._id);
+}
 
 TEST_F(SerializerServiceTests, simulationFiles)
 {

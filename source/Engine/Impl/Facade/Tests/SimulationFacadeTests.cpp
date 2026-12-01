@@ -340,6 +340,29 @@ TEST(SimulationFacadeTests, workerLifecycleJoinsBeforeResourceDestruction)
     EXPECT_TRUE(state->destroyed);
 }
 
+TEST(SimulationFacadeTests, synchronousDataReadersUseTheSnapshotFallbackAndPropagateExceptions)
+{
+    auto state = std::make_shared<WorkerState>();
+    _SimulationFacadeImpl facade(std::make_unique<TestWorker>(state));
+    facade.newSimulation(42, {80, 120}, SimulationParameters{});
+    auto content = ContentDesc().objects({ObjectDesc().id(7).pos({20, 30})});
+    facade.setSimulationData(content);
+    int calls = 0;
+    facade.readSimulationData([&](ContentDesc const& data)
+    {
+        ++calls;
+        EXPECT_EQ(content, data);
+    });
+    EXPECT_EQ(1, calls);
+    EXPECT_EQ(-10, state->upperLeft.x);
+    EXPECT_EQ(90, state->lowerRight.x);
+    EXPECT_EQ(130, state->lowerRight.y);
+    EXPECT_THROW(facade.readSimulationData([](ContentDesc const&) { throw std::runtime_error("reader failure"); }), std::runtime_error);
+    facade.calcTimesteps(1);
+    EXPECT_EQ(43, facade.getCurrentTimestep());
+    EXPECT_EQ(content, facade.getSimulationData());
+}
+
 TEST(SimulationFacadeTests, forwardsDataSettingsTimeAndStatisticsThroughWorkerInterface)
 {
     auto state = std::make_shared<WorkerState>();
