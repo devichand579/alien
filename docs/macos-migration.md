@@ -4403,6 +4403,36 @@ Structural operators and meta-mutations remain explicitly gated. Removing the
 constructor restriction alone does not make the unmodified Hanging Garden
 snapshots capable of minute-long evolved runs.
 
+## Gene trimming and node deletion
+
+The trim-gene and delete-node operators now execute on the Metal GPU, in the
+same order as CUDA. Trimming removes one endpoint of a selected gene; deletion
+visits the original nodes in reverse order. Both retain a nonempty gene's final
+node. Nodes and constructor records are packed together, shapes and constructor
+gene-length caches are rebuilt, and void boundary nodes are restored to valid
+non-void types. Allocation reserves bounded storage for a boundary restored as
+a memory cell. Mutation totals use the node count after structural mutation and
+before graph cleanup, matching CUDA's accounting order.
+
+Readback reconstructs the shortened genes from checked GPU node ordering and
+indices. It preserves retained reference angles, cell modes and properties,
+neural weights and biases, and memory entries. Existing physical cells keep
+their body indices; only the inherited genome changes. Missing constructor
+records, inconsistent indices, and removal of a nonempty gene's final node are
+rejected. These checks do not relax validation for unimplemented operators.
+
+Five new GPU regression cases cover individual and combined removals, retained
+payloads, constructor caches and existing body indices, restored memory-cell
+storage, final-node preservation, and malformed readback. The complete native
+build and all 46 Metal/rendering test groups passed, with MoltenVK configured.
+On `apache_proxy`, the original CUDA trim-gene and delete-node suites passed all
+seven tests on the authorized GPU. Reports and the CUDA XML are in
+`build-agent-tools/local-stability/mutation-support/`.
+
+The ten remaining structural operators and active meta-mutations still stop
+explicitly. Their guards are covered individually. These two operators alone
+do not yet unblock the full unmodified Hanging Garden duration tests.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

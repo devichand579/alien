@@ -4242,6 +4242,10 @@ namespace AlienMetal
                 newGenes += found->geneCount;
                 newNodes += found->nodeCount;
                 newEntries += found->entryCount;
+                if (found->rates.structural[2] > 0 || found->rates.structural[3] > 0)
+                {
+                    newEntries += std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
+                }
                 if (found->rates.voidCell > 0 || found->rates.cellType > 0)
                 {
                     auto ranges = static_cast<ConstructorGeneData const*>(constructorGenes.contents);

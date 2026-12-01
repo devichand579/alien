@@ -264,10 +264,40 @@ namespace AlienMetal
                 genome._resistanceToInjection = state.resistanceToInjection != 0;
                 genome._applyMetaMutations = state.applyMetaMutations != 0;
                 genome._mutationRates = fromMutationRatesData(state.rates);
-                auto constructorMutations = state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
+                auto nodeRemovals = state.rates.structural[2] > 0 || state.rates.structural[3] > 0;
+                auto constructorMutations = nodeRemovals || state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
                 if (constructorMutations && constructors.size() != nodes.size())
                 {
-                    throw std::invalid_argument("Metal constructor mutation readback requires its complete constructor table");
+                    throw std::invalid_argument("Metal genome mutation readback requires its complete constructor table");
+                }
+                if (nodeRemovals)
+                {
+                    if (std::uint64_t(state.nodeStart) + state.nodeCount > nodes.size())
+                    {
+                        throw std::invalid_argument("Metal node mutation readback requires its complete node table");
+                    }
+                    std::vector<UInt> nodeCounts(state.geneCount);
+                    UInt previousGene = 0;
+                    for (UInt i = 0; i < state.nodeCount; ++i)
+                    {
+                        auto const& node = nodes[state.nodeStart + i];
+                        if (node.geneIndex >= state.geneCount || node.geneIndex < previousGene || node.nodeIndex != nodeCounts.at(node.geneIndex)
+                            || node.cell.nodeIndex != node.nodeIndex || node.cell.geneIndex != node.geneIndex)
+                        {
+                            throw std::invalid_argument("Invalid Metal mutated node ordering or indices");
+                        }
+                        ++nodeCounts.at(node.geneIndex);
+                        previousGene = node.geneIndex;
+                    }
+                    for (UInt i = 0; i < state.geneCount; ++i)
+                    {
+                        auto& gene = genome._genes.at(i);
+                        if (nodeCounts.at(i) > gene._nodes.size() || (nodeCounts.at(i) == 0 && !gene._nodes.empty()))
+                        {
+                            throw std::invalid_argument("Metal node removals must retain a nonempty gene's final node");
+                        }
+                        gene._nodes = std::vector<NodeDesc>(nodeCounts.at(i));
+                    }
                 }
                 std::uint64_t count = 0;
                 for (auto& gene : genome._genes)
@@ -302,7 +332,16 @@ namespace AlienMetal
                         }
                         node._color = int(value.color);
                         node._restartConstruction = (value.flags & GENOME_RESTART_NODE) != 0;
-                        if (value.signal.type != UInt(node.getCellType()))
+                        if (nodeRemovals)
+                        {
+                            if (!std::isfinite(value.referenceAngle))
+                            {
+                                throw std::invalid_argument("Invalid Metal mutated node reference angle");
+                            }
+                            node._referenceAngle = value.referenceAngle;
+                            node._cellType = defaultGenomeCellType(value.signal.type);
+                        }
+                        else if (value.signal.type != UInt(node.getCellType()))
                         {
                             auto fromVoid = node.getCellType() == CellType_Void && state.rates.voidCell > 0;
                             auto fromCellType = node.getCellType() != CellType_Void && state.rates.cellType > 0 && value.signal.type != SIGNAL_VOID_CELL;
@@ -312,7 +351,7 @@ namespace AlienMetal
                             }
                             node._cellType = defaultGenomeCellType(value.signal.type);
                         }
-                        applyGenomeCellMode(node._cellType, value, state.rates.cellTypeMode > 0);
+                        applyGenomeCellMode(node._cellType, value, nodeRemovals || state.rates.cellTypeMode > 0);
                         if (constructorMutations)
                         {
                             auto const& constructor = constructors[index - 1];
@@ -375,13 +414,13 @@ namespace AlienMetal
                         {
                             throw std::invalid_argument("Metal graph cleanup introduced a constructor");
                         }
-                        if (auto injector = std::get_if<InjectorGenomeDesc>(&node._cellType))
+                        if (auto injector = std::get_if<InjectorGenomeDesc>(&node._cellType); injector && !nodeRemovals)
                         {
                             auto original = UInt(std::uint16_t(injector->_geneIndex));
                             auto mapped = original < mapping.size() ? mapping.at(original) : INVALID_INDEX;
                             injector->_geneIndex = mapped == INVALID_INDEX ? 0 : int(mapped);
                         }
-                        if (state.rates.cellTypeProperties[0][0] > 0 || state.rates.cellTypeProperties[1][0] > 0)
+                        if (nodeRemovals || state.rates.cellTypeProperties[0][0] > 0 || state.rates.cellTypeProperties[1][0] > 0)
                         {
                             applyGenomeCellProperties(node._cellType, value, entries);
                         }

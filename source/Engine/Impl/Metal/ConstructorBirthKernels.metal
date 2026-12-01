@@ -527,6 +527,104 @@ inline float mutateGenomeConstructors(thread const GenomeStateData& genome, devi
     return total;
 }
 
+inline void removeGenomeNode(device ConstructorGeneData& range, device GenomeNodeTemplate* nodes, device ConstructorNodeData* constructors, uint position)
+{
+    for (uint i = position; i + 1u < range.nodeCount; ++i)
+    {
+        nodes[range.nodeStart + i] = nodes[range.nodeStart + i + 1u];
+        constructors[range.nodeStart + i] = constructors[range.nodeStart + i + 1u];
+    }
+    --range.nodeCount;
+}
+
+inline float mutateGenomeNodeRemovals(
+    thread GenomeStateData& genome,
+    device ConstructorGeneData* ranges,
+    device ConstructorNodeData* constructors,
+    device uint* nodeCounts,
+    device GenomeGeneData* genes,
+    device GenomeNodeTemplate* nodes,
+    thread RandomState& random)
+{
+    auto trim = genome.rates.structural[2];
+    auto remove = genome.rates.structural[3];
+    if (trim <= 0 && remove <= 0)
+    {
+        return 0;
+    }
+    float total = 0;
+    if (trim > 0)
+    {
+        for (uint i = 0; i < genome.geneCount; ++i)
+        {
+            device auto& range = ranges[genome.geneStart + i];
+            if (range.nodeCount > 1 && genomeRandom(random) < trim)
+            {
+                auto position = genomeRandom(random) < 0.5f ? 0u : range.nodeCount - 1u;
+                removeGenomeNode(range, nodes, constructors, position);
+                total += 1;
+            }
+        }
+    }
+    if (remove > 0)
+    {
+        for (uint i = 0; i < genome.geneCount; ++i)
+        {
+            device auto& range = ranges[genome.geneStart + i];
+            for (uint remaining = range.nodeCount; remaining > 0; --remaining)
+            {
+                if (range.nodeCount > 1 && genomeRandom(random) < remove)
+                {
+                    removeGenomeNode(range, nodes, constructors, remaining - 1u);
+                    total += 1;
+                }
+            }
+        }
+    }
+    uint count = 0;
+    for (uint i = 0; i < genome.geneCount; ++i)
+    {
+        auto geneIndex = genome.geneStart + i;
+        auto range = ranges[geneIndex];
+        auto start = genome.nodeStart + count;
+        for (uint j = 0; j < range.nodeCount; ++j)
+        {
+            auto value = nodes[range.nodeStart + j];
+            auto constructor = constructors[range.nodeStart + j];
+            if ((j == 0 || j + 1u == range.nodeCount) && value.signal.type == SIGNAL_VOID_CELL)
+            {
+                auto type = (nextRandom(random) & 0x7fffffffu) % (SIGNAL_CELL_TYPE_COUNT - 1u);
+                if (type >= SIGNAL_VOID_CELL)
+                {
+                    ++type;
+                }
+                resetGenomeCellType(nodes[range.nodeStart + j], type);
+                value = nodes[range.nodeStart + j];
+            }
+            value.geneIndex = i;
+            value.nodeIndex = j;
+            value.cell.geneIndex = ushort(i);
+            value.cell.nodeIndex = ushort(j);
+            nodes[start + j] = value;
+            constructors[start + j] = constructor;
+        }
+        ranges[geneIndex].nodeStart = start;
+        nodeCounts[geneIndex] = range.nodeCount;
+        rebuildGenomeShape(genes[geneIndex], nodes + start, range.nodeCount);
+        count += range.nodeCount;
+    }
+    genome.nodeCount = count;
+    for (uint i = 0; i < genome.nodeCount; ++i)
+    {
+        device auto& cell = nodes[genome.nodeStart + i].cell;
+        if ((cell.flags & BIOLOGY_CONSTRUCTOR) != 0 && cell.constructorGeneIndex < genome.geneCount)
+        {
+            cell.constructorNodeCount = ranges[genome.geneStart + cell.constructorGeneIndex].nodeCount;
+        }
+    }
+    return total;
+}
+
 kernel void mutateConstructorGenomes(
     device const CellStateData* cells [[buffer(0)]],
     device CreatureStateData* creatures [[buffer(1)]],
@@ -639,6 +737,7 @@ kernel void mutateConstructorGenomes(
         total += mutateGenomeCustomization(nodes + nodeStart, source.nodeCount, source.rates.customization, arguments, random);
         total += mutateGenomeVoids(clone, ranges, constructors, nodes, genes, random);
         total += mutateGenomeConstructors(clone, ranges, constructors, nodes, random);
+        total += mutateGenomeNodeRemovals(clone, ranges, constructors, nodeCounts, genes, nodes, random);
         for (uint j = 0; j < clone.nodeCount; ++j)
         {
             device auto& node = nodes[nodeStart + j];
@@ -659,7 +758,7 @@ kernel void mutateConstructorGenomes(
                 clone.entryCount += MEMORY_ENTRY_LIMIT;
             }
         }
-        auto delta = total / float(max(1u, source.nodeCount));
+        auto delta = total / float(max(1u, clone.nodeCount));
         randomStates[i] = random;
         creature.accumulatedMutations += delta;
         creature.accumulatedMutationsInLineage += delta;
