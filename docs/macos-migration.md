@@ -4506,6 +4506,52 @@ duplicate gene, delete gene, and swap gene. Active meta-mutations remain gated.
 Original-scene minute-long runs and sustained GUI responsiveness are still
 unverified.
 
+## Gene rollout and compaction
+
+The roll-out-gene and compact-gene operators now run on Metal in CUDA order,
+after section copying and moving. Rollout uses the greatest common divisor of
+finite constructor concatenation counts, skips injector-referenced and empty
+genes, and rejects repetition beyond 2,000 nodes. It divides finite builder
+counts and marks the first node of every repeated copy as a construction
+restart. Infinite concatenations remain infinite. Compaction retains the prefix
+before the first noninitial restart when its size divides the gene length,
+multiplies finite builder counts within the shared 100-concatenation limit,
+and skips injector-referenced genes. The discarded copies need not have
+identical payloads, matching CUDA.
+
+Rollout calculates actual copy counts on the GPU, distributes existing nodes
+backward into their final gene blocks, adjusts constructors once, and expands
+each selected gene once. This avoids repeatedly shifting the entire remaining
+genome. Compaction checks live references after earlier genes are shortened,
+so a discarded injector or high-repeat constructor stops constraining later
+genes. Shapes, indices, constructor caches, and exposed void boundaries are
+refreshed after both operators.
+
+Host allocation derives conservative limits from existing finite constructor
+counts and earlier constructor mutations, including retargeting and newly
+enabled constructors. Memory-entry bounds account for repeated memory nodes
+even when earlier node-capacity reservations already cover the growth. Each
+retained memory-node copy gets independent packed storage. Readback applies
+the same total-node bound and reconstructs the changed constructor records.
+Mutation accounting normalizes the combined structural cost before graph
+cleanup.
+
+Twelve new GPU cases cover common divisors, infinite and self-building
+constructors, payload preservation, round trips, guards, live-reference order,
+earlier constructor mutations, independent memory capacity, combined section
+operations, and 1,000 small genes. All twelve passed with Metal API and shader
+validation enabled. The final check peaked at 692 MiB process footprint, with normal memory
+pressure and no additional swap. The eight original CUDA rollout/compaction
+tests passed on the authorized NVIDIA GPU. Reports are under
+`build-agent-tools/local-stability/mutation-support/`.
+
+The complete native app and CLI build, all 46 Metal/rendering test groups, and
+all 125 constructor-birth cases passed after these changes.
+
+Four structural operators remain gated: add gene, duplicate gene, delete gene,
+and swap gene. Active meta-mutations, original-scene minute-long runs, and
+sustained GUI responsiveness remain open.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

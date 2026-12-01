@@ -35,7 +35,7 @@ namespace AlienMetal
     {
         for (UInt i = 0; i < 12; ++i)
         {
-            if (i >= 6 && rates.structural[i] > 0)
+            if (i >= 8 && rates.structural[i] > 0)
             {
                 return true;
             }
@@ -55,6 +55,78 @@ namespace AlienMetal
             result = std::min<std::uint64_t>(GENOME_MAX_MUTATED_NODES, result * 2 + 1);
         }
         return UInt(result);
+    }
+
+    inline std::uint64_t maximumRepeatedGenomeNodes(
+        std::span<UInt const> counts,
+        std::span<ConstructorNodeData const> constructors,
+        MutationRatesData const& rates,
+        std::uint64_t preceding,
+        UInt* repeatFactor = nullptr)
+    {
+        if (repeatFactor != nullptr)
+        {
+            *repeatFactor = 1;
+        }
+        if (rates.structural[6] <= 0)
+        {
+            return preceding;
+        }
+        std::vector<UInt> factors(counts.size());
+        bool finite = false;
+        UInt maximumFactor = 1;
+        for (auto const& constructor : constructors)
+        {
+            if (constructor.available != 0 && constructor.geneIndex < counts.size() && constructor.numConcatenations != 0x7fffffffu)
+            {
+                finite = true;
+                auto& factor = factors.at(constructor.geneIndex);
+                factor = std::max(factor, constructor.numConcatenations);
+                maximumFactor = std::max(maximumFactor, factor);
+            }
+        }
+        bool changeValues = false;
+        bool retarget = false;
+        bool toggle = false;
+        for (auto const& mutation : rates.constructors)
+        {
+            if (mutation[0] > 0)
+            {
+                changeValues |= mutation[1] > 0;
+                retarget |= mutation[2] > 0;
+                toggle |= mutation[3] > 0;
+            }
+        }
+        if (changeValues && (finite || toggle))
+        {
+            maximumFactor = std::max(maximumFactor, UInt(GENOME_MAX_MUTATED_CONCATENATIONS));
+        }
+        maximumFactor = std::min(maximumFactor, UInt(GENOME_MAX_MUTATED_NODES));
+        if (repeatFactor != nullptr)
+        {
+            *repeatFactor = maximumFactor;
+        }
+        std::uint64_t total = 0;
+        for (std::size_t i = 0; i < counts.size(); ++i)
+        {
+            auto factor = factors.at(i);
+            if (retarget)
+            {
+                factor = maximumFactor;
+            }
+            else if (changeValues && (factor > 0 || (toggle && i == 0)))
+            {
+                factor = std::max(factor, UInt(GENOME_MAX_MUTATED_CONCATENATIONS));
+            }
+            factor = std::max(factor, UInt(1));
+            auto count = std::uint64_t(maximumMutatedGeneNodes(counts[i], rates));
+            if (rates.structural[4] > 0 || rates.structural[5] > 0)
+            {
+                count = std::max<std::uint64_t>(counts[i], std::min<std::uint64_t>(GENOME_MAX_MUTATED_NODES, preceding));
+            }
+            total += std::max(count, std::min<std::uint64_t>(GENOME_MAX_MUTATED_NODES, count * factor));
+        }
+        return std::min(total, preceding * maximumFactor);
     }
 
     inline bool isValidGenomeState(GenomeStateData const& state)

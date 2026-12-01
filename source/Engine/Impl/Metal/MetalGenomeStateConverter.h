@@ -238,14 +238,30 @@ namespace AlienMetal
                 }
                 auto genome = description._genomes.at(ancestor->second);
                 std::uint64_t maximumNodes = 0;
+                std::uint64_t nodeLimit = 0;
+                std::vector<UInt> originalCounts;
+                std::vector<ConstructorNodeData> originalConstructors;
                 for (auto const& gene : genome._genes)
                 {
+                    nodeLimit += std::max<std::uint64_t>(gene._nodes.size(), GENOME_MAX_MUTATED_NODES);
                     maximumNodes += maximumMutatedGeneNodes(UInt(gene._nodes.size()), state.rates);
+                    if (state.rates.structural[6] > 0)
+                    {
+                        originalCounts.push_back(UInt(gene._nodes.size()));
+                        for (auto const& node : gene._nodes)
+                        {
+                            if (node._constructor)
+                            {
+                                originalConstructors.push_back({1, UInt(node._constructor->_geneIndex), 0, UInt(node._constructor->_numConcatenations), 0, 0});
+                            }
+                        }
+                    }
                 }
                 if (state.rates.structural[4] > 0)
                 {
-                    maximumNodes *= 2;
+                    maximumNodes = std::min(maximumNodes * 2, nodeLimit);
                 }
+                maximumNodes = maximumRepeatedGenomeNodes(originalCounts, originalConstructors, state.rates, maximumNodes);
                 if (state.nodeCount > maximumNodes)
                 {
                     throw std::invalid_argument("Metal mutated genome exceeds its node allocation bound");
@@ -277,7 +293,7 @@ namespace AlienMetal
                 genome._resistanceToInjection = state.resistanceToInjection != 0;
                 genome._applyMetaMutations = state.applyMetaMutations != 0;
                 genome._mutationRates = fromMutationRatesData(state.rates);
-                auto nodeMutations = std::ranges::any_of(std::span(state.rates.structural, 6), [](float rate) { return rate > 0; });
+                auto nodeMutations = std::ranges::any_of(std::span(state.rates.structural, 8), [](float rate) { return rate > 0; });
                 auto constructorMutations = nodeMutations || state.rates.constructors[0][0] > 0 || state.rates.constructors[1][0] > 0;
                 if (constructorMutations && constructors.size() != nodes.size())
                 {
@@ -306,11 +322,13 @@ namespace AlienMetal
                     {
                         auto& gene = genome._genes.at(i);
                         auto original = UInt(gene._nodes.size());
-                        auto minimum = state.rates.structural[2] > 0 || state.rates.structural[3] > 0 || state.rates.structural[5] > 0
+                        auto minimum =
+                            state.rates.structural[2] > 0 || state.rates.structural[3] > 0 || state.rates.structural[5] > 0 || state.rates.structural[7] > 0
                             ? std::min(original, UInt(1))
                             : original;
-                        auto maximum = state.rates.structural[4] > 0 || state.rates.structural[5] > 0 ? std::max(original, UInt(GENOME_MAX_MUTATED_NODES))
-                                                                                                      : maximumMutatedGeneNodes(original, state.rates);
+                        auto maximum = state.rates.structural[4] > 0 || state.rates.structural[5] > 0 || state.rates.structural[6] > 0
+                            ? std::max(original, UInt(GENOME_MAX_MUTATED_NODES))
+                            : maximumMutatedGeneNodes(original, state.rates);
                         if (nodeCounts.at(i) < minimum || nodeCounts.at(i) > maximum)
                         {
                             throw std::invalid_argument("Metal mutated node count exceeds its permitted structural bounds");

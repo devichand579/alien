@@ -4303,6 +4303,27 @@ namespace AlienMetal
                     sectionGeneCapacity = std::max(sectionGeneCapacity, std::uint64_t(found->geneCount));
                     newEntries = std::min(newEntries, precedingEntries + (newNodes - precedingNodes) * MEMORY_ENTRY_LIMIT);
                 }
+                if (found->rates.structural[6] > 0 || found->rates.structural[7] > 0)
+                {
+                    auto ranges = static_cast<ConstructorGeneData const*>(constructorGenes.contents);
+                    auto constructors = static_cast<ConstructorNodeData const*>(constructorNodes.contents);
+                    std::vector<UInt> counts;
+                    if (found->rates.structural[6] > 0)
+                    {
+                        counts.reserve(found->geneCount);
+                        for (UInt gene = 0; gene < found->geneCount; ++gene)
+                        {
+                            counts.push_back(ranges[found->geneStart + gene].nodeCount);
+                        }
+                    }
+                    auto before = newNodes - precedingNodes;
+                    UInt repeatFactor = 1;
+                    auto after =
+                        maximumRepeatedGenomeNodes(counts, std::span(constructors + found->nodeStart, found->nodeCount), found->rates, before, &repeatFactor);
+                    newNodes += after - before;
+                    auto entries = (newEntries - precedingEntries) * repeatFactor + std::uint64_t(found->geneCount) * 2 * MEMORY_ENTRY_LIMIT;
+                    newEntries = precedingEntries + std::min(entries, after * MEMORY_ENTRY_LIMIT);
+                }
             }
             if (std::max({newGenomes, newGenes, newNodes, newEntries}) >= INVALID_INDEX)
             {

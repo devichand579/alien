@@ -590,7 +590,8 @@ inline float mutateGenomeConstructors(thread const GenomeStateData& genome, devi
                     constructor.numBranches = mutateGenomePropertyInteger(constructor.numBranches, 1, 6, sigma, random, total);
                     if (constructor.numConcatenations != 0x7fffffffu)
                     {
-                        constructor.numConcatenations = mutateGenomePropertyInteger(constructor.numConcatenations, 1, 100, sigma, random, total);
+                        constructor.numConcatenations =
+                            mutateGenomePropertyInteger(constructor.numConcatenations, 1, int(GENOME_MAX_MUTATED_CONCATENATIONS), sigma, random, total);
                     }
                     mutateGenomePropertyFlag(constructor.separation, 1u, enumProbability, random, total);
                 }
@@ -742,6 +743,7 @@ inline float mutateGenomeNodeRemovals(
 }
 
 #include "GenomeNodeSectionKernels.metal"
+#include "GenomeRepeatKernels.metal"
 
 kernel void mutateConstructorGenomes(
     device const CellStateData* cells [[buffer(0)]],
@@ -871,6 +873,11 @@ kernel void mutateConstructorGenomes(
             {
                 return;
             }
+        }
+        total += mutateGenomeRepetitions(clone, ranges, constructors, nodeCounts, genes, nodes, graphScratch, arguments, random, result);
+        if (result[4] != 0)
+        {
+            return;
         }
         for (uint j = 0; j < clone.nodeCount; ++j)
         {
