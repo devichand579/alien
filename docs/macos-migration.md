@@ -4965,6 +4965,67 @@ remains a memory and throughput target. More than one million objects, at least
 two million objects throughout 15 minutes, and usable large-scene GUI controls
 are still required for the end goal.
 
+## Reserve energy storage from actual emissions
+
+The Metal backend previously reserved energy slots for every possible emitter on
+an object step, including operators that emitted no particles. On original cloud
+resource 139 this reserved approximately 8.09 million slots for about 14,000 live
+energy particles. Replacing those planes together and scanning reserved slots
+created unnecessary memory peaks and GPU work.
+
+Energy compaction now completes the producer phase when the conservative bound
+exceeds available capacity, reads the actual GPU emission counters, and reserves
+space for the existing particles plus those emissions. No operator, emission, or
+particle is discarded. Growth spare is capped at 65,536 slots, replacement planes
+are adopted in 64 MiB groups (a larger individual plane is copied alone), and live
+particle, metadata, random, and already-produced split-child prefixes survive
+growth. Disabled splitting does not allocate full child planes. Split,
+transformation, and compaction scans cover the current input count independently
+of the reserved capacity. Enabling transformation on an already-uploaded energy
+population also provisions its input and scratch before dispatch.
+
+The complete native app/CLI build and all 53 lightweight CTest groups passed,
+peaking at 745.11 MiB with normal pressure and unchanged swap. The final 12 energy,
+emission-producer, worker, settings, and constructor groups passed with Metal API
+and shader validation, peaking at 921.17 MiB with normal pressure and no added swap.
+The three heavy reference/comparator groups were excluded. New regressions check
+131,072 split families growing to 524,288 particles, including every original
+parent's random stream, and late attacker-cost reservation after an existing
+energy population was uploaded without attackers.
+
+Original resource 139 retained its active physics and mutations for these GPU
+runs on the M5 Pro with 24 GiB unified RAM. Loading and saving are excluded from
+the simulation times; peak process footprint includes them:
+
+| Run | GPU steps | Simulation wall time | Final objects | Peak process footprint |
+| --- | ---: | ---: | ---: | ---: |
+| CLI eight steps and save | 8 | 3.786 s | 806,523 | 4,541.60 MiB |
+| CLI 32 steps and save | 32 | 15.420 s | 806,538 | 4,542.16 MiB |
+| Background worker one minute and save | 126 | 60.182 s | 806,730 | 4,482.75 MiB |
+
+All runs completed under a 6 GiB process ceiling with normal system pressure and
+no added swap. The minute run stayed between 806,510 and 806,735 objects. Its
+first/last-quarter median simulation footprint was 3,705.27/3,709.21 MiB; this short
+window does not establish long-term stability. Energy capacity stayed at 28,402
+slots and ended with 14,701 live particles. Saving took 5.873 seconds.
+
+The production GPU CLI reloaded and re-saved the minute checkpoint without
+advancing it, peaking at 4,559.93 MiB. A separate comparison matched world size,
+timestep, parameters, and all 719,558,751 encoded content bytes after sorting only
+energy IDs, at a 2,696.97 MiB peak. Against the original input, only the runtime
+external-energy pool and four moving-layer x coordinates changed; all configured
+rates were retained. These checks also had normal pressure and no added swap.
+Reports and checkpoints are under
+`build-agent-tools/local-stability/energy-growth/`, with `actual-energy-` resource
+reports under `larger-scenes/` and `mutation-support/`.
+
+This is a memory milestone, not the large-scene performance target. The minute
+probe uses the production facade and persistence path, not the complete GUI.
+Throughput remains approximately 2.1 steps per second at 806,000 objects, with CPU
+scene refresh still a significant cost. More than one million objects, at least
+two million objects throughout 15 continuous minutes, and responsive GUI controls
+remain unverified.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

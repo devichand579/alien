@@ -628,6 +628,59 @@ namespace
         }
     }
 
+    void largeEnergyGrowthPreservesEveryParentAndItsRandomStream()
+    {
+        constexpr UInt COUNT = 131072;
+        auto config = splittingSettings();
+        config.particleSplitEnergy.fill(400);
+        std::vector<EnergyParticle> input(COUNT);
+        for (UInt i = 0; i < COUNT; ++i)
+        {
+            input.at(i) = {{10 + float(i % 32), 20 + float((i / 32) % 32)}, {0.3f, 0.2f}, 1000, i % COLOR_COUNT};
+        }
+        MetalPhysics physics(config);
+        physics.setEnergyParticles(input);
+        physics.step(2);
+        auto output = physics.getEnergyParticles();
+        auto ids = physics.getEnergyIds();
+        require(output.size() == 4 * COUNT && ids.size() == output.size(), "Large energy growth lost a split family");
+        for (UInt i = 0; i < COUNT; ++i)
+        {
+            auto index = 4 * std::size_t(i);
+            require(ids.at(index) == i + 1 && ids.at(index + 1) == 2 * COUNT + 1 + 2 * i
+                    && ids.at(index + 2) == COUNT + 1 + i && ids.at(index + 3) == 2 * COUNT + 2 + 2 * i,
+                "Large energy growth changed a parent or child identity");
+            auto random = makeRandom(config.randomSeed ^ UInt64(i + 1), i + 1);
+            auto position = input.at(i).position;
+            auto velocity = input.at(i).velocity;
+            float energy = 1000;
+            for (int step = 0; step < 2; ++step)
+            {
+                position.x += config.timestepSize * velocity.x;
+                position.y += config.timestepSize * velocity.y;
+                randomUnit(random);
+                auto angle = randomUnit(random) * (2 * std::numbers::pi_v<float>);
+                Float2 direction{std::sin(angle), -std::cos(angle)};
+                energy *= 0.5f;
+                position.x -= direction.x / 5;
+                position.y -= direction.y / 5;
+                velocity.x -= direction.x * (config.radiationVelocityPerturbation / (energy + 1));
+                velocity.y -= direction.y * (config.radiationVelocityPerturbation / (energy + 1));
+            }
+            near(output.at(index).position.x, position.x);
+            near(output.at(index).position.y, position.y);
+            near(output.at(index).velocity.x, velocity.x);
+            near(output.at(index).velocity.y, velocity.y);
+            for (std::size_t child = 0; child < 4; ++child)
+            {
+                near(output.at(index + child).energy, 250);
+                require(output.at(index + child).color == input.at(i).color, "Large energy growth lost a particle color");
+            }
+        }
+        physics.step();
+        require(physics.getEnergyIds() == ids, "Large reserved energy storage changed the population without a split");
+    }
+
     void splitChildrenClearHistoryAndAbsorbedParentsDoNotSplit()
     {
         auto config = splittingSettings();
@@ -744,6 +797,7 @@ int main()
         {"split boundaries and thresholds", splittingWrapsBothChildrenAndUsesStrictColorThresholds},
         {"newborn cadence and growth", newbornsWaitAndPopulationGrowthKeepsIdsUnique},
         {"multi-block splitting", splittingAcrossScanBlocksPreservesEveryParent},
+        {"large energy growth and random streams", largeEnergyGrowthPreservesEveryParentAndItsRandomStream},
         {"split absorption history", splitChildrenClearHistoryAndAbsorbedParentsDoNotSplit},
         {"split random state persistence", randomStreamsSurviveCompactionAndStepBatching},
         {"entity ID exhaustion", idExhaustionNeverReusesOrWrapsChildIds}};

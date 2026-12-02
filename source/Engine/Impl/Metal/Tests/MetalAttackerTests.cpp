@@ -112,6 +112,37 @@ namespace
         return result;
     }
 
+    void lateCostReservationPreservesEnergyUploadedBeforeAttackers()
+    {
+        auto config = settings();
+        config.attackerEnergyCost.fill(5);
+        MetalPhysics physics(config);
+        std::vector<EnergyParticle> input(1025);
+        std::vector<UInt64> ids;
+        for (std::size_t i = 0; i < input.size(); ++i)
+        {
+            input.at(i) = {{100, 100}, {}, 10, UInt(i % COLOR_COUNT)};
+            ids.push_back(10000 + i);
+        }
+        physics.setEnergyParticles(input, ids, 1000000);
+        auto scene = freePair();
+        scene.upload(physics);
+        physics.step();
+        auto expectedIds = ids;
+        expectedIds.push_back(1000000);
+        require(physics.getEnergyIds() == expectedIds, "Late attacker cost reservation lost existing energy IDs or the emitted cost");
+        auto output = physics.getEnergyParticles();
+        require(output.size() == input.size() + 1, "Late attacker cost reservation changed the energy population");
+        for (std::size_t i = 0; i < input.size(); ++i)
+        {
+            near(output.at(i).position.x, 100);
+            near(output.at(i).position.y, 100);
+            near(output.at(i).energy, 10);
+            require(output.at(i).color == input.at(i).color, "Late attacker cost reservation lost an existing energy color");
+        }
+        near(output.back().energy, 5);
+    }
+
     void freeTransferAndEvents()
     {
         auto scene = freePair();
@@ -687,6 +718,7 @@ namespace
 int main()
 {
     std::vector<std::pair<std::string, std::function<void()>>> tests{
+        {"late cost reservation preserves existing energy", lateCostReservationPreservesEnergyUploadedBeforeAttackers},
         {"Free-cell transfer, channels and events", freeTransferAndEvents},
         {"Strict free-cell withdrawal rollback", freeExactWithdrawalRollsBackButPublishesAttack},
         {"Trigger, state and raw-energy gates", triggerReadinessAndRawThreshold},

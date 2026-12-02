@@ -1453,7 +1453,7 @@ namespace AlienMetal
             }
             if (candidate.enableEnergyTransformation)
             {
-                growScratch(transformationFlags, std::size_t(energyCapacity) * sizeof(UInt));
+                growScratch(transformationFlags, std::size_t(std::max(energyCapacity, energyCount)) * sizeof(UInt));
             }
             auto& pool = *static_cast<BudgetState*>(budgetState.contents);
             auto energy = settings.externalEnergy != budgetToFloat(pool.energy) ? budgetFromFloat(settings.externalEnergy) : pool.energy;
@@ -2489,11 +2489,6 @@ namespace AlienMetal
                 }
                 capacity *= 2;
             }
-            if (enableRadiation)
-            {
-                capacity += parameters.particleCount;
-            }
-            capacity += sourceBirthCapacity;
             if (capacity >= INVALID_INDEX)
             {
                 throw std::length_error("Metal energy births exceed the index limit");
@@ -2515,7 +2510,7 @@ namespace AlienMetal
             auto newChildRandom = makeBuffer(enableEnergySplitting ? capacity * sizeof(RandomState) : 0);
             auto newSplitResult = makeBuffer(2 * sizeof(UInt));
             auto newTransformationFlags = makeBuffer(enableEnergyTransformation ? capacity * sizeof(UInt) : 0);
-            auto newScanLevels = makeScanLevels(UInt(capacity));
+            auto newScanLevels = makeScanLevels(UInt(source.size()));
             if (!source.empty())
             {
                 std::memcpy(newParticles.contents, source.data(), source.size_bytes());
@@ -2602,17 +2597,22 @@ namespace AlienMetal
 
         bool hasMuscles() const { return enableMuscles && (muscleCount != 0 || enableSameCreatureConstruction); }
 
-        void reserveEnergyCapacity()
+        bool usesEnergyCompaction() const
         {
-            if (!enableEnergySplitting && !enableRadiation && !hasAttackers() && !hasInjectors() && !hasMuscles() && !enableInstantCellRemoval
-                && !enableEnergyTransformation && sourceBirthCapacity == 0)
-            {
-                return;
-            }
+            return enableEnergyMerging || enableEnergyAbsorption || enableEnergySplitting || enableRadiation || hasAttackers() || hasInjectors()
+                || hasMuscles() || enableInstantCellRemoval || enableEnergyTransformation || sourceBirthCapacity != 0;
+        }
+
+        std::uint64_t maximumEnergyPopulation() const
+        {
             auto objectLimit = std::uint64_t(parameters.particleCount) * (enableSameCreatureConstruction ? 2u : 1u);
-            auto required = std::uint64_t(energyCount) * (enableEnergySplitting ? 2 : 1) + (enableRadiation ? objectLimit : 0) + sourceBirthCapacity
+            return std::uint64_t(energyCount) * (enableEnergySplitting ? 2 : 1) + (enableRadiation ? objectLimit : 0) + sourceBirthCapacity
                 + (hasAttackers() ? objectLimit : 0) + (hasInjectors() ? objectLimit : 0) + (hasMuscles() ? objectLimit : 0)
                 + (enableInstantCellRemoval ? objectLimit : 0);
+        }
+
+        void reserveEnergyCapacity(std::uint64_t required)
+        {
             if (required >= INVALID_INDEX)
             {
                 throw std::length_error("Metal energy splitting exceeds the index limit");
@@ -2621,66 +2621,100 @@ namespace AlienMetal
             {
                 return;
             }
-            auto spare = std::max(std::uint64_t(1), std::uint64_t(energyCapacity) / 4);
+            constexpr std::uint64_t MAX_GROWTH_SPARE = 65536;
+            constexpr std::size_t REPLACEMENT_BATCH_BYTES = 64 * 1024 * 1024;
+            auto spare = std::max(std::uint64_t(1), std::min(std::uint64_t(energyCapacity) / 4, MAX_GROWTH_SPARE));
             auto capacity = UInt(std::min(std::uint64_t(INVALID_INDEX - 1), std::max(required, std::uint64_t(energyCapacity) + spare)));
-            auto newParticles = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
-            auto newMetadata = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
-            auto newRandom = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
-            auto newOutput = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
-            auto newMetadataOutput = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
-            auto newRandomOutput = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
-            auto newChildren = makeBuffer(std::size_t(capacity) * sizeof(EnergyParticle));
-            auto newChildMetadata = makeBuffer(std::size_t(capacity) * sizeof(EnergyMetadata));
-            auto newChildRandom = makeBuffer(std::size_t(capacity) * sizeof(RandomState));
-            auto newCounts = makeBuffer(std::size_t(capacity) * sizeof(UInt));
-            auto newLocks = makeBuffer(std::size_t(capacity) * sizeof(UInt));
-            auto newSuppression = makeBuffer(std::size_t(capacity) * sizeof(UInt));
-            auto newFlags = makeBuffer(std::size_t(capacity) * sizeof(UInt));
-            auto newDirections = makeBuffer(std::size_t(capacity) * sizeof(Float2));
-            auto newTransformationFlags = makeBuffer(enableEnergyTransformation ? std::size_t(capacity) * sizeof(UInt) : 0);
-            auto newLevels = makeScanLevels(capacity);
-            auto commands = makeCommandBuffer();
-            auto blit = [commands blitCommandEncoder];
-            if (blit == nil)
+            struct BufferGrowth
             {
-                throw std::runtime_error("Could not create a Metal energy growth encoder");
-            }
-            if (energyCount != 0)
+                id<MTLBuffer> __strong* target;
+                std::size_t bytes;
+                std::size_t copied;
+            };
+            std::vector<BufferGrowth> growths;
+            auto grow = [&](id<MTLBuffer> __strong& buffer, std::size_t stride, UInt copied = 0)
             {
-                [blit copyFromBuffer:energyParticles
-                         sourceOffset:0
-                             toBuffer:newParticles
-                    destinationOffset:0
-                                 size:std::size_t(energyCount) * sizeof(EnergyParticle)];
-                [blit copyFromBuffer:energyMetadata
-                         sourceOffset:0
-                             toBuffer:newMetadata
-                    destinationOffset:0
-                                 size:std::size_t(energyCount) * sizeof(EnergyMetadata)];
-                [blit copyFromBuffer:energyRandomStates
-                         sourceOffset:0
-                             toBuffer:newRandom
-                    destinationOffset:0
-                                 size:std::size_t(energyCount) * sizeof(RandomState)];
+                auto bytes = std::max(std::size_t(capacity) * stride, sizeof(NeuralNetworkData));
+                if (bytes > buffer.length)
+                {
+                    growths.push_back({&buffer, bytes, std::size_t(copied) * stride});
+                }
+            };
+            grow(energyParticles, sizeof(EnergyParticle), energyCount);
+            grow(energyMetadata, sizeof(EnergyMetadata), energyCount);
+            grow(energyRandomStates, sizeof(RandomState), energyCount);
+            grow(energyOutput, sizeof(EnergyParticle));
+            grow(energyMetadataOutput, sizeof(EnergyMetadata));
+            grow(energyRandomOutput, sizeof(RandomState));
+            grow(energyChildren, enableEnergySplitting ? sizeof(EnergyParticle) : 0, enableEnergySplitting ? energyCount : 0);
+            grow(energyChildMetadata, enableEnergySplitting ? sizeof(EnergyMetadata) : 0, enableEnergySplitting ? energyCount : 0);
+            grow(energyChildRandomStates, enableEnergySplitting ? sizeof(RandomState) : 0, enableEnergySplitting ? energyCount : 0);
+            grow(energyCounts, sizeof(UInt));
+            grow(energyLocks, sizeof(UInt));
+            grow(mergeSuppressedAbsorption, sizeof(UInt));
+            grow(energySplitFlags, sizeof(UInt), enableEnergySplitting ? energyCount : 0);
+            grow(energySplitDirections, enableEnergySplitting ? sizeof(Float2) : 0);
+            grow(transformationFlags, enableEnergyTransformation ? sizeof(UInt) : 0);
+            if (profileSteps)
+            {
+                std::uint64_t addedBytes = 0;
+                std::size_t largest = 0;
+                for (auto const& growth : growths)
+                {
+                    addedBytes += growth.bytes - (*growth.target).length;
+                    largest = std::max(largest, growth.bytes);
+                }
+                std::clog << "metal_energy_growth_profile timestep=" << timestep << " old_capacity=" << energyCapacity << " required=" << required
+                          << " new_capacity=" << capacity << " buffers=" << growths.size() << " added_mib=" << double(addedBytes) / (1024 * 1024)
+                          << " largest_replacement_mib=" << double(largest) / (1024 * 1024) << std::endl;
             }
-            [blit endEncoding];
-            complete(commands);
-            energyParticles = newParticles;
-            energyMetadata = newMetadata;
-            energyRandomStates = newRandom;
-            energyOutput = newOutput;
-            energyMetadataOutput = newMetadataOutput;
-            energyRandomOutput = newRandomOutput;
-            transformationFlags = newTransformationFlags;
-            energyChildren = newChildren;
-            energyChildMetadata = newChildMetadata;
-            energyChildRandomStates = newChildRandom;
-            energyCounts = newCounts;
-            energyLocks = newLocks;
-            mergeSuppressedAbsorption = newSuppression;
-            energySplitFlags = newFlags;
-            energySplitDirections = newDirections;
-            energyScanLevels = std::move(newLevels);
+            std::size_t next = 0;
+            while (next < growths.size())
+            {
+                @autoreleasepool
+                {
+                    struct BufferReplacement
+                    {
+                        id<MTLBuffer> __strong* target;
+                        id<MTLBuffer> replacement;
+                    };
+                    std::vector<BufferReplacement> replacements;
+                    id<MTLCommandBuffer> commands = nil;
+                    id<MTLBlitCommandEncoder> blit = nil;
+                    std::size_t batchBytes = 0;
+                    do
+                    {
+                        auto const& growth = growths.at(next);
+                        auto replacement = makeBuffer(growth.bytes);
+                        if (growth.copied != 0)
+                        {
+                            if (commands == nil)
+                            {
+                                commands = makeCommandBuffer();
+                                blit = [commands blitCommandEncoder];
+                                if (blit == nil)
+                                {
+                                    throw std::runtime_error("Could not create a Metal energy growth encoder");
+                                }
+                            }
+                            [blit copyFromBuffer:*growth.target sourceOffset:0 toBuffer:replacement destinationOffset:0 size:growth.copied];
+                        }
+                        replacements.push_back({growth.target, replacement});
+                        batchBytes += growth.bytes;
+                        ++next;
+                    } while (next < growths.size() && growths.at(next).bytes <= REPLACEMENT_BATCH_BYTES
+                             && batchBytes <= REPLACEMENT_BATCH_BYTES - growths.at(next).bytes);
+                    if (commands != nil)
+                    {
+                        [blit endEncoding];
+                        complete(commands);
+                    }
+                    for (auto const& replacement : replacements)
+                    {
+                        *replacement.target = replacement.replacement;
+                    }
+                }
+            }
             energyCapacity = capacity;
         }
 
@@ -3183,17 +3217,77 @@ namespace AlienMetal
             }
         }
 
-        void encodeEnergyCompaction(id<MTLCommandBuffer> commands)
+        id<MTLCommandBuffer> encodeEnergyCompaction(id<MTLCommandBuffer> commands)
         {
             if (!enableEnergyMerging && !enableEnergyAbsorption && !enableEnergySplitting && !enableRadiation && !hasAttackers() && !hasInjectors()
                 && !hasMuscles() && !enableInstantCellRemoval && !enableEnergyTransformation && sourceBirthCapacity == 0)
             {
-                return;
+                return commands;
+            }
+            if (maximumEnergyPopulation() > energyCapacity)
+            {
+                complete(commands);
+                std::uint64_t required = energyCount;
+                auto addEmissions = [&](id<MTLBuffer> result, UInt limit)
+                {
+                    UInt emitted = 0;
+                    std::memcpy(&emitted, result.contents, sizeof(emitted));
+                    if (emitted > limit)
+                    {
+                        throw std::runtime_error("Metal energy emission count exceeds its producer population");
+                    }
+                    required += emitted;
+                };
+                if (enableEnergySplitting)
+                {
+                    addEmissions(energySplitResult, energyCount);
+                }
+                if (enableRadiation)
+                {
+                    addEmissions(radiationResult, parameters.particleCount);
+                }
+                if (sourceBirthCapacity != 0)
+                {
+                    addEmissions(inflowResult, sourceBirthCapacity);
+                }
+                if (hasInjectors())
+                {
+                    addEmissions(injectorResult, parameters.particleCount);
+                }
+                if (hasAttackers())
+                {
+                    addEmissions(attackerCostResult, parameters.particleCount);
+                }
+                if (hasMuscles())
+                {
+                    addEmissions(muscleCostResult, parameters.particleCount);
+                }
+                if (enableInstantCellRemoval)
+                {
+                    addEmissions(removalResult, parameters.particleCount);
+                }
+                if (profileSteps)
+                {
+                    std::clog << "metal_energy_reservation_profile timestep=" << timestep << " live_input=" << energyCount
+                              << " required=" << required << " capacity=" << energyCapacity << std::endl;
+                }
+                reserveEnergyCapacity(required);
+                commands = makeCommandBuffer();
             }
             EnergyParameters arguments{parameters, energyCount, energyCapacity};
             if (energyCount != 0)
             {
-                encodeArguments(commands, energyCountPipeline, energyCapacity, {energyMetadata, energyCounts, energySplitFlags, energySplitResult}, arguments);
+                if (!enableEnergySplitting)
+                {
+                    auto blit = [commands blitCommandEncoder];
+                    if (blit == nil)
+                    {
+                        throw std::runtime_error("Could not create a Metal energy count encoder");
+                    }
+                    [blit fillBuffer:energySplitFlags range:NSMakeRange(0, std::size_t(energyCount) * sizeof(UInt)) value:0];
+                    [blit endEncoding];
+                }
+                encodeArguments(commands, energyCountPipeline, energyCount, {energyMetadata, energyCounts, energySplitFlags, energySplitResult}, arguments);
                 encodePrefixScan(commands, energyCounts, energyScanLevels);
                 encodeArguments(
                     commands,
@@ -3325,6 +3419,7 @@ namespace AlienMetal
                      energyRandomOutput,
                      removalFinalCount});
             }
+            return commands;
         }
 
         InflowParameters makeInflowParameters() const
@@ -3416,7 +3511,7 @@ namespace AlienMetal
             encodeArguments(
                 commands,
                 energySplitProposalPipeline,
-                energyCapacity,
+                energyCount,
                 {energyParticles, energyMetadata, energyRandomStates, energySplitFlags, energySplitDirections},
                 arguments);
             encodePrefixScan(commands, energySplitFlags, energyScanLevels);
@@ -3451,7 +3546,7 @@ namespace AlienMetal
                 (usesConnectionSlots() ? 1u : 0u) | (enableRadiation ? 2u : 0u) | (enableRigidity ? 4u : 0u),
                 0};
             std::ranges::copy(normalCellEnergy, arguments.thresholds);
-            encodeArguments(commands, transformationProposalPipeline, energyCapacity, {energyParticles, energyMetadata, transformationFlags}, arguments);
+            encodeArguments(commands, transformationProposalPipeline, energyCount, {energyParticles, energyMetadata, transformationFlags}, arguments);
             encodePrefixScan(commands, transformationFlags, energyScanLevels);
             encodeArguments(
                 commands,
@@ -3579,6 +3674,10 @@ namespace AlienMetal
                 maxObjectId = std::max(maxObjectId, nextEntityId + births - 1u);
             }
             nextEntityId += births;
+            if (energyCount != count)
+            {
+                energyScanLevels = makeScanLevels(count);
+            }
             energyCount = count;
             if (transformed.at(1) == 2)
             {
@@ -5270,7 +5369,10 @@ namespace AlienMetal
                 state.constructorBirthCounts = {};
                 state.constructorBirthError = 0;
                 state.reserveCreatureCapacity();
-                state.reserveEnergyCapacity();
+                if (state.usesEnergyCompaction())
+                {
+                    state.reserveEnergyCapacity(state.energyCount);
+                }
                 std::memset(state.energySplitResult.contents, 0, 2 * sizeof(UInt));
                 std::memset(state.radiationResult.contents, 0, 2 * sizeof(UInt));
                 std::memset(state.inflowResult.contents, 0, 2 * sizeof(UInt));
@@ -5403,7 +5505,7 @@ namespace AlienMetal
                 state.encodeCellRemoval(commands);
                 state.encode(commands, state.layerAdvancePipeline, state.parameters.layerCount, {state.layers});
                 commands = state.encodeEnergyTransformations(commands);
-                state.encodeEnergyCompaction(commands);
+                commands = state.encodeEnergyCompaction(commands);
                 state.encodeArguments(
                     commands, state.sourceAdvancePipeline, state.sourceCount, {state.sources}, SourceParameters{state.parameters, state.sourceCount, 0});
                 state.complete(commands);
@@ -5453,7 +5555,8 @@ namespace AlienMetal
                               << " submit_wait_ms=" << state.profileWaitSeconds * 1000
                               << " physics_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
                               << " command_buffers=" << state.profileCommandBuffers << " timed_buffers=" << state.profileTimedBuffers
-                              << " objects=" << state.parameters.particleCount << " energies=" << state.energyCount << " genomes=" << state.genomeCount
+                              << " objects=" << state.parameters.particleCount << " energies=" << state.energyCount << " energy_capacity=" << state.energyCapacity
+                              << " energy_scan_count=" << (state.energyScanLevels.empty() ? 0 : state.energyScanLevels.front().count) << " genomes=" << state.genomeCount
                               << " genome_nodes=" << state.genomeNodeCount
                               << " metal_allocated_mib=" << double(state.device.currentAllocatedSize) / (1024 * 1024) << '\n';
                 }
