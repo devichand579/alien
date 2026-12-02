@@ -843,15 +843,17 @@ kernel void mutateConstructorGenomes(
     device GenomeNodeTemplate* sectionNodes [[buffer(13)]],
     device ConstructorNodeData* sectionConstructors [[buffer(14)]],
     device const GenomeMutationJob* jobs [[buffer(15)]],
-    constant GenomeAllocationParameters& arguments [[buffer(16)]],
+    device const uint* readyIndices [[buffer(16)]],
+    constant GenomeAllocationParameters& arguments [[buffer(17)]],
     uint index [[thread_position_in_grid]])
 {
     if (index != 0)
     {
         return;
     }
-    for (uint i = 0; i < arguments.particleCount; ++i)
+    for (uint ready = 0; ready < readyIndices[0]; ++ready)
     {
+        auto i = readyIndices[1u + ready];
         auto cell = cells[i];
         if (cell.constructorReady == 0 || (cell.constructorGeneIndex != 0 && cell.constructorSeparation == 0)
             || cell.creatureIndex >= arguments.creatureCount)
@@ -1486,7 +1488,8 @@ kernel void constructSameCreatureCells(
     device uint* sensorIndices [[buffer(22)]],
     device SensorDetectionData* detections [[buffer(23)]],
     device atomic_uint* requests [[buffer(24)]],
-    constant ConstructorBirthParameters& arguments [[buffer(25)]],
+    device const uint* readyIndices [[buffer(25)]],
+    constant ConstructorBirthParameters& arguments [[buffer(26)]],
     uint index [[thread_position_in_grid]])
 {
     if (index != 0)
@@ -1496,8 +1499,9 @@ kernel void constructSameCreatureCells(
     ConstructorBirthContext context{particles, properties, connections, cells, creatures, energies, signals, muscles, deletionFlags, heads, grid, &arguments};
     auto original = arguments.functions.biology.physics.particleCount;
     auto world = arguments.functions.biology.physics.worldSize;
-    for (uint source = 0; source < original; ++source)
+    for (uint ready = 0; ready < readyIndices[0]; ++ready)
     {
+        auto source = readyIndices[1u + ready];
         if (properties[source].type != CELL_PARTICLE || cells[source].constructorReady == 0)
         {
             continue;

@@ -132,6 +132,40 @@ kernel void resetConstructorPreparation(
     }
 }
 
+kernel void markReadyConstructorFlags(
+    device const ParticleProperties* properties [[buffer(0)]],
+    device const CellStateData* cells [[buffer(1)]],
+    device uint* flags [[buffer(2)]],
+    constant Parameters& arguments [[buffer(3)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index < arguments.particleCount)
+    {
+        flags[index] = properties[index].type == CELL_PARTICLE && cells[index].constructorReady != 0 ? 1u : 0u;
+    }
+}
+
+kernel void gatherReadyConstructorIndices(
+    device const uint* flags [[buffer(0)]],
+    device const uint* offsets [[buffer(1)]],
+    device uint* indices [[buffer(2)]],
+    constant Parameters& arguments [[buffer(3)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index >= arguments.particleCount)
+    {
+        return;
+    }
+    if (flags[index] != 0)
+    {
+        indices[1u + offsets[index]] = index;
+    }
+    if (index + 1u == arguments.particleCount)
+    {
+        indices[0] = offsets[index] + flags[index];
+    }
+}
+
 kernel void prepareConstructors(
     device const Particle* particles [[buffer(0)]],
     device const ParticleProperties* properties [[buffer(1)]],

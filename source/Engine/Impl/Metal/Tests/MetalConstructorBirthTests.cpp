@@ -219,6 +219,67 @@ TEST(MetalConstructorBirthTests, firstCellUsesNodeTemplateAndHostEnergy)
     checkGraph(physics);
 }
 
+TEST(MetalConstructorBirthTests, sparseReadyConstructorsKeepSourceOrderAcrossScanLevelsAndClearStaleWork)
+{
+    constexpr UInt COUNT = 66000;
+    std::array<UInt, 3> parents{0, 32767, COUNT - 1};
+    std::array<UInt, 3> neighbors{1, 32768, COUNT - 2};
+    for (auto mutation : {false, true})
+    {
+        SCOPED_TRACE(mutation);
+        std::vector<ObjectDesc> objects;
+        objects.reserve(COUNT);
+        for (UInt i = 0; i < COUNT; ++i)
+        {
+            objects.push_back(ObjectDesc().id(1 + i).pos({100 + float(i % 256) * 2, 100 + float(i / 256) * 2}).type(CellDesc()));
+        }
+        for (UInt i = 0; i < parents.size(); ++i)
+        {
+            auto x = 40 + float(i) * 100;
+            objects.at(parents.at(i))._pos = {x, 40};
+            objects.at(parents.at(i)).getCellRef() =
+                CellDesc().constructor(ConstructorDesc().geneIndex(1).autoTriggerInterval(std::nullopt).provideEnergy(ProvideEnergy_Free))
+                    .neuralActivity({1, 0, 0, 0, 0, 0, 0, 0});
+            objects.at(neighbors.at(i))._pos = {x - 1, 40};
+        }
+        auto node = NodeDesc().color(3);
+        node._neuralNetwork.bias(0, 0.25f).weight(0, 1, NeuralNetWeight(-0.5f));
+        auto input = ContentDesc().addCreature(
+            objects,
+            CreatureDesc().nextConstructionId(17),
+            GenomeDesc().genes({GeneDesc().nodes({NodeDesc()}), GeneDesc().nodes({node})}));
+        for (UInt i = 0; i < parents.size(); ++i)
+        {
+            input.addConnection(1 + parents.at(i), 1 + neighbors.at(i));
+        }
+        auto config = settings();
+        config.worldWidth = 1024;
+        config.worldHeight = 1024;
+        config.enableGenomeMutation = mutation;
+        MetalPhysics physics(config);
+        auto buffers = MetalSceneConverter::toBuffers(input);
+        auto firstId = buffers.nextEntityId;
+        physics.setScene(std::move(buffers));
+        physics.step();
+        ASSERT_EQ(COUNT + parents.size(), physics.getParticles().size());
+        auto energies = physics.getObjectEnergies();
+        auto properties = physics.getParticleProperties();
+        auto cells = physics.getCellStates();
+        auto networks = physics.getNeuralNetworks();
+        for (UInt i = 0; i < parents.size(); ++i)
+        {
+            EXPECT_EQ(firstId + i, energies.at(COUNT + i).id);
+            EXPECT_EQ(firstId + i, cells.at(parents.at(i)).lastConstructedCellId);
+            EXPECT_EQ(17 + i, properties.at(COUNT + i).constructionId);
+            EXPECT_FLOAT_EQ(0.25f, networks.at(COUNT + i).biases[0]);
+            EXPECT_EQ(-16, networks.at(COUNT + i).weights[1]);
+        }
+        checkGraph(physics);
+        physics.step(CELL_FUNCTION_INTERVAL);
+        EXPECT_EQ(COUNT + parents.size(), physics.getParticles().size());
+    }
+}
+
 TEST(MetalConstructorBirthTests, continuationRewiresAndCompletesWithoutExtraBirths)
 {
     auto input = scene({NodeDesc(), NodeDesc().referenceAngle(30), NodeDesc()});

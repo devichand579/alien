@@ -808,7 +808,10 @@ namespace AlienMetal
         id<MTLBuffer> constructorCompleted;
         id<MTLBuffer> constructorRemaining;
         id<MTLBuffer> constructorRequests;
+        id<MTLBuffer> constructorReadyIndices;
         id<MTLComputePipelineState> resetConstructorPreparationPipeline;
+        id<MTLComputePipelineState> markReadyConstructorFlagsPipeline;
+        id<MTLComputePipelineState> gatherReadyConstructorIndicesPipeline;
         id<MTLComputePipelineState> prepareConstructorsPipeline;
         id<MTLComputePipelineState> countConstructorBirthMemoryPipeline;
         id<MTLComputePipelineState> provideConstructorInflowPipeline;
@@ -1233,6 +1236,8 @@ namespace AlienMetal
             processVoidsPipeline = makePipeline(library, @"processVoids");
             collectDetonatorsPipeline = makePipeline(library, @"collectDetonators");
             resetConstructorPreparationPipeline = makePipeline(library, @"resetConstructorPreparation");
+            markReadyConstructorFlagsPipeline = makePipeline(library, @"markReadyConstructorFlags");
+            gatherReadyConstructorIndicesPipeline = makePipeline(library, @"gatherReadyConstructorIndices");
             prepareConstructorsPipeline = makePipeline(library, @"prepareConstructors");
             countConstructorBirthMemoryPipeline = makePipeline(library, @"countConstructorBirthMemory");
             provideConstructorInflowPipeline = makePipeline(library, @"provideConstructorInflow");
@@ -2370,6 +2375,7 @@ namespace AlienMetal
             constructorCompleted = newConstructorCompleted;
             constructorRemaining = newConstructorRemaining;
             constructorRequests = newConstructorRequests;
+            constructorReadyIndices = nil;
             creatureCapacity = UInt(newCreatureData.size());
             injectorResults = newInjectorResults;
             injectorOwners = newInjectorOwners;
@@ -4362,6 +4368,33 @@ namespace AlienMetal
             [encoder endEncoding];
         }
 
+        void gatherReadyConstructors(UInt ready)
+        {
+            if (ready == 0)
+            {
+                return;
+            }
+            auto bytes = (std::size_t(objectCapacity) + 1) * sizeof(UInt);
+            if (constructorReadyIndices.length < bytes)
+            {
+                constructorReadyIndices = makeBuffer(bytes);
+            }
+            auto commands = makeCommandBuffer();
+            encode(commands, markReadyConstructorFlagsPipeline, parameters.particleCount, {properties, cellStates, constructorCompleted});
+            // Stable offsets retain the source order used by shared constructor and mutation state.
+            encodePrefixScan(commands, constructorCompleted);
+            encode(
+                commands,
+                gatherReadyConstructorIndicesPipeline,
+                parameters.particleCount,
+                {constructorCompleted, scanLevels.front().offsets, constructorReadyIndices});
+            complete(commands);
+            if (*static_cast<UInt const*>(constructorReadyIndices.contents) != ready)
+            {
+                throw std::logic_error("Metal ready constructor indices do not match the preparation count");
+            }
+        }
+
         void allocateConstructorGenomes(UInt ready)
         {
             if (!enableGenomeMutation || ready == 0)
@@ -4378,7 +4411,7 @@ namespace AlienMetal
             std::vector<bool> selected(creatureCount);
             std::vector<GenomeMutationJob> jobs;
             auto random = static_cast<RandomState const*>(randomStates.contents);
-            for (UInt i = 0; i < parameters.particleCount; ++i)
+            for (auto i : std::span(static_cast<UInt const*>(constructorReadyIndices.contents) + 1, ready))
             {
                 auto const& cell = cells[i];
                 if (cell.constructorReady == 0 || (cell.constructorGeneIndex != 0 && cell.constructorSeparation == 0) || cell.creatureIndex >= creatureCount
@@ -4629,7 +4662,8 @@ namespace AlienMetal
                  mutableEntries,
                  sectionNodes,
                  sectionConstructors,
-                 mutationJobs},
+                 mutationJobs,
+                 constructorReadyIndices},
                 arguments);
             std::vector<float> previousMutations;
             if (collectStatistics)
@@ -4752,7 +4786,8 @@ namespace AlienMetal
                  addedConnections,
                  sensorIndices,
                  sensorDetections,
-                 constructorRequests},
+                 constructorRequests,
+                 constructorReadyIndices},
                 arguments);
             complete(commands);
             std::memcpy(constructorBirthCounts.data(), constructorBirthResult.contents, sizeof(constructorBirthCounts));
@@ -4874,6 +4909,7 @@ namespace AlienMetal
                 {
                     throw std::runtime_error("Metal offspring construction requires enabled cloning and an already mutated parent genome");
                 }
+                gatherReadyConstructors(requests.at(CONSTRUCTOR_READY_COUNT));
                 allocateConstructorGenomes(requests.at(CONSTRUCTOR_READY_COUNT));
                 if (enableGenomeMutation && requests.at(CONSTRUCTOR_READY_COUNT) != 0)
                 {

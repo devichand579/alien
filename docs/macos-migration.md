@@ -5143,6 +5143,64 @@ targets are reducing constructor stalls and full host-scene refresh costs while
 preserving current simulation semantics, followed by complete GUI validation. Reports and checkpoints are under
 `build-agent-tools/local-stability/energy-growth/` and `larger-scenes/`.
 
+## Dispatch ready constructors in source order
+
+Mutation and birth kernels previously used a single GPU thread to scan every
+original object, even when only a few constructors were ready. Host mutation-job
+planning repeated the same full scan. At 2.42 million objects, occasional GPU
+steps approached 1.9 seconds.
+
+After constructor preparation finishes, a parallel flag pass and stable prefix
+scan now collect ready indices in ascending source order. Completed-preparation
+scratch is reused only after its dependency loop ends. The resulting count must
+match the GPU preparation counter; a mismatch fails instead of omitting work.
+The serial mutation and birth kernels, and host mutation-job planning, visit
+this list. They retain the original order, readiness checks, shared-state
+updates, random streams, and newborn exclusion. Mutation and birth do not make
+additional original objects ready during these visits. No active operators or
+scene parameters are disabled. The retained index buffer uses four bytes per
+reserved object plus a count, about 9.23 MiB in this large-scene probe.
+
+The native app/CLI and all test targets built successfully. All 53 lightweight
+CTest groups passed at a 616.11 MiB peak. The five constructor, constructor-birth,
+genome, scene, and worker groups passed with Metal API and shader validation,
+peaking at 910.58 MiB. A new 66,000-cell regression places ready constructors at
+the first, middle, and last indices across scan levels, verifies source-order
+identity assignment and inherited neural payloads, and checks that later steps
+do not replay stale work, with genome mutation enabled and disabled. The three
+heavy reference/comparator groups were excluded. CUDA sources are unchanged by
+this dispatch optimization.
+
+Three alternating pairs compared a frozen `1be400d10` production-facade driver
+with the new driver on the same 2,419,611-object input, for eight GPU steps each.
+Loading, teardown, and saving are excluded from simulation timing; these runs
+have no checkpoint export:
+
+| Measurement | Frozen baseline | Ready-index dispatch |
+| --- | ---: | ---: |
+| Median eight-step simulation wall time | 12.252 s | 10.714 s |
+| Median of each run's slowest GPU step | 1.862 s | 0.373 s |
+| Largest sampled process footprint | 11,848.57 MiB | 11,802.33 MiB |
+
+The median simulation time decreased 12.56%, corresponding to 1.144 times the
+throughput in this short comparison. Every run ended with 2,419,608 objects and
+retained normal pressure and unchanged swap under the 16 GiB guard. Equal counts
+are not a claim of full trajectory equivalence. The approximately 80% reduction
+in the maximum GPU-step metric does not describe complete worker or GUI latency:
+CPU scene conversion still takes roughly 0.85 seconds, followed by about 0.17
+seconds of host services on ordinary steps.
+
+The updated driver then reloaded the saved fifteen-minute checkpoint and ran
+51 more GPU steps in 61.099 seconds, followed by a 16.170-second save. It retained
+2,419,841 to 2,421,182 objects, ended with 2,421,174 objects, and peaked at
+12,141.54 MiB with normal pressure and unchanged swap. The final pause took
+1,020.33 ms, a single observation on this later state rather than a paired pause
+benchmark. CPU conversion and host services remain the main measured cost.
+
+The preceding fifteen-minute result used the frozen baseline, before this
+optimization. The current version needs its own sustained and complete GUI
+validation; the overall responsiveness goal remains open.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
