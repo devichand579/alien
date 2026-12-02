@@ -5098,6 +5098,7 @@ on the M5 Pro with 24 GiB unified RAM:
 | 2,419,611 | 8 | 12.863 s | 2,419,608 | 9,860.41 MiB | 16.829 s |
 | 2,419,611 | 39 (one continuous minute) | 61.288 s | 2,419,691 | 10,117.15 MiB | 16.363 s |
 | 2,419,691 (reloaded minute checkpoint) | 117 (three continuous minutes) | 180.940 s | 2,420,363 | 10,151.88 MiB | 16.697 s |
+| 2,420,363 (reloaded continuation checkpoint) | 569 (fifteen continuous minutes) | 902.088 s | 2,419,841 | 12,141.49 MiB | 16.224 s |
 
 These pilots use the production GPU facade and serializer through a private
 headless driver. Loading and saving are excluded from simulation time and
@@ -5120,13 +5121,26 @@ Together with the preceding minute this advances the same saved scene for about
 four minutes, with a load/save interruption; it is not a continuous four-minute
 run or a fifteen-minute pass.
 
+The next continuation completed fifteen continuous minutes on the GPU, excluding
+loading and saving, with 2,419,549 to 2,421,680 actual objects throughout. It used
+the production libraries from `1be400d10` through the private timed facade driver,
+retaining active physics and mutations. System pressure stayed normal and swap
+remained 703.5 MiB. First/last-quarter median simulation footprint was
+11,131.43/10,998.19 MiB; the 11.86 GiB peak includes export. This single run does
+not prove an absence of long-term leaks. A single compiler job ran briefly during
+the check; its observed throughput of about 0.63 steps per second is not a
+controlled comparison. No other GPU tests or GUI instance ran concurrently.
+
+The final synchronous pause took 2,059.37 ms. The checkpoint saved successfully
+in 16.224 seconds. This verifies the headless population and duration checkpoint;
+it does not meet the responsiveness or complete GUI acceptance requirement.
+
 The first 2.42-million-object step spent 1.183 seconds in scene conversion and
 host services out of 1.622 seconds total, versus 0.252 seconds of GPU execution.
-Memory headroom alone therefore does not meet the speed target. Continuous
-15-minute execution with at least two million actual objects and responsive GUI
-controls remains unverified. The next targets are sustained resource measurements
-and reducing full host-scene refresh costs while preserving current simulation
-semantics. Reports and checkpoints are under
+Memory headroom alone therefore does not meet the speed target. Responsive GUI
+controls and acceptable pause latency remain unverified at this size. The next
+targets are reducing constructor stalls and full host-scene refresh costs while
+preserving current simulation semantics, followed by complete GUI validation. Reports and checkpoints are under
 `build-agent-tools/local-stability/energy-growth/` and `larger-scenes/`.
 
 ## Legacy cloud snapshots and large-scene validation
