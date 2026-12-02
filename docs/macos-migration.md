@@ -5026,6 +5026,24 @@ scene refresh still a significant cost. More than one million objects, at least
 two million objects throughout 15 continuous minutes, and responsive GUI controls
 remain unverified.
 
+A subsequent two-tile fixture was prepared through the existing
+`DescEditService::scaleContent` path: 1,613,074 objects, 28,402 energies, 44,474
+creatures, and 16,580 distinct genome identities in a 20,000 by 1,500 world.
+Configured parameters were retained; spatial layers and sources stay at the
+original locations, as in the application resize operation, so this is not an
+exact repeated biome. Every bond remained reciprocal and its original
+minimum-image displacement was preserved within 0.00293 world units. No wall
+seam repairs were necessary. Preparation peaked at 3,442.44 MiB with normal
+pressure and no added swap.
+
+The first one-step pilot was stopped during loading/upload by its 6 GiB process
+ceiling at 6,146.05 MiB. A staged 7.5 GiB retry completed decoding but was stopped
+during upload at 7,741.57 MiB. Both had normal pressure and no added swap; neither
+completed a GPU step. No higher-budget retry was made. Cold upload currently
+keeps the decoded description and complete temporary `SceneBuffers` arrays
+while creating GPU storage. Reducing that overlap is the next memory target;
+these stopped pilots do not establish a million-object simulation pass.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
