@@ -5097,6 +5097,7 @@ on the M5 Pro with 24 GiB unified RAM:
 | 2,419,611 | 1 | 1.623 s | 2,419,594 | 8,198.52 MiB | No save |
 | 2,419,611 | 8 | 12.863 s | 2,419,608 | 9,860.41 MiB | 16.829 s |
 | 2,419,611 | 39 (one continuous minute) | 61.288 s | 2,419,691 | 10,117.15 MiB | 16.363 s |
+| 2,419,691 (reloaded minute checkpoint) | 117 (three continuous minutes) | 180.940 s | 2,420,363 | 10,151.88 MiB | 16.697 s |
 
 These pilots use the production GPU facade and serializer through a private
 headless driver. Loading and saving are excluded from simulation time and
@@ -5113,6 +5114,11 @@ and original minimum-image displacements were retained within 0.00293 world
 units, with no wall seam repairs. Spatial layers and sources remain at their
 original locations, as in application resize; the fixtures are not exact
 repetitions of the original biome. Three-tile preparation peaked at 4,099.08 MiB.
+
+The three-minute continuation stayed between 2,419,691 and 2,420,543 objects.
+Together with the preceding minute this advances the same saved scene for about
+four minutes, with a load/save interruption; it is not a continuous four-minute
+run or a fifteen-minute pass.
 
 The first 2.42-million-object step spent 1.183 seconds in scene conversion and
 host services out of 1.622 seconds total, versus 0.252 seconds of GPU execution.
