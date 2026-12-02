@@ -128,6 +128,27 @@ namespace AlienMetal
     {
         auto indices = indexObjects(description);
         SceneBuffers result;
+        std::uint64_t geneCount = 0;
+        std::uint64_t nodeCount = 0;
+        for (auto const& genome : description._genomes)
+        {
+            geneCount += genome._genes.size();
+            for (auto const& gene : genome._genes)
+            {
+                nodeCount += gene._nodes.size();
+            }
+            if (geneCount >= INVALID_INDEX || nodeCount >= INVALID_INDEX)
+            {
+                throw std::length_error("Too many ALIEN genome records for Metal indices");
+            }
+        }
+        result.geneNodeCounts.reserve(geneCount);
+        result.constructorGenes.reserve(geneCount);
+        result.genomeGenes.reserve(geneCount);
+        result.constructorNodes.reserve(nodeCount);
+        result.genomeNodes.reserve(nodeCount);
+        result.genomeStates.reserve(description._genomes.size());
+        result.creatureStates.reserve(description._creatures.size());
         std::unordered_map<std::uint64_t, float> genomeAngles;
         std::unordered_map<std::uint64_t, GenomeDesc const*> genomes;
         std::unordered_map<std::uint64_t, IndexRange> geneRanges;
@@ -206,9 +227,27 @@ namespace AlienMetal
                 throw std::invalid_argument("Invalid ALIEN creature metadata");
             }
         }
-        result.particles.reserve(description._objects.size());
-        result.objectIds.reserve(description._objects.size());
-        result.properties.reserve(description._objects.size());
+        auto objectCount = description._objects.size();
+        std::uint64_t connectionCount = 0;
+        for (auto const& object : description._objects)
+        {
+            connectionCount += object._connections.size();
+            if (connectionCount >= INVALID_INDEX)
+            {
+                throw std::length_error("Too many ALIEN connections for Metal indices");
+            }
+        }
+        result.connections.reserve(connectionCount);
+        result.particles.reserve(objectCount);
+        result.objectIds.reserve(objectCount);
+        result.properties.reserve(objectCount);
+        result.objectEnergies.reserve(objectCount);
+        result.cellStates.reserve(objectCount);
+        result.neuralNetworks.reserve(objectCount);
+        result.neuralStates.reserve(objectCount);
+        result.signalCells.reserve(objectCount);
+        result.sensorCells.reserve(objectCount);
+        result.muscleCells.reserve(objectCount);
         for (auto const& object : description._objects)
         {
             if (object._color < 0 || object._color >= int(COLOR_COUNT))
@@ -362,6 +401,8 @@ namespace AlienMetal
             result.muscleCells.push_back(muscle);
         }
         std::unordered_map<std::uint64_t, bool> energyIds;
+        result.energies.reserve(description._energies.size());
+        result.energyIds.reserve(description._energies.size());
         for (auto const& energy : description._energies)
         {
             if (!energyIds.emplace(energy._id, true).second || indices.contains(energy._id) || energy._color < 0 || energy._color >= int(COLOR_COUNT)

@@ -232,6 +232,8 @@ namespace AlienMetal
         std::vector<UInt> activeClusters;
     };
 
+    struct SceneBuffers;
+
     class MetalPhysics
     {
     public:
@@ -268,6 +270,7 @@ namespace AlienMetal
             std::span<SignalEntryData const> genomeEntries = {},
             std::span<GenomeStateData const> genomeStates = {},
             std::span<std::uint64_t const> objectIds = {});
+        void setScene(SceneBuffers buffers);
         void step(UInt numSteps = 1);
         void setEnergyParticles(std::span<EnergyParticle const> particles, std::span<std::uint64_t const> ids = {}, std::optional<std::uint64_t> nextId = {});
         std::vector<EnergyParticle> getEnergyParticles() const;

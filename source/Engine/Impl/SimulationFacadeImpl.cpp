@@ -147,6 +147,12 @@ void _SimulationFacadeImpl::setSimulationData(ContentDesc const& dataToUpdate)
     _selectionNeedsUpdate = true;
 }
 
+void _SimulationFacadeImpl::setSimulationDataOwned(ContentDesc dataToUpdate)
+{
+    _worker->setSimulationDataOwned(std::move(dataToUpdate));
+    _selectionNeedsUpdate = true;
+}
+
 void _SimulationFacadeImpl::removeSelectedObjects(bool includeClusters)
 {
     _worker->removeSelectedObjects(includeClusters);

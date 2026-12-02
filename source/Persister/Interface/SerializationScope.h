@@ -25,6 +25,7 @@
 #include <Data/NeuralNetWeight.h>
 
 #include "SerializationBuffer.h"
+#include "SerializationInputBuffer.h"
 #include "SerializedTypeIds.h"
 
 #define SPLIT_SERIALIZATION(Classname) \
@@ -279,14 +280,13 @@ namespace cereal
                     uint64_t dataSize = 0;
                     _ar(dataSize);
 
-                    // Read serialized data into buffer
-                    std::string serializedData(dataSize, '\0');
-                    _ar(cereal::binary_data(serializedData.data(), dataSize));
-
-                    // Deserialize from buffer
-                    std::istringstream ss(std::move(serializedData), std::ios::binary);
-                    cereal::PortableBinaryInputArchive bufferAr(ss);
-                    bufferAr(value);
+                    SerializationInputBuffer buffer(_ar, dataSize);
+                    std::istream stream(&buffer);
+                    {
+                        cereal::PortableBinaryInputArchive bufferAr(stream);
+                        bufferAr(value);
+                    }
+                    buffer.discardRemaining();
                 });
             }
         }
@@ -375,8 +375,8 @@ namespace cereal
                         // Skip this ContentDesc - read size and skip data
                         uint64_t dataSize = 0;
                         _ar(dataSize);
-                        std::vector<uint8_t> buffer(dataSize);
-                        _ar(cereal::binary_data(buffer.data(), dataSize));
+                        SerializationInputBuffer buffer(_ar, dataSize);
+                        buffer.discardRemaining();
                     }
                 }
             }

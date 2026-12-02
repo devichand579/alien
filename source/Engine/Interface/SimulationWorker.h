@@ -43,6 +43,7 @@ public:
     virtual StatisticsEntry getStatisticsEntry() const = 0;
     virtual void addAndSelectSimulationData(ContentDesc&& dataToUpdate) = 0;
     virtual void setSimulationData(ContentDesc const& dataToUpdate) = 0;
+    virtual void setSimulationDataOwned(ContentDesc dataToUpdate) { setSimulationData(dataToUpdate); }
     virtual void removeSelectedObjects(bool includeClusters) = 0;
     virtual void relaxSelectedObjects(bool includeClusters) = 0;
     virtual void uniformVelocitiesForSelectedObjects(bool includeClusters) = 0;

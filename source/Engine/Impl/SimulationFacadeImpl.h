@@ -44,6 +44,7 @@ public:
 
     void addAndSelectSimulationData(ContentDesc&& dataToAdd) override;
     void setSimulationData(ContentDesc const& dataToUpdate) override;
+    void setSimulationDataOwned(ContentDesc dataToUpdate) override;
     void removeSelectedObjects(bool includeClusters) override;
     void relaxSelectedObjects(bool includeClusters) override;
     void uniformVelocitiesForSelectedObjects(bool includeClusters) override;

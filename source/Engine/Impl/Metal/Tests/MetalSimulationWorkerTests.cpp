@@ -107,7 +107,7 @@ TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterS
     auto content = scene();
     content._energies = {EnergyDesc().id(8).pos({40, 20}).energy(10)};
     upload(physics, content);
-    auto compare = []<typename T>(std::span<T const> view, std::vector<T> const& owned)
+    auto compare = []<typename T, typename Allocator>(std::span<T const> view, std::vector<T, Allocator> const& owned)
     {
         ASSERT_EQ(owned.size(), view.size());
         if (!owned.empty())
@@ -430,8 +430,33 @@ TEST(MetalSimulationWorkerTests, invalidReplacementPreservesCurrentSimulation)
     invalid._objects.at(1)._id = invalid._objects.at(0)._id;
     EXPECT_THROW(facade.setSimulationData(invalid), std::invalid_argument);
     EXPECT_EQ(before, facade.getSimulationData());
+    EXPECT_THROW(facade.setSimulationDataOwned(std::move(invalid)), std::invalid_argument);
+    EXPECT_EQ(before, facade.getSimulationData());
     facade.calcTimesteps(1);
     EXPECT_EQ(11, facade.getCurrentTimestep());
+}
+
+TEST(MetalSimulationWorkerTests, ownedInputRetainsNeuralStorageAndMatchesCopiedInputAfterGpuSteps)
+{
+    auto input = scene();
+    input._objects.back().getCellRef()._neuralNetwork._biases.at(1) = 0.25f;
+    input._objects.back().getCellRef()._neuralNetwork._weights.at(9) = NeuralNetWeight::fromRawValue(-23);
+    auto weights = input._objects.back().getCellRef()._neuralNetwork._weights.data();
+    _SimulationFacadeImpl copied;
+    copied.newSimulation(10, {128, 128}, parameters());
+    copied.setSimulationData(input);
+    _SimulationFacadeImpl owned;
+    owned.newSimulation(10, {128, 128}, parameters());
+    owned.setSimulationDataOwned(std::move(input));
+    owned.readSimulationData([&](ContentDesc const& content)
+    {
+        EXPECT_EQ(weights, content._objects.back().getCellRef()._neuralNetwork._weights.data());
+    });
+    EXPECT_EQ(copied.getSimulationData(), owned.getSimulationData());
+    copied.calcTimesteps(3);
+    owned.calcTimesteps(3);
+    EXPECT_EQ(copied.getSimulationData(), owned.getSimulationData());
+    EXPECT_EQ(copied.getCurrentTimestep(), owned.getCurrentTimestep());
 }
 
 TEST(MetalSimulationWorkerTests, startsPausesAndJoinsBackgroundWorker)

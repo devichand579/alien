@@ -14,3 +14,8 @@ void _SimulationFacade::readSimulationData(std::function<void(ContentDesc const&
     auto data = getSimulationData();
     reader(data);
 }
+
+void _SimulationFacade::setSimulationDataOwned(ContentDesc dataToUpdate)
+{
+    setSimulationData(dataToUpdate);
+}

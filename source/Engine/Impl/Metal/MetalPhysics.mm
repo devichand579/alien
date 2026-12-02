@@ -27,6 +27,7 @@
 #include "MetalKernelSource.h"
 #include "MetalMuscleValidation.h"
 #include "MetalRandom.h"
+#include "MetalSceneBuffers.h"
 #include "MetalSensorValidation.h"
 
 namespace AlienMetal
@@ -1523,8 +1524,23 @@ namespace AlienMetal
             std::span<GenomeNodeTemplate const> sourceGenomeNodes = {},
             std::span<SignalEntryData const> sourceGenomeEntries = {},
             std::span<GenomeStateData const> sourceGenomeStates = {},
-            std::span<std::uint64_t const> sourceObjectIds = {})
+            std::span<std::uint64_t const> sourceObjectIds = {},
+            SceneBuffers* owned = nullptr)
         {
+            auto uploadPlane = [this]<typename T, typename Allocator>(std::span<T const>& input, std::vector<T, Allocator>* owner, std::size_t minimumBytes = 0)
+            {
+                auto buffer = makeBuffer(std::max(input.size_bytes(), minimumBytes));
+                if (!input.empty())
+                {
+                    std::memcpy(buffer.contents, input.data(), input.size_bytes());
+                    input = {static_cast<T const*>(buffer.contents), input.size()};
+                }
+                if (owner != nullptr)
+                {
+                    std::vector<T, Allocator>().swap(*owner);
+                }
+                return buffer;
+            };
             if (!sourceObjectIds.empty())
             {
                 if (sourceObjectIds.size() != source.size())
@@ -1719,48 +1735,25 @@ namespace AlienMetal
                     }
                 }
             }
-            auto newGenomeGenes = makeBuffer(sourceGenomeGenes.size_bytes());
-            auto newGenomeStates = makeBuffer(std::max(sourceGenomeStates.size_bytes(), sizeof(GenomeStateData)));
-            if (!sourceGenomeStates.empty())
-            {
-                std::memcpy(newGenomeStates.contents, sourceGenomeStates.data(), sourceGenomeStates.size_bytes());
-            }
-            auto newGenomeNodes = makeBuffer(std::max(sourceGenomeNodes.size_bytes(), sizeof(GenomeNodeTemplate)));
-            auto newGenomeEntries = makeBuffer(sourceGenomeEntries.size_bytes());
-            if (!sourceGenomeGenes.empty())
-            {
-                std::memcpy(newGenomeGenes.contents, sourceGenomeGenes.data(), sourceGenomeGenes.size_bytes());
-            }
-            if (!sourceGenomeNodes.empty())
-            {
-                std::memcpy(newGenomeNodes.contents, sourceGenomeNodes.data(), sourceGenomeNodes.size_bytes());
-            }
-            if (!sourceGenomeEntries.empty())
-            {
-                std::memcpy(newGenomeEntries.contents, sourceGenomeEntries.data(), sourceGenomeEntries.size_bytes());
-            }
-            auto newConstructorGenes = makeBuffer(sourceConstructorGenes.size_bytes());
-            auto newConstructorNodes = makeBuffer(sourceConstructorNodes.size_bytes());
-            if (!sourceConstructorGenes.empty())
-            {
-                std::memcpy(newConstructorGenes.contents, sourceConstructorGenes.data(), sourceConstructorGenes.size_bytes());
-            }
-            if (!sourceConstructorNodes.empty())
-            {
-                std::memcpy(newConstructorNodes.contents, sourceConstructorNodes.data(), sourceConstructorNodes.size_bytes());
-            }
+            auto newGenomeGenes = uploadPlane(sourceGenomeGenes, owned != nullptr ? &owned->genomeGenes : nullptr, 0);
+            auto newGenomeStates = uploadPlane(sourceGenomeStates, owned != nullptr ? &owned->genomeStates : nullptr, sizeof(GenomeStateData));
+            auto newGenomeNodes = uploadPlane(sourceGenomeNodes, owned != nullptr ? &owned->genomeNodes : nullptr, sizeof(GenomeNodeTemplate));
+            auto newGenomeEntries = uploadPlane(sourceGenomeEntries, owned != nullptr ? &owned->genomeEntries : nullptr, 0);
+            auto newConstructorGenes = uploadPlane(sourceConstructorGenes, owned != nullptr ? &owned->constructorGenes : nullptr, 0);
+            auto newConstructorNodes = uploadPlane(sourceConstructorNodes, owned != nullptr ? &owned->constructorNodes : nullptr, 0);
             auto newConstructorCompleted = makeBuffer(enableConstructorPreparation ? source.size() * sizeof(UInt) : 0);
             auto newConstructorRemaining = makeBuffer(sizeof(UInt));
             auto newConstructorRequests = makeBuffer(CONSTRUCTOR_REQUEST_COUNT * sizeof(UInt));
-            auto newGeneNodeCounts = makeBuffer(sourceGeneNodeCounts.size_bytes());
-            if (!sourceGeneNodeCounts.empty())
-            {
-                std::memcpy(newGeneNodeCounts.contents, sourceGeneNodeCounts.data(), sourceGeneNodeCounts.size_bytes());
-            }
-            std::vector<CellStateData> newCellData(source.size());
+            auto newGeneNodeCounts = uploadPlane(sourceGeneNodeCounts, owned != nullptr ? &owned->geneNodeCounts : nullptr, 0);
+            UploadVector<CellStateData> newCellData(source.size());
             if (!sourceCellStates.empty())
             {
                 std::ranges::copy(sourceCellStates, newCellData.begin());
+                sourceCellStates = newCellData;
+                if (owned != nullptr)
+                {
+                    UploadVector<CellStateData>().swap(owned->cellStates);
+                }
             }
             for (std::size_t i = 0; i < source.size(); ++i)
             {
@@ -1854,7 +1847,7 @@ namespace AlienMetal
                 throw std::length_error("Too many particles or connections for Metal indices");
             }
             std::vector<bool> connectionUsed(sourceConnections.size());
-            std::vector<IndexRange> ranges(source.size(), IndexRange{0, 0});
+            UploadVector<IndexRange> ranges(source.size(), IndexRange{0, 0});
             for (auto const& particle : source)
             {
                 if (!isFinite(particle.position) || !isFinite(particle.velocity) || !std::isfinite(particle.stiffness) || particle.stiffness < 0
@@ -1889,8 +1882,8 @@ namespace AlienMetal
                 }
             }
 
-            std::vector<Particle> growingParticles;
-            std::vector<Connection> growingConnections;
+            UploadVector<Particle> growingParticles;
+            UploadVector<Connection> growingConnections;
             if (usesConnectionSlots())
             {
                 if (source.size() > (INVALID_INDEX - 1u) / CONNECTION_LIMIT)
@@ -1915,6 +1908,11 @@ namespace AlienMetal
                 }
                 source = growingParticles;
                 sourceConnections = growingConnections;
+                if (owned != nullptr)
+                {
+                    UploadVector<Particle>().swap(owned->particles);
+                    UploadVector<Connection>().swap(owned->connections);
+                }
             }
 
             for (auto const& particle : source)
@@ -1930,8 +1928,8 @@ namespace AlienMetal
                 range.start = incomingCount;
                 incomingCount += range.count;
             }
-            std::vector<IncomingConnection> incoming(incomingCount);
-            std::vector<UInt> nextOffsets(source.size());
+            UploadVector<IncomingConnection> incoming(incomingCount);
+            UploadVector<UInt> nextOffsets(source.size());
             for (auto const& particle : source)
             {
                 for (UInt i = 0; i < particle.connectionCount; ++i)
@@ -1944,8 +1942,10 @@ namespace AlienMetal
             }
             auto [pairs, batches] = makeFrictionBatches(source, sourceConnections, parameters.innerFriction != 0 && !usesConnectionSlots());
 
-            auto newParticles = makeBuffer(source.size_bytes());
-            auto newConnections = makeBuffer(sourceConnections.size_bytes());
+            auto newParticles = uploadPlane(source, owned != nullptr ? &owned->particles : nullptr, 0);
+            auto newConnections = uploadPlane(sourceConnections, owned != nullptr ? &owned->connections : nullptr, 0);
+            UploadVector<Particle>().swap(growingParticles);
+            UploadVector<Connection>().swap(growingConnections);
             auto newInitialAccelerations = makeBuffer(source.size() * sizeof(Float2));
             auto newUpdatedAccelerations = makeBuffer(source.size() * sizeof(Float2));
             auto newGridEntries = makeBuffer(source.size() * sizeof(GridEntry));
@@ -1953,17 +1953,18 @@ namespace AlienMetal
             auto newAngularForces = makeBuffer(sourceConnections.size() * sizeof(AngularForces));
             auto newIncomingRanges = makeBuffer(ranges.size() * sizeof(IndexRange));
             auto newIncomingConnections = makeBuffer((usesConnectionSlots() ? sourceConnections.size() : incoming.size()) * sizeof(IncomingConnection));
-            auto newProperties = makeBuffer(source.size() * sizeof(ParticleProperties));
-            auto newObjectEnergies = makeBuffer(source.size() * sizeof(ObjectEnergy));
+            auto newProperties = uploadPlane(sourceProperties, owned != nullptr ? &owned->properties : nullptr, source.size() * sizeof(ParticleProperties));
+            auto newObjectEnergies = uploadPlane(sourceEnergies, owned != nullptr ? &owned->objectEnergies : nullptr, source.size() * sizeof(ObjectEnergy));
             auto newCellStates = makeBuffer(newCellData.size() * sizeof(CellStateData));
             auto newCreatureStates = makeBuffer(newCreatureData.size() * sizeof(CreatureStateData));
             auto newFutureCellStates = makeBuffer(enableCellStates ? source.size() * sizeof(FutureCellState) : 0);
             auto newCellEnergyFlowProposals = makeBuffer(enableCellEnergyFlow ? source.size() * sizeof(EnergyFlowProposal) : 0);
-            auto newNeuralNetworks = makeBuffer(source.size() * sizeof(NeuralNetworkData));
-            auto newNeuralStates = makeBuffer(source.size() * sizeof(NeuralStateData));
+            auto newNeuralNetworks =
+                uploadPlane(sourceNeuralNetworks, owned != nullptr ? &owned->neuralNetworks : nullptr, source.size() * sizeof(NeuralNetworkData));
+            auto newNeuralStates = uploadPlane(sourceNeuralStates, owned != nullptr ? &owned->neuralStates : nullptr, source.size() * sizeof(NeuralStateData));
             auto newFutureNeuralActivity = makeBuffer(enableNeuralSignals ? source.size() * sizeof(NeuralActivityData) : 0);
-            auto newSignalCells = makeBuffer(source.size() * sizeof(SignalCellData));
-            auto newSignalEntries = makeBuffer(sourceSignalEntries.size_bytes());
+            auto newSignalCells = uploadPlane(sourceSignalCells, owned != nullptr ? &owned->signalCells : nullptr, source.size() * sizeof(SignalCellData));
+            auto newSignalEntries = uploadPlane(sourceSignalEntries, owned != nullptr ? &owned->signalEntries : nullptr, 0);
             auto signalDestination = static_cast<SignalCellData*>(newSignalCells.contents);
             UInt newSenders = 0;
             UInt newReceivers = 0;
@@ -2034,14 +2035,14 @@ namespace AlienMetal
                 auto id = randomObjectId(i);
                 static_cast<RandomState*>(newRemovalRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0x9fb21c651e98df25ull, id);
             }
-            auto newMuscleCells = makeBuffer(source.size() * sizeof(MuscleCellData));
+            auto newMuscleCells = uploadPlane(sourceMuscleCells, owned != nullptr ? &owned->muscleCells : nullptr, source.size() * sizeof(MuscleCellData));
             auto muscleDestination = static_cast<MuscleCellData*>(newMuscleCells.contents);
             for (std::size_t i = 0; i < source.size(); ++i)
             {
                 auto muscle = sourceMuscleCells.empty() ? MuscleCellData{} : sourceMuscleCells[i];
                 std::memcpy(muscleDestination + i, &muscle, sizeof(muscle));
             }
-            auto newSensorCells = makeBuffer(source.size() * sizeof(SensorCellData));
+            auto newSensorCells = uploadPlane(sourceSensorCells, owned != nullptr ? &owned->sensorCells : nullptr, source.size() * sizeof(SensorCellData));
             auto newSensorRandomStates = makeBuffer(enableSensors ? source.size() * sizeof(RandomState) : 0);
             auto sensorDestination = static_cast<SensorCellData*>(newSensorCells.contents);
             for (std::size_t i = 0; i < source.size(); ++i)
@@ -2136,10 +2137,6 @@ namespace AlienMetal
                 auto id = randomObjectId(i);
                 static_cast<RandomState*>(newInjectorRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0x589965cc75374cc3ull, id);
             }
-            if (!sourceSignalEntries.empty())
-            {
-                std::memcpy(newSignalEntries.contents, sourceSignalEntries.data(), sourceSignalEntries.size_bytes());
-            }
             auto networkDestination = static_cast<NeuralNetworkData*>(newNeuralNetworks.contents);
             auto neuralDestination = static_cast<NeuralStateData*>(newNeuralStates.contents);
             for (std::size_t i = 0; i < source.size(); ++i)
@@ -2207,18 +2204,10 @@ namespace AlienMetal
             {
                 std::fill_n(static_cast<ParticleProperties*>(newProperties.contents), source.size(), ParticleProperties{SOLID_PARTICLE, 0, 0, 0});
             }
-            else
-            {
-                std::memcpy(newProperties.contents, sourceProperties.data(), sourceProperties.size_bytes());
-            }
             std::fill_n(static_cast<float*>(newDensities.contents), source.size(), 1.0f);
             if (sourceEnergies.empty())
             {
                 std::fill_n(static_cast<ObjectEnergy*>(newObjectEnergies.contents), source.size(), ObjectEnergy{});
-            }
-            else
-            {
-                std::memcpy(newObjectEnergies.contents, sourceEnergies.data(), sourceEnergies.size_bytes());
             }
             std::uint64_t newMaxObjectId = 0;
             auto objectEnergyDestination = static_cast<ObjectEnergy*>(newObjectEnergies.contents);
@@ -2248,7 +2237,6 @@ namespace AlienMetal
             if (!source.empty())
             {
                 auto* destination = static_cast<Particle*>(newParticles.contents);
-                std::memcpy(destination, source.data(), source.size_bytes());
                 for (std::size_t i = 0; i < source.size(); ++i)
                 {
                     auto& position = destination[i].position;
@@ -2263,10 +2251,6 @@ namespace AlienMetal
                         position.y += parameters.worldSize.y;
                     }
                 }
-            }
-            if (!sourceConnections.empty())
-            {
-                std::memcpy(newConnections.contents, sourceConnections.data(), sourceConnections.size_bytes());
             }
             if (!ranges.empty())
             {
@@ -5345,6 +5329,36 @@ namespace AlienMetal
                 genomeEntries,
                 genomeStates,
                 objectIds);
+        }
+    }
+
+    void MetalPhysics::setScene(SceneBuffers buffers)
+    {
+        @autoreleasepool
+        {
+            _impl->upload(
+                buffers.particles,
+                buffers.connections,
+                buffers.properties,
+                buffers.objectEnergies,
+                buffers.cellStates,
+                buffers.creatureStates,
+                buffers.neuralNetworks,
+                buffers.neuralStates,
+                buffers.signalCells,
+                buffers.signalEntries,
+                buffers.sensorCells,
+                buffers.geneNodeCounts,
+                buffers.muscleCells,
+                buffers.constructorGenes,
+                buffers.constructorNodes,
+                buffers.genomeGenes,
+                buffers.genomeNodes,
+                buffers.genomeEntries,
+                buffers.genomeStates,
+                buffers.objectIds,
+                &buffers);
+            _impl->uploadEnergies(buffers.energies, buffers.energyIds, buffers.nextEntityId);
         }
     }
 

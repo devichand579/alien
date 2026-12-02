@@ -398,3 +398,24 @@ TEST(SimulationFacadeTests, forwardsDataSettingsTimeAndStatisticsThroughWorkerIn
     EXPECT_TRUE(facade.getSimulationData().isEmpty());
     EXPECT_NO_THROW(facade.checkAndThrowException());
 }
+
+TEST(SimulationFacadeTests, ownedDataUsesTheLegacyWorkerFallbackWithoutLosingContent)
+{
+    auto state = std::make_shared<WorkerState>();
+    _SimulationFacadeImpl facade(std::make_unique<TestWorker>(state));
+    facade.newSimulation(42, {80, 120}, SimulationParameters{});
+    auto content = ContentDesc().objects({ObjectDesc().id(7).pos({20, 30}).type(SolidDesc().energy(123))});
+    content._energies.push_back(EnergyDesc().id(8).pos({40, 50}).energy(37));
+    auto expected = content;
+    facade.setSimulationDataOwned(std::move(content));
+    EXPECT_EQ(expected, state->content);
+    EXPECT_EQ(expected, facade.getSimulationData());
+    facade.clear();
+    facade._SimulationFacade::setSimulationDataOwned(std::move(expected));
+    EXPECT_EQ(state->content, facade.getSimulationData());
+    ASSERT_EQ(1u, state->content._objects.size());
+    ASSERT_EQ(1u, state->content._energies.size());
+    EXPECT_EQ(7u, state->content._objects.at(0)._id);
+    EXPECT_FLOAT_EQ(37, state->content._energies.at(0)._energy);
+    EXPECT_EQ(42u, facade.getCurrentTimestep());
+}

@@ -109,10 +109,10 @@ namespace
         return true;
     }
 
-    void initSimulation(SimulationFacade const& simulationFacade, SimulationDesc const& simData, std::optional<uint64_t> timesteps)
+    void initSimulation(SimulationFacade const& simulationFacade, SimulationDesc& simData, std::optional<uint64_t> timesteps)
     {
         simulationFacade->newSimulation(simData._timestep, simData._worldSize, simData._simulationParameters);
-        simulationFacade->setSimulationData(simData._mainData);
+        simulationFacade->setSimulationDataOwned(std::move(simData._mainData));
         simulationFacade->setStatisticsHistory(simData._statistics);
         simulationFacade->setRealTime(simData._realTime);
         ConsoleOutput::printStep("device", simulationFacade->getGpuName());

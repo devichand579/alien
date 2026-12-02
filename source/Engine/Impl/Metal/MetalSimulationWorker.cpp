@@ -63,6 +63,7 @@ namespace AlienMetal
         StatisticsEntry getStatisticsEntry() const override;
         void addAndSelectSimulationData(ContentDesc&& dataToUpdate) override;
         void setSimulationData(ContentDesc const& dataToUpdate) override;
+        void setSimulationDataOwned(ContentDesc dataToUpdate) override;
         void removeSelectedObjects(bool includeClusters) override;
         void relaxSelectedObjects(bool includeClusters) override;
         void uniformVelocitiesForSelectedObjects(bool includeClusters) override;
@@ -248,30 +249,9 @@ namespace AlienMetal
             return result;
         }
 
-        static void uploadScene(MetalPhysics& physics, SceneBuffers const& buffers)
+        static void uploadScene(MetalPhysics& physics, SceneBuffers buffers)
         {
-            physics.setParticles(
-                buffers.particles,
-                buffers.connections,
-                buffers.properties,
-                buffers.objectEnergies,
-                buffers.cellStates,
-                buffers.creatureStates,
-                buffers.neuralNetworks,
-                buffers.neuralStates,
-                buffers.signalCells,
-                buffers.signalEntries,
-                buffers.sensorCells,
-                buffers.geneNodeCounts,
-                buffers.muscleCells,
-                buffers.constructorGenes,
-                buffers.constructorNodes,
-                buffers.genomeGenes,
-                buffers.genomeNodes,
-                buffers.genomeEntries,
-                buffers.genomeStates,
-                buffers.objectIds);
-            physics.setEnergyParticles(buffers.energies, buffers.energyIds, buffers.nextEntityId);
+            physics.setScene(std::move(buffers));
         }
 
         static ContentDesc readScene(MetalPhysics const& physics, ContentDesc description)
@@ -371,24 +351,31 @@ namespace AlienMetal
             return result;
         }
 
-        void replaceData(ContentDesc const& content)
+        void replaceData(ContentDesc const& content, ContentDesc* owned = nullptr)
         {
             auto settings = _settingsForSimulation;
             settings.simulationParameters = currentParameters();
             auto physics = std::make_unique<MetalPhysics>(makeSettings(settings, _physics->getTimestep()));
             {
                 auto buffers = MetalSceneConverter::toBuffers(content);
-                uploadScene(*physics, buffers);
+                uploadScene(*physics, std::move(buffers));
             }
-            ContentDesc description;
-            constexpr std::size_t MAX_INITIAL_GROWTH_SPARE = 65536;
             auto count = content._objects.size();
+            ContentDesc description;
+            if (owned != nullptr)
+            {
+                description = std::move(*owned);
+            }
+            constexpr std::size_t MAX_INITIAL_GROWTH_SPARE = 65536;
             auto spare = std::min(count / 4, MAX_INITIAL_GROWTH_SPARE);
             description._objects.reserve(std::min(std::size_t(INVALID_INDEX), count + spare));
-            description._objects = content._objects;
-            description._energies = content._energies;
-            description._creatures = content._creatures;
-            description._genomes = content._genomes;
+            if (owned == nullptr)
+            {
+                description._objects = content._objects;
+                description._energies = content._energies;
+                description._creatures = content._creatures;
+                description._genomes = content._genomes;
+            }
             description = readScene(*physics, std::move(description));
             auto totals = eventTotals();
             _physics = std::move(physics);
@@ -800,6 +787,13 @@ namespace AlienMetal
         replaceData(dataToUpdate);
     }
 
+    void MetalSimulationWorker::setSimulationDataOwned(ContentDesc dataToUpdate)
+    {
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        replaceData(dataToUpdate, &dataToUpdate);
+    }
+
     void MetalSimulationWorker::removeSelectedObjects(bool includeClusters)
     {
         unsupported("removeSelectedObjects");
@@ -1189,7 +1183,7 @@ namespace AlienMetal
         }
         auto buffers = MetalSceneConverter::toBuffers(content);
         auto physics = std::make_unique<MetalPhysics>(makePreviewSettings(_previewTimestep, _previewDetailed, false));
-        uploadScene(*physics, buffers);
+        uploadScene(*physics, std::move(buffers));
         content = readScene(*physics, std::move(content));
         _previewPhysics = std::move(physics);
         _previewDescription = std::move(content);

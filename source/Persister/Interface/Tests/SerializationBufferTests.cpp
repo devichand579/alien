@@ -91,6 +91,24 @@ namespace
         int sync() override { return -1; }
     };
 
+    class LimitedReadBuffer : public std::stringbuf
+    {
+    public:
+        explicit LimitedReadBuffer(std::string bytes)
+            : std::stringbuf(std::move(bytes), std::ios::in | std::ios::binary)
+        {}
+
+    protected:
+        std::streamsize xsgetn(char* destination, std::streamsize count) override
+        {
+            if (count > 64 * 1024)
+            {
+                throw std::runtime_error("A nested load requested an unbounded input transfer");
+            }
+            return std::stringbuf::xsgetn(destination, count);
+        }
+    };
+
     struct FailingDescription
     {
         template <typename Archive>
@@ -131,6 +149,146 @@ TEST(SerializationBufferTests, NestedDescriptionsKeepTheLegacyWireFormat)
     archive(decoded);
     context.throwOnFailure();
     EXPECT_EQ(original, decoded);
+}
+
+TEST(SerializationBufferTests, LargeNestedInputUsesBoundedParentTransfers)
+{
+    auto original = makeNode<false>(2 * 1024 * 1024 + 1, 2);
+    original.payload.at(65527) = 255;
+    original.payload.at(65528) = 255;
+    LimitedReadBuffer buffer(encode(original));
+    std::istream stream(&buffer);
+    DeserializationContext context;
+    cereal::PortableBinaryInputArchive archive(stream);
+    BufferNode<false> decoded;
+    archive(decoded);
+    context.throwOnFailure();
+    EXPECT_EQ(original, decoded);
+}
+
+TEST(SerializationBufferTests, BigEndianParentKeepsIndependentNestedArchiveByteOrder)
+{
+    auto original = makeNode<false>(200000, 2);
+    std::ostringstream encoded(std::ios::binary);
+    {
+        SerializationContext context;
+        cereal::PortableBinaryOutputArchive archive(encoded, cereal::PortableBinaryOutputArchive::Options::BigEndian());
+        archive(original);
+        context.throwOnFailure();
+    }
+    LimitedReadBuffer buffer(std::move(encoded).str());
+    std::istream stream(&buffer);
+    DeserializationContext context;
+    cereal::PortableBinaryInputArchive archive(stream);
+    BufferNode<false> decoded;
+    archive(decoded);
+    context.throwOnFailure();
+    EXPECT_EQ(original, decoded);
+}
+
+TEST(SerializationBufferTests, UnknownLargeDescriptionIsSkippedBeforeReadingTheKnownSibling)
+{
+    std::ostringstream encoded(std::ios::binary);
+    {
+        cereal::PortableBinaryOutputArchive archive(encoded);
+        archive(cereal::AttributeMap{});
+        archive(std::vector<int>{1, 2});
+        writeLegacyDescription(archive, std::vector<uint8_t>(2 * 1024 * 1024 + 1, 37));
+        writeLegacyDescription(archive, uint64_t(123456789));
+    }
+    LimitedReadBuffer buffer(std::move(encoded).str());
+    std::istream stream(&buffer);
+    DeserializationContext context;
+    cereal::PortableBinaryInputArchive archive(stream);
+    uint64_t sibling = 0;
+    {
+        auto scope = cereal::getSerializationScope(SerializationTask::Load, archive);
+        scope.addDesc(SerializationKey(2), sibling);
+    }
+    context.throwOnFailure();
+    EXPECT_EQ(123456789u, sibling);
+}
+
+TEST(SerializationBufferTests, UnreadNestedTailIsDiscardedWithoutConsumingTheNextParentValue)
+{
+    std::ostringstream payload(std::ios::binary);
+    {
+        cereal::PortableBinaryOutputArchive archive(payload);
+        archive(uint64_t(123456789));
+        auto tail = std::string(128 * 1024, 'x');
+        archive(cereal::binary_data(tail.data(), tail.size()));
+    }
+    auto bytes = std::move(payload).str();
+    std::ostringstream encoded(std::ios::binary);
+    {
+        cereal::PortableBinaryOutputArchive archive(encoded);
+        archive(uint64_t(bytes.size()));
+        archive(cereal::binary_data(bytes.data(), bytes.size()));
+        archive(uint32_t(987654321));
+    }
+    LimitedReadBuffer source(std::move(encoded).str());
+    std::istream stream(&source);
+    cereal::PortableBinaryInputArchive archive(stream);
+    uint64_t size = 0;
+    archive(size);
+    SerializationInputBuffer buffer(archive, size);
+    std::istream nestedStream(&buffer);
+    uint64_t value = 0;
+    {
+        cereal::PortableBinaryInputArchive nested(nestedStream);
+        nested(value);
+    }
+    buffer.discardRemaining();
+    uint32_t sibling = 0;
+    archive(sibling);
+    EXPECT_EQ(123456789u, value);
+    EXPECT_EQ(987654321u, sibling);
+}
+
+TEST(SerializationBufferTests, NestedOverreadCannotConsumeTheNextParentValue)
+{
+    std::ostringstream encoded(std::ios::binary);
+    {
+        cereal::PortableBinaryOutputArchive archive(encoded);
+        writeLegacyDescription(archive, uint64_t(123456789));
+        archive(uint32_t(987654321));
+    }
+    std::istringstream stream(std::move(encoded).str(), std::ios::binary);
+    cereal::PortableBinaryInputArchive archive(stream);
+    uint64_t size = 0;
+    archive(size);
+    SerializationInputBuffer buffer(archive, size);
+    std::istream nestedStream(&buffer);
+    {
+        cereal::PortableBinaryInputArchive nested(nestedStream);
+        uint64_t value = 0;
+        nested(value);
+        EXPECT_EQ(123456789u, value);
+        uint8_t extra = 0;
+        EXPECT_THROW(nested(extra), cereal::Exception);
+    }
+    uint32_t sibling = 0;
+    archive(sibling);
+    EXPECT_EQ(987654321u, sibling);
+}
+
+TEST(SerializationBufferTests, TruncatedNestedInputFailsWithoutPoisoningTheNextLoad)
+{
+    auto original = makeNode<false>(200000, 2);
+    auto bytes = encode(original);
+    auto decode = [](std::string bytes)
+    {
+        std::istringstream stream(std::move(bytes), std::ios::binary);
+        DeserializationContext context;
+        cereal::PortableBinaryInputArchive archive(stream);
+        BufferNode<false> decoded;
+        archive(decoded);
+        context.throwOnFailure();
+        return decoded;
+    };
+    auto truncated = bytes.substr(0, bytes.size() - 1);
+    EXPECT_THROW(decode(std::move(truncated)), std::exception);
+    EXPECT_EQ(original, decode(std::move(bytes)));
 }
 
 TEST(SerializationBufferTests, SingleCharacterAndBulkWritesKeepAllBytesInBoundedChunks)

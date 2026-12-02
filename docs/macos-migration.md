@@ -5044,6 +5044,85 @@ keeps the decoded description and complete temporary `SceneBuffers` arrays
 while creating GPU storage. Reducing that overlap is the next memory target;
 these stopped pilots do not establish a million-object simulation pass.
 
+## Bounded scene loading and multi-million-object GPU pilots
+
+The next loading pass removes several overlapping allocations without changing
+simulation operators or the checkpoint wire format:
+
+- Nested descriptions are decoded through a bounded input stream, using a
+  512-byte inline cache or a 64 KiB cache for larger fields. Unknown fields and
+  unread child tails are drained within their declared byte boundary. Endian
+  conversion remains the responsibility of each nested archive.
+- The facade and worker expose an owned-input path. Metal transfers the decoded
+  description into its host mirror after a successful replacement upload; the
+  existing const-input API and other backends retain their copy semantics. The
+  CLI and GUI world-resize operation use the owned path. GUI file loading still
+  retains a separate description for flashback and is not covered by this saving.
+- Scene conversion reserves known plane sizes. On macOS, large temporary object
+  planes and upload workspaces use mapped storage that is unmapped after use.
+  Each staged plane is copied into shared Metal storage and released before the
+  next allocations. Readback spans are rebound to the destination before the
+  source is released. GPU buffers own their final storage; this is not a no-copy
+  buffer adoption path.
+
+The complete native app/CLI build and all 53 lightweight CTest groups passed
+with a 689.47 MiB peak. Fourteen focused Metal groups also passed with API and
+shader validation at an 889.45 MiB peak. Regressions cover copied versus owned
+GPU trajectories, absent optional planes, invalid replacement preservation,
+66,000-object mapped planes and neural payloads, bounded parent reads, big-endian
+parent archives, unknown fields, unread tails, truncation, and nested overreads.
+The three heavy reference/comparator groups were excluded. On the authorized
+NVIDIA GPU, 196 persistence tests and six facade tests passed, one persistence
+test remained disabled, and the production CUDA CLI loaded resource 150,
+advanced one GPU step, and saved. This is not a fresh full CUDA engine suite or
+Windows runtime validation.
+
+Original resource 139 completed eight GPU steps and a save in 3.760 seconds of
+simulation time, peaking at 4,265.11 MiB; its loading phase peaked at 3,514.32 MiB.
+A zero-step GPU reload and save of the older eight-step checkpoint matched the
+world, timestep, parameters, and all 719,164,048 encoded content bytes after
+sorting only energy IDs. This checks retained checkpoint content, not identical
+independent evolved trajectories. Independent eight-step outputs differ. A
+repeated frozen baseline also differs in physical values after four steps;
+that establishes baseline variability, but does not by itself explain every
+later difference. No general bit-for-bit trajectory equivalence is claimed.
+
+The earlier two-tile upload stops are superseded by these completed GPU pilots
+on the M5 Pro with 24 GiB unified RAM:
+
+| Initial objects | GPU steps | Simulation wall time | Final objects | Peak process footprint | Save wall time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,613,074 | 1 | 0.889 s | 1,613,061 | 6,841.02 MiB | No save |
+| 1,613,074 | 8 | 7.902 s | 1,613,061 | 8,048.04 MiB | 10.803 s |
+| 2,419,611 | 1 | 1.623 s | 2,419,594 | 8,198.52 MiB | No save |
+| 2,419,611 | 8 | 12.863 s | 2,419,608 | 9,860.41 MiB | 16.829 s |
+| 2,419,611 | 39 (one continuous minute) | 61.288 s | 2,419,691 | 10,117.15 MiB | 16.363 s |
+
+These pilots use the production GPU facade and serializer through a private
+headless driver. Loading and saving are excluded from simulation time and
+included in the peak process footprint. All completed with normal pressure and
+no added swap. The user authorized a 16 GiB ceiling for large-scene runs;
+warning memory pressure or more than 256 MiB additional system swap still stops
+the owned diagnostic. Small unit suites retain their separate lower budgets.
+
+Both scaled fixtures use the application's existing world-resize operation,
+retain configured physics and mutation rates, and preserve distinct genome
+identities. The three-tile fixture has 42,603 energy particles, 66,711 creatures,
+and 24,870 genomes in a 30,000 by 1,500 world. All connections remained reciprocal
+and original minimum-image displacements were retained within 0.00293 world
+units, with no wall seam repairs. Spatial layers and sources remain at their
+original locations, as in application resize; the fixtures are not exact
+repetitions of the original biome. Three-tile preparation peaked at 4,099.08 MiB.
+
+The first 2.42-million-object step spent 1.183 seconds in scene conversion and
+host services out of 1.622 seconds total, versus 0.252 seconds of GPU execution.
+Memory headroom alone therefore does not meet the speed target. Continuous
+15-minute execution with at least two million actual objects and responsive GUI
+controls remains unverified. The next targets are sustained resource measurements
+and reducing full host-scene refresh costs while preserving current simulation
+semantics. Reports and checkpoints are under
+`build-agent-tools/local-stability/energy-growth/` and `larger-scenes/`.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

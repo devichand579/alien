@@ -6,38 +6,11 @@
 
 #include <Data/Descs.h>
 
-#include "MetalTypes.h"
+#include "MetalSceneBuffers.h"
 #include "MetalSceneView.h"
 
 namespace AlienMetal
 {
-    struct SceneBuffers
-    {
-        std::vector<Particle> particles;
-        std::vector<Connection> connections;
-        std::vector<ParticleProperties> properties;
-        std::vector<std::uint64_t> objectIds;
-        std::vector<EnergyParticle> energies;
-        std::vector<std::uint64_t> energyIds;
-        std::vector<ObjectEnergy> objectEnergies;
-        std::vector<CellStateData> cellStates;
-        std::vector<CreatureStateData> creatureStates;
-        std::vector<UInt> geneNodeCounts;
-        std::vector<ConstructorGeneData> constructorGenes;
-        std::vector<ConstructorNodeData> constructorNodes;
-        std::vector<GenomeGeneData> genomeGenes;
-        std::vector<GenomeNodeTemplate> genomeNodes;
-        std::vector<SignalEntryData> genomeEntries;
-        std::vector<GenomeStateData> genomeStates;
-        std::vector<NeuralNetworkData> neuralNetworks;
-        std::vector<NeuralStateData> neuralStates;
-        std::vector<SignalCellData> signalCells;
-        std::vector<SignalEntryData> signalEntries;
-        std::vector<SensorCellData> sensorCells;
-        std::vector<MuscleCellData> muscleCells;
-        std::uint64_t nextEntityId = 1;
-    };
-
     struct LiveSceneMetadata
     {
         std::vector<std::size_t> creatures;

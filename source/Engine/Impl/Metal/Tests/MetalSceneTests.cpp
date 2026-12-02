@@ -74,6 +74,135 @@ namespace
     }
 }
 
+TEST(MetalSceneTests, ownedUploadPreservesCompleteSceneAndGpuTrajectory)
+{
+    auto scene = createScene();
+    CellDesc cell;
+    cell._rawEnergy = 37;
+    cell._usableEnergy = 123;
+    cell._age = 19;
+    cell._neuralNetwork._weights.at(7) = NeuralNetWeight::fromRawValue(-17);
+    cell._neuralNetwork._biases.at(2) = 0.25f;
+    cell._neuralActivity._signals.at(3) = -0.5f;
+    cell._neuralActivity._memory.at(1) = 0.75f;
+    scene.addCreature({ObjectDesc().pos({7, 3}).color(5).type(cell)});
+    scene._energies.push_back(EnergyDesc().pos({8, 12}).vel({0.1f, 0.2f}).energy(1000).color(6));
+    auto buffers = MetalSceneConverter::toBuffers(scene);
+    PhysicsSettings settings;
+    settings.worldWidth = 16;
+    settings.worldHeight = 16;
+    settings.enableFusion = true;
+    settings.fusionVelocity = 0;
+    settings.enableNeuralSignals = true;
+    settings.enableEnergySplitting = true;
+    settings.energySplitProbability = 1;
+    settings.particleSplitEnergy.fill(400);
+    MetalPhysics borrowed(settings);
+    borrowed.setParticles(
+        buffers.particles,
+        buffers.connections,
+        buffers.properties,
+        buffers.objectEnergies,
+        buffers.cellStates,
+        buffers.creatureStates,
+        buffers.neuralNetworks,
+        buffers.neuralStates,
+        buffers.signalCells,
+        buffers.signalEntries,
+        buffers.sensorCells,
+        buffers.geneNodeCounts,
+        buffers.muscleCells,
+        buffers.constructorGenes,
+        buffers.constructorNodes,
+        buffers.genomeGenes,
+        buffers.genomeNodes,
+        buffers.genomeEntries,
+        buffers.genomeStates,
+        buffers.objectIds);
+    borrowed.setEnergyParticles(buffers.energies, buffers.energyIds, buffers.nextEntityId);
+    MetalPhysics owned(settings);
+    owned.setScene(std::move(buffers));
+    auto expected = scene;
+    auto actual = scene;
+    for (int step = 0; step < 4; ++step)
+    {
+        expected = MetalSceneConverter::updateOwnedScene(std::move(expected), borrowed.getSceneView(), borrowed.getEnergyIds(), true);
+        actual = MetalSceneConverter::updateOwnedScene(std::move(actual), owned.getSceneView(), owned.getEnergyIds(), true);
+        EXPECT_EQ(expected, actual) << "GPU step " << step;
+        borrowed.step();
+        owned.step();
+    }
+    EXPECT_EQ(4u, actual._energies.size());
+}
+
+TEST(MetalSceneTests, ownedUploadRetainsDefaultsForAbsentOptionalPlanes)
+{
+    SceneBuffers buffers;
+    buffers.particles = {{{10, 20}, {0.2f, 0.1f}, 1, 0, 0, 0}};
+    buffers.nextEntityId = 2;
+    MetalPhysics physics(PhysicsSettings{});
+    physics.setScene(std::move(buffers));
+    EXPECT_EQ(SOLID_PARTICLE, physics.getParticleProperties().at(0).type);
+    EXPECT_EQ(1u, physics.getObjectEnergies().at(0).id);
+    auto network = physics.getNeuralNetworks().at(0);
+    for (UInt row = 0; row < NEURAL_OUTPUT_COUNT; ++row)
+    {
+        EXPECT_FLOAT_EQ(0, network.biases[row]);
+        EXPECT_EQ(NEURAL_IDENTITY, network.activationFunctions[row]);
+        for (UInt col = 0; col < NEURAL_INPUT_COUNT; ++col)
+        {
+            EXPECT_EQ(row == col ? 32 : 0, network.weights[row * NEURAL_INPUT_COUNT + col]);
+        }
+    }
+    physics.step();
+    EXPECT_NEAR(10.02f, physics.getParticles().at(0).position.x, 0.0001f);
+    EXPECT_NEAR(20.01f, physics.getParticles().at(0).position.y, 0.0001f);
+}
+
+TEST(MetalSceneTests, largeOwnedPlanesPreserveEveryObjectAndNeuralPayloadAfterGpuUpload)
+{
+    constexpr UInt COUNT = 66000;
+    SceneBuffers buffers;
+    buffers.particles.resize(COUNT);
+    buffers.properties.resize(COUNT);
+    buffers.objectEnergies.resize(COUNT);
+    buffers.neuralNetworks.resize(COUNT);
+    for (UInt i = 0; i < COUNT; ++i)
+    {
+        buffers.particles.at(i) = {{1 + float(i % 512) * 2, 1 + float(i / 512) * 2}, {0.1f, 0.2f}, 1, 0, 0, 0};
+        buffers.properties.at(i) = {SOLID_PARTICLE, 0, 0, 0, i % COLOR_COUNT};
+        buffers.objectEnergies.at(i).id = 1000 + i;
+        buffers.objectEnergies.at(i).energy = float(10 + i % 7);
+        buffers.neuralNetworks.at(i).weights[1] = Int8(int(i % 64) - 32);
+        buffers.neuralNetworks.at(i).biases[0] = float(i % 16) / 32;
+    }
+    buffers.nextEntityId = 1000 + COUNT;
+    PhysicsSettings settings;
+    settings.worldWidth = 2048;
+    settings.worldHeight = 512;
+    settings.enableFusion = true;
+    settings.fusionVelocity = 0;
+    MetalPhysics physics(settings);
+    physics.setScene(std::move(buffers));
+    physics.step();
+    auto particles = physics.getParticles();
+    auto properties = physics.getParticleProperties();
+    auto energies = physics.getObjectEnergies();
+    auto networks = physics.getNeuralNetworks();
+    ASSERT_EQ(COUNT, particles.size());
+    ASSERT_EQ(COUNT, networks.size());
+    for (UInt i = 0; i < COUNT; ++i)
+    {
+        EXPECT_NEAR(1 + float(i % 512) * 2 + 0.01f, particles.at(i).position.x, 0.0001f);
+        EXPECT_NEAR(1 + float(i / 512) * 2 + 0.02f, particles.at(i).position.y, 0.0001f);
+        EXPECT_EQ(i % COLOR_COUNT, properties.at(i).color);
+        EXPECT_EQ(1000 + i, energies.at(i).id);
+        EXPECT_FLOAT_EQ(float(10 + i % 7), energies.at(i).energy);
+        EXPECT_EQ(int(i % 64) - 32, int(networks.at(i).weights[1]));
+        EXPECT_FLOAT_EQ(float(i % 16) / 32, networks.at(i).biases[0]);
+    }
+}
+
 TEST(MetalSceneTests, ownedReadbackReusesConnectionStorageAndUpdatesGraphValues)
 {
     auto scene = createScene();
@@ -2395,7 +2524,7 @@ TEST(MetalSceneTests, allMuscleModesPreserveConfigurationAndProcessState)
         EXPECT_EQ(SIGNAL_MUSCLE_CELL, buffers.signalCells.at(i).type);
         EXPECT_EQ(i, buffers.muscleCells.at(i).mode);
     }
-    auto readback = [&](std::vector<MuscleCellData> const& muscles)
+    auto readback = [&](std::span<MuscleCellData const> muscles)
     {
         MetalSceneConverter::updateScene(
             scene,
