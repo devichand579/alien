@@ -559,20 +559,30 @@ namespace AlienMetal
         if (_geometryDirty || _renderedBuffers.lock() != geometryBuffers || !sameRequest)
         {
             auto view = _physics->getSceneView();
-            if (view.objectEnergies.size() != view.neuralStates.size())
+            if (view.objectEnergies.size() != view.neuralStates.size() || view.objectEnergies.size() != view.properties.size())
             {
                 throw std::logic_error("Metal geometry state does not match the live object IDs");
             }
             std::unordered_map<uint64_t, GeometryObjectState> states;
-            states.reserve(view.objectEnergies.size() + _description._energies.size());
             for (size_t i = 0; i < view.objectEnergies.size(); ++i)
             {
                 auto id = view.objectEnergies[i].id;
+                auto selected = _selection.getObjectSelection(id);
+                // Cell render state is already synchronized into the description.
+                if (selected == 0 && view.properties[i].type == CELL_PARTICLE)
+                {
+                    continue;
+                }
                 auto const& state = view.neuralStates[i];
+                if (selected == 0 && state.event == CELL_EVENT_NONE && state.eventCounter == 0 && state.highlightIntensity == 0
+                    && state.activity.signals[0] == 0)
+                {
+                    continue;
+                }
                 states.emplace(
                     id,
                     GeometryObjectState{
-                        .selected = _selection.getObjectSelection(id),
+                        .selected = selected,
                         .event = CellEvent(state.event),
                         .eventCounter = static_cast<uint8_t>(state.eventCounter),
                         .eventPosition = {state.eventPosition.x, state.eventPosition.y},
@@ -581,7 +591,10 @@ namespace AlienMetal
             }
             for (auto const& energy : _description._energies)
             {
-                states.emplace(energy._id, GeometryObjectState{.selected = _selection.getEnergySelection(energy._id)});
+                if (auto selected = _selection.getEnergySelection(energy._id); selected != 0)
+                {
+                    states.emplace(energy._id, GeometryObjectState{.selected = selected});
+                }
             }
             auto settings = _settingsForSimulation;
             settings.simulationParameters = currentParameters();

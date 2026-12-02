@@ -102,6 +102,44 @@ TEST(MetalGeometryCacheTests, PausedFramesReuseGeometryAndChangesRemainVisible)
     EXPECT_THROW(facade.tryCopyBuffersFromCudaToRenderer({}, request), std::invalid_argument);
 }
 
+TEST(MetalGeometryCacheTests, RuntimeFreeCellAttacksAndSelectionsRemainVisible)
+{
+    SimulationParameters parameters;
+    parameters.friction.baseValue = 0;
+    parameters.innerFriction.value = 0;
+    parameters.radiationType1_strength.baseValue = ColorVector<float>::uniform(0);
+    parameters.attackerStrength.value = 0.1f;
+    parameters.attackerRadius.value = ColorVector<float>::uniform(3.5f);
+    parameters.attackerEnergyCost.baseValue = ColorVector<float>::uniform(0);
+    parameters.cellDeathProbability.baseValue = ColorVector<float>::uniform(0);
+    parameters.particleTransformationAllowed.value = false;
+    auto content = ContentDesc().addCreature({ObjectDesc().id(1).pos({20, 20}).type(
+        CellDesc().rawEnergy(0).usableEnergy(1000).cellType(AttackerDesc().mode(AttackFreeCellDesc())).neuralNetwork(NeuralNetDesc().bias(0, 1)))});
+    content._objects.push_back(ObjectDesc().id(2000).pos({20, 23}).type(FreeCellDesc().energy(100)));
+    content._energies.push_back(EnergyDesc().id(3000).pos({40, 40}).energy(350));
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters);
+    facade.setSimulationDataOwned(std::move(content));
+    facade.calcTimesteps(1);
+    auto data = facade.getSimulationData();
+    EXPECT_LT(data._objects.at(1).getFreeCellRef()._energy, 100);
+    auto buffers = _HostGeometryBuffers::create();
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {64, 64}}};
+    auto render = [&] { facade.tryCopyBuffersFromCudaToRenderer(buffers, request); };
+    render();
+    ASSERT_EQ(2, buffers->getAttackEventData().size());
+    EXPECT_TRUE(buffers->getSelectedObjectData().empty());
+    facade.switchSelection(data._objects.at(1)._pos, 0.25f);
+    facade.swapSelection({40, 40}, 0.25f);
+    render();
+    EXPECT_EQ(2, buffers->getAttackEventData().size());
+    EXPECT_EQ(2, buffers->getSelectedObjectData().size());
+    facade.removeSelection();
+    render();
+    EXPECT_EQ(2, buffers->getAttackEventData().size());
+    EXPECT_TRUE(buffers->getSelectedObjectData().empty());
+}
+
 TEST(MetalGeometryCacheTests, BackgroundGeometryUsesTheProductionWorkerAndResetsAcrossSessions)
 {
     auto facade = std::make_shared<_SimulationFacadeImpl>();

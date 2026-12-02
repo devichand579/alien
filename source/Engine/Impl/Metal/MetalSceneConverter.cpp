@@ -70,6 +70,37 @@ namespace AlienMetal
 
     namespace
     {
+        void validateObjectEnergy(ObjectEnergy const& energy)
+        {
+            if (!std::isfinite(energy.energy) || energy.energy < 0 || !std::isfinite(energy.usableEnergy) || energy.usableEnergy < 0
+                || (energy.flags & ~(ENERGY_DIGESTOR | ENERGY_UNDER_CONSTRUCTION)) != 0)
+            {
+                throw std::invalid_argument("Invalid Metal object energy readback or unknown object ID");
+            }
+        }
+
+        void updateObjectEnergy(ObjectDesc& object, ObjectEnergy const& energy)
+        {
+            switch (object.getObjectType())
+            {
+            case ObjectType_Solid:
+                object.getSolidRef()._energy = energy.energy;
+                break;
+            case ObjectType_Fluid:
+                object.getFluidRef()._energy = energy.energy;
+                break;
+            case ObjectType_FreeCell:
+                object.getFreeCellRef()._energy = energy.energy;
+                object.getFreeCellRef()._age = std::bit_cast<int>(energy.age);
+                break;
+            case ObjectType_Cell:
+                object.getCellRef()._rawEnergy = energy.energy;
+                object.getCellRef()._usableEnergy = energy.usableEnergy;
+                object.getCellRef()._age = std::bit_cast<int>(energy.age);
+                break;
+            }
+        }
+
         boost::unordered_flat_map<std::uint64_t, UInt> indexObjects(ContentDesc const& description)
         {
             if (description._objects.size() >= INVALID_INDEX)
@@ -791,7 +822,7 @@ namespace AlienMetal
             }
         }
         updateDescriptionAtIndices(updated, particles, connections, objectIds, destinations, true);
-        updateObjectEnergiesAtIndices(updated, objectEnergies, destinations);
+        std::unordered_set<std::uint64_t> newCreatures;
         if (!cellStates.empty() || (!creatureStates.empty() && particles.empty()))
         {
             std::unordered_map<std::uint64_t, std::size_t> creatureIndices;
@@ -816,7 +847,6 @@ namespace AlienMetal
             std::unordered_set<std::uint64_t> existingCreatures;
             existingCreatures.reserve(updated._creatures.size());
             std::unordered_set<std::uint64_t> implicitCreatures;
-            std::unordered_set<std::uint64_t> newCreatures;
             for (auto const& creature : updated._creatures)
             {
                 if (!existingCreatures.insert(creature._id).second || !creatureIndices.contains(creature._id))
@@ -872,19 +902,61 @@ namespace AlienMetal
                 newCreatures.insert(state.id);
                 updated._creatures.push_back(CreatureDesc().id(state.id).genomeId(state.genomeId));
             }
-            for (std::size_t i = 0; i < cellStates.size(); ++i)
+            for (auto& creature : updated._creatures)
+            {
+                auto found = creatureIndices.find(creature._id);
+                if (found == creatureIndices.end())
+                {
+                    throw std::invalid_argument("Metal creature-state readback is missing an existing creature");
+                }
+                creature._headUpdateId = std::bit_cast<int>(creatureStates[found->second].headUpdateId);
+                creature._lineageId = std::bit_cast<int>(creatureStates[found->second].lineageId);
+                creature._numCells = std::bit_cast<int>(creatureStates[found->second].numCells);
+                auto const& state = creatureStates[found->second];
+                creature._genomeId = state.genomeId;
+                creature._generation = std::bit_cast<int>(state.generation);
+                creature._mutationState = MutationState(state.mutationState);
+                creature._accumulatedMutations = state.accumulatedMutations;
+                creature._accumulatedMutationsInLineage = state.accumulatedMutationsInLineage;
+                creature._nextConstructionId = state.nextConstructionId;
+                auto ancestor = state.ancestorId;
+                creature._ancestorId = ancestor == BIOLOGY_NO_CONSTRUCTED_CELL ? std::nullopt : std::optional<std::uint64_t>(ancestor);
+            }
+        }
+        if (!muscleCells.empty())
+        {
+            validateMuscleCells(muscleCells);
+        }
+        if (!sensorCells.empty())
+        {
+            validateSensorCells(sensorCells);
+        }
+        if (!signalCells.empty())
+        {
+            validateSignalCells(signalCells, signalEntries);
+        }
+        for (std::size_t i = 0; i < particles.size(); ++i)
+        {
+            auto& object = updated._objects.at(destinations.at(i));
+            validateObjectEnergy(objectEnergies[i]);
+            updateObjectEnergy(object, objectEnergies[i]);
+            if (!cellStates.empty() && !isValidCellState(cellStates[i]))
+            {
+                throw std::invalid_argument("Invalid Metal cell-state readback");
+            }
+            if (!neuralStates.empty() && !isValidNeuralState(neuralStates[i]))
+            {
+                throw std::invalid_argument("Invalid Metal neural-state readback");
+            }
+            if (object.getObjectType() != ObjectType_Cell)
+            {
+                continue;
+            }
+            auto& cell = object.getCellRef();
+            auto cellType = cell.getCellType();
+            if (!cellStates.empty())
             {
                 auto const& state = cellStates[i];
-                if (!isValidCellState(state))
-                {
-                    throw std::invalid_argument("Invalid Metal cell-state readback");
-                }
-                auto& object = updated._objects.at(destinations.at(i));
-                if (object.getObjectType() != ObjectType_Cell)
-                {
-                    continue;
-                }
-                auto& cell = object.getCellRef();
                 if (state.creatureIndex >= creatureStates.size()
                     || creatureStates[state.creatureIndex].id != (UInt64(properties[i].creatureIdLow) | (UInt64(properties[i].creatureIdHigh) << 32))
                     || ((state.flags & BIOLOGY_CONSTRUCTOR) != 0) != cell._constructor.has_value())
@@ -910,7 +982,7 @@ namespace AlienMetal
                 cell._headUpdateId = std::bit_cast<int>(state.headUpdateId);
                 cell._frontAngle = state.frontAngle == BIOLOGY_UNSET_FRONT_ANGLE ? std::nullopt : std::optional<float>(state.frontAngle);
                 cell._headCell = (state.flags & BIOLOGY_HEAD_CELL) != 0;
-                if (cell.getCellType() == CellType_Digestor)
+                if (cellType == CellType_Digestor)
                 {
                     std::get<DigestorDesc>(cell._cellType)._rawEnergyConductivity = state.rawEnergyConductivity;
                 }
@@ -930,87 +1002,31 @@ namespace AlienMetal
                         state.lastConstructedCellId == BIOLOGY_NO_CONSTRUCTED_CELL ? std::nullopt : std::optional<std::uint64_t>(state.lastConstructedCellId);
                 }
             }
-            for (auto& creature : updated._creatures)
+            if (!neuralNetworks.empty())
             {
-                auto found = creatureIndices.find(creature._id);
-                if (found == creatureIndices.end())
-                {
-                    throw std::invalid_argument("Metal creature-state readback is missing an existing creature");
-                }
-                creature._headUpdateId = std::bit_cast<int>(creatureStates[found->second].headUpdateId);
-                creature._lineageId = std::bit_cast<int>(creatureStates[found->second].lineageId);
-                creature._numCells = std::bit_cast<int>(creatureStates[found->second].numCells);
-                auto const& state = creatureStates[found->second];
-                creature._genomeId = state.genomeId;
-                creature._generation = std::bit_cast<int>(state.generation);
-                creature._mutationState = MutationState(state.mutationState);
-                creature._accumulatedMutations = state.accumulatedMutations;
-                creature._accumulatedMutationsInLineage = state.accumulatedMutationsInLineage;
-                creature._nextConstructionId = state.nextConstructionId;
-                auto ancestor = state.ancestorId;
-                creature._ancestorId = ancestor == BIOLOGY_NO_CONSTRUCTED_CELL ? std::nullopt : std::optional<std::uint64_t>(ancestor);
+                applyNeuralNetworkData(cell._neuralNetwork, neuralNetworks[i]);
             }
-        }
-        if (!neuralNetworks.empty())
-        {
-            for (std::size_t i = 0; i < neuralNetworks.size(); ++i)
-            {
-                auto& object = updated._objects.at(destinations.at(i));
-                if (object.getObjectType() == ObjectType_Cell)
-                {
-                    applyNeuralNetworkData(object.getCellRef()._neuralNetwork, neuralNetworks[i]);
-                }
-            }
-        }
-        if (!neuralStates.empty())
-        {
-            for (std::size_t i = 0; i < neuralStates.size(); ++i)
+            if (!neuralStates.empty())
             {
                 auto const& state = neuralStates[i];
-                if (!isValidNeuralState(state))
+                if (cell._neuralActivity._signals.size() != NEURAL_SIGNAL_COUNT || cell._neuralActivity._memory.size() != NEURAL_MEMORY_COUNT)
                 {
-                    throw std::invalid_argument("Invalid Metal neural-state readback");
+                    throw std::invalid_argument("Invalid ALIEN neural activity dimensions during readback");
                 }
-                auto& object = updated._objects.at(destinations.at(i));
-                if (object.getObjectType() == ObjectType_Cell)
-                {
-                    auto& cell = object.getCellRef();
-                    if (cell._neuralActivity._signals.size() != NEURAL_SIGNAL_COUNT || cell._neuralActivity._memory.size() != NEURAL_MEMORY_COUNT)
-                    {
-                        throw std::invalid_argument("Invalid ALIEN neural activity dimensions during readback");
-                    }
-                    std::ranges::copy(state.activity.signals, cell._neuralActivity._signals.begin());
-                    std::ranges::copy(state.activity.memory, cell._neuralActivity._memory.begin());
-                    cell._event = CellEvent(state.event);
-                    cell._eventCounter = int(state.eventCounter);
-                    cell._highlightIntensity = std::uint8_t(state.highlightIntensity);
-                    cell._eventPos = {state.eventPosition.x, state.eventPosition.y};
-                }
+                std::ranges::copy(state.activity.signals, cell._neuralActivity._signals.begin());
+                std::ranges::copy(state.activity.memory, cell._neuralActivity._memory.begin());
+                cell._event = CellEvent(state.event);
+                cell._eventCounter = int(state.eventCounter);
+                cell._highlightIntensity = std::uint8_t(state.highlightIntensity);
+                cell._eventPos = {state.eventPosition.x, state.eventPosition.y};
             }
-        }
-        if (!muscleCells.empty())
-        {
-            validateMuscleCells(muscleCells);
-            for (std::size_t i = 0; i < muscleCells.size(); ++i)
+            if (!muscleCells.empty() && cellType == CellType_Muscle)
             {
-                auto& object = updated._objects.at(destinations.at(i));
-                if (object.getObjectType() == ObjectType_Cell && object.getCellRef().getCellType() == CellType_Muscle)
-                {
-                    updateMuscleDescription(std::get<MuscleDesc>(object.getCellRef()._cellType), muscleCells[i]);
-                }
+                updateMuscleDescription(std::get<MuscleDesc>(cell._cellType), muscleCells[i]);
             }
-        }
-        if (!sensorCells.empty())
-        {
-            validateSensorCells(sensorCells);
-            for (std::size_t i = 0; i < sensorCells.size(); ++i)
+            if (!sensorCells.empty() && cellType == CellType_Sensor)
             {
-                auto& object = updated._objects.at(destinations.at(i));
-                if (object.getObjectType() != ObjectType_Cell || object.getCellRef().getCellType() != CellType_Sensor)
-                {
-                    continue;
-                }
-                auto& description = std::get<SensorDesc>(object.getCellRef()._cellType);
+                auto& description = std::get<SensorDesc>(cell._cellType);
                 auto const& sensor = sensorCells[i];
                 if (sensor.mode != UInt(description.getMode()))
                 {
@@ -1022,24 +1038,14 @@ namespace AlienMetal
                                                              .creatureIdPart(std::uint16_t(sensor.lastMatchCreatureIdPart))
                                                              .pos({sensor.lastMatchPosition.x, sensor.lastMatchPosition.y}));
             }
-        }
-        if (!signalCells.empty())
-        {
-            validateSignalCells(signalCells, signalEntries);
-            for (std::size_t i = 0; i < signalCells.size(); ++i)
+            if (!signalCells.empty())
             {
-                auto& object = updated._objects.at(destinations.at(i));
-                if (object.getObjectType() != ObjectType_Cell)
-                {
-                    continue;
-                }
-                auto& cell = object.getCellRef();
                 auto const& signal = signalCells[i];
-                if (signal.type != UInt(cell.getCellType()))
+                if (signal.type != UInt(cellType))
                 {
                     throw std::invalid_argument("Metal signal-cell readback changed the cell type");
                 }
-                if (cell.getCellType() == CellType_Reconnector)
+                if (cellType == CellType_Reconnector)
                 {
                     auto const& reconnector = std::get<ReconnectorDesc>(cell._cellType);
                     bool valid = signal.mode == UInt(reconnector.getMode());
@@ -1059,40 +1065,40 @@ namespace AlienMetal
                         throw std::invalid_argument("Metal reconnector readback changed its restrictions");
                     }
                 }
-                else if (cell.getCellType() == CellType_Detonator)
+                else if (cellType == CellType_Detonator)
                 {
                     auto& detonator = std::get<DetonatorDesc>(cell._cellType);
                     detonator._state = DetonatorState(signal.detonatorState);
                     detonator._countdown = signal.detonatorCountdown;
                 }
-                else if (cell.getCellType() == CellType_Depot)
+                else if (cellType == CellType_Depot)
                 {
                     std::get<DepotDesc>(cell._cellType)._storedUsableEnergy = signal.depotStored;
                 }
-                else if (cell.getCellType() == CellType_Attacker || cell.getCellType() == CellType_Defender)
+                else if (cellType == CellType_Attacker || cellType == CellType_Defender)
                 {
-                    auto mode = cell.getCellType() == CellType_Attacker ? UInt(std::get<AttackerDesc>(cell._cellType).getMode())
+                    auto mode = cellType == CellType_Attacker ? UInt(std::get<AttackerDesc>(cell._cellType).getMode())
                                                                         : UInt(std::get<DefenderDesc>(cell._cellType)._mode);
                     if (signal.mode != mode)
                     {
                         throw std::invalid_argument("Metal attacker or defender readback changed the mode");
                     }
                 }
-                else if (cell.getCellType() == CellType_Injector)
+                else if (cellType == CellType_Injector)
                 {
                     if (signal.injectorGeneIndex != std::uint16_t(std::get<InjectorDesc>(cell._cellType)._geneIndex))
                     {
                         throw std::invalid_argument("Metal injector readback changed its gene index");
                     }
                 }
-                else if (cell.getCellType() == CellType_Communicator)
+                else if (cellType == CellType_Communicator)
                 {
                     if (signal.mode != UInt(std::get<CommunicatorDesc>(cell._cellType).getMode()))
                     {
                         throw std::invalid_argument("Metal communicator readback changed the mode");
                     }
                 }
-                else if (cell.getCellType() == CellType_Generator)
+                else if (cellType == CellType_Generator)
                 {
                     auto& generator = std::get<GeneratorDesc>(cell._cellType);
                     if (signal.mode != UInt(generator.getMode()))
@@ -1101,7 +1107,7 @@ namespace AlienMetal
                     }
                     generator._numPulses = std::bit_cast<int>(signal.numPulses);
                 }
-                else if (cell.getCellType() == CellType_Memory)
+                else if (cellType == CellType_Memory)
                 {
                     auto& memory = std::get<MemoryDesc>(cell._cellType);
                     if (signal.mode != UInt(memory.getMode()))
@@ -1238,33 +1244,11 @@ namespace AlienMetal
     {
         for (auto const& energy : energies)
         {
-            if (!std::isfinite(energy.energy) || energy.energy < 0 || !std::isfinite(energy.usableEnergy) || energy.usableEnergy < 0
-                || (energy.flags & ~(ENERGY_DIGESTOR | ENERGY_UNDER_CONSTRUCTION)) != 0)
-            {
-                throw std::invalid_argument("Invalid Metal object energy readback or unknown object ID");
-            }
+            validateObjectEnergy(energy);
         }
         for (std::size_t i = 0; i < energies.size(); ++i)
         {
-            auto& object = description._objects.at(destinations[i]);
-            switch (object.getObjectType())
-            {
-            case ObjectType_Solid:
-                object.getSolidRef()._energy = energies[i].energy;
-                break;
-            case ObjectType_Fluid:
-                object.getFluidRef()._energy = energies[i].energy;
-                break;
-            case ObjectType_FreeCell:
-                object.getFreeCellRef()._energy = energies[i].energy;
-                object.getFreeCellRef()._age = std::bit_cast<int>(energies[i].age);
-                break;
-            case ObjectType_Cell:
-                object.getCellRef()._rawEnergy = energies[i].energy;
-                object.getCellRef()._usableEnergy = energies[i].usableEnergy;
-                object.getCellRef()._age = std::bit_cast<int>(energies[i].age);
-                break;
-            }
+            updateObjectEnergy(description._objects.at(destinations[i]), energies[i]);
         }
     }
 

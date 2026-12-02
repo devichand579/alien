@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <Base/Math.h>
 
 #include <Data/EngineConstants.h>
@@ -164,6 +166,7 @@ namespace
             {
                 creatures.emplace(creature._id, &creature);
             }
+            indices.reserve(scene._objects.size());
             objects.reserve(scene._objects.size());
             for (auto const& object : scene._objects)
             {
@@ -176,6 +179,7 @@ namespace
             }
             for (auto& object : objects)
             {
+                object.connections.reserve(object.description->_connections.size());
                 for (auto const& connection : object.description->_connections)
                 {
                     object.connections.emplace_back(indices.at(connection._objectId));
@@ -670,7 +674,7 @@ namespace
         RealVector2D renderedTopLeft;
         float margin = 10;
         std::vector<Object> objects;
-        std::unordered_map<uint64_t, size_t> indices;
+        boost::unordered_flat_map<uint64_t, size_t> indices;
         std::unordered_map<uint64_t, CreatureDesc const*> creatures;
         GeometryData data;
     };

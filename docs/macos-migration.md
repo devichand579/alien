@@ -5201,6 +5201,102 @@ The preceding fifteen-minute result used the frozen baseline, before this
 optimization. The current version needs its own sustained and complete GUI
 validation; the overall responsiveness goal remains open.
 
+## Fuse scene readback and reduce geometry allocations
+
+The Metal reader previously made separate passes over the same host objects for
+energies, cell metadata, neural networks, neural activity, muscles, sensors, and
+signal-cell state. These updates now share one pass after identity and creature
+metadata resolution. Optional plane checks still cover non-cell objects before
+the cell-only updates. Existing energy validation is shared with the independent
+energy-update API. The const-input wrapper retains its copy-before-update
+behavior; the owned API still requires discarding its source on conversion
+failure.
+
+Geometry extraction now reserves a flat object-ID index and exact per-object
+connection storage. The worker sends overrides for selections and runtime
+non-cell effects. Unselected cells use the render fields already synchronized
+into their descriptions. Free-cell attack events retain their GPU state, and
+selected energy particles retain their selection overrides. The running macOS
+renderer already performs geometry extraction asynchronously; its 500 ms lock
+wait is on that background path. These changes do not replace the transfer
+scheduler or reduce active simulation operators.
+
+A private comparison compiled the frozen `c3d9ff018` reader alongside the new
+reader and fed both the same GPU state through eight actual original-resource-139
+steps. The resulting 719,219,850 encoded content bytes matched exactly, including
+unused nonfinite event coordinates, without normalization or sorting. Peak
+footprint was 5,216.74 MiB with normal pressure and unchanged swap. This checks
+readback equivalence on shared GPU states, avoiding variability between
+independent physical trajectories.
+
+Three alternating pairs on the 2,419,611-object fixture compared the frozen
+production-facade driver with the fused reader for eight GPU steps. Median
+simulation wall time decreased from 10.546 to 8.388 seconds: 20.46% less time, or
+1.257 times the throughput. Loading and teardown are excluded; these runs do not
+save. Ordinary-frame conversion decreased from roughly 0.84 to 0.57 seconds,
+while host services still cost about 0.17 seconds. All runs retained normal
+pressure and unchanged swap under the 16 GiB guard. This improvement is in
+addition to the preceding constructor-dispatch change.
+
+The native app/CLI and all test targets built, and all 53 lightweight CTest
+groups passed, peaking at 612.83 MiB. Seven affected geometry, worker, scene,
+constructor-birth, genome, and rendering groups passed with Metal API and shader
+validation, peaking at 911.25 MiB. New regressions verify validation of non-cell
+optional planes, actual free-cell attack markers, and object/energy selections.
+The owned-versus-borrowed trajectory case also covers actual constructor births.
+The three heavy reference/comparator groups were excluded. On Linux, the shared
+geometry source passed a graph/activity-history/runtime-event/selection/replacement
+probe, six facade tests, and a resource-150 CUDA CLI step and save on the authorized
+GPU. This does not establish Windows runtime or full CUDA engine-suite coverage.
+
+The original 806,537-object scene was also exercised through the actual desktop
+app, with its full-width view, four GPU steps, pause, and an offscreen screenshot.
+These single desktop observations are not controlled timing distributions:
+
+| Desktop observation | Frozen baseline | Updated app |
+| --- | ---: | ---: |
+| Load response | 7.552 s | 4.690 s |
+| Four-step real-time increment | 4.650 s | 3.077 s |
+| Pause response | 624 ms | 398 ms |
+| Screenshot response | 725 ms | 505 ms |
+| Peak process footprint | 5,361.82 MiB | 5,276.55 MiB |
+
+Both checks had normal pressure and unchanged swap. Their ordinary state-read
+median was about 35 ms. Startup readiness delays are initialization measurements,
+not steady GUI latency or frame-rate evidence.
+
+The updated app loaded and displayed the 2,419,611-object fixture, advanced two
+steps, paused at timestep 23,786,728, and produced a valid full-world image. It
+peaked at 13,444.62 MiB with normal pressure and unchanged swap. The pause response
+was 1,231 ms and the screenshot response was 1,390 ms; smooth operation is not
+established by this brief check.
+
+A subsequent one-minute GUI attempt reached the first constructor/genome and
+object-capacity growth event, then its monitor stopped the owned app on **warning
+system memory pressure**, below the 16 GiB process ceiling. Its sampled peak was
+14,654.35 MiB; swap remained 695.5 MiB. Four GPU steps completed before the growth
+event at timestep 23,786,730. The 28.756-second resource trace includes startup
+and loading and is not a completed simulation minute. Pressure returned to
+normal after the owned process closed.
+
+A further experiment moved bounded object reservations into loading and left
+bounded spare storage in owned genome tables. Its unit and GPU validation checks
+passed and the growth trace showed no genome-table replacement at the first
+birth, but the GUI retry still reached warning pressure, at a 15,336.54 MiB peak.
+That experiment retained more memory and was removed; it is not part of this
+checkpoint. The owned app closed and swap did not increase.
+
+The GUI currently retains a full decoded scene for flashback in addition to the
+worker's host mirror, unlike the owned CLI path. This retained copy is the next
+memory target. Object-buffer growth already uses bounded replacement groups;
+that optimization should not be repeated as an explanation for this stop.
+Flashback restore and undo behavior must be preserved while reducing snapshot
+storage. The pressure and swap safeguards remain active. Sustained large-scene
+GUI operation, final-version fifteen-minute acceptance, and responsive pause and
+view controls remain open. Reports are under
+`build-agent-tools/local-stability/refresh-fusion/`, `desktop-check/`, and
+`mutation-support/`.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

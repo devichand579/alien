@@ -85,7 +85,11 @@ TEST(MetalSceneTests, ownedUploadPreservesCompleteSceneAndGpuTrajectory)
     cell._neuralNetwork._biases.at(2) = 0.25f;
     cell._neuralActivity._signals.at(3) = -0.5f;
     cell._neuralActivity._memory.at(1) = 0.75f;
-    scene.addCreature({ObjectDesc().pos({7, 3}).color(5).type(cell)});
+    cell._constructor = ConstructorDesc().geneIndex(1).autoTriggerInterval(1).provideEnergy(ProvideEnergy_Free);
+    scene.addCreature(
+        {ObjectDesc().pos({7, 3}).color(5).type(cell)},
+        CreatureDesc(),
+        GenomeDesc().genes({GeneDesc().nodes({NodeDesc()}), GeneDesc().nodes({NodeDesc().color(2)})}));
     scene._energies.push_back(EnergyDesc().pos({8, 12}).vel({0.1f, 0.2f}).energy(1000).color(6));
     auto buffers = MetalSceneConverter::toBuffers(scene);
     PhysicsSettings settings;
@@ -93,6 +97,8 @@ TEST(MetalSceneTests, ownedUploadPreservesCompleteSceneAndGpuTrajectory)
     settings.worldHeight = 16;
     settings.enableFusion = true;
     settings.fusionVelocity = 0;
+    settings.enableSameCreatureConstruction = true;
+    settings.enableGenomeMutation = true;
     settings.enableNeuralSignals = true;
     settings.enableEnergySplitting = true;
     settings.energySplitProbability = 1;
@@ -201,6 +207,29 @@ TEST(MetalSceneTests, largeOwnedPlanesPreserveEveryObjectAndNeuralPayloadAfterGp
         EXPECT_EQ(int(i % 64) - 32, int(networks.at(i).weights[1]));
         EXPECT_FLOAT_EQ(float(i % 16) / 32, networks.at(i).biases[0]);
     }
+}
+
+TEST(MetalSceneTests, nonCellReadbackStillValidatesOptionalCellPlanesAndEnergy)
+{
+    auto input = createScene();
+    auto buffers = MetalSceneConverter::toBuffers(input);
+    SceneView view{
+        .particles = buffers.particles,
+        .connections = buffers.connections,
+        .properties = buffers.properties,
+        .objectEnergies = buffers.objectEnergies,
+        .cellStates = buffers.cellStates,
+        .neuralStates = buffers.neuralStates};
+    EXPECT_EQ(input, MetalSceneConverter::updateOwnedScene(input, view, {}));
+    buffers.cellStates.at(1).flags = ~UInt(0);
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(input, view, {}), std::invalid_argument);
+    buffers.cellStates.at(1) = CellStateData{};
+    view.cellStates = {};
+    buffers.neuralStates.at(0).activity.signals[0] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(input, view, {}), std::invalid_argument);
+    buffers.neuralStates.at(0) = NeuralStateData{};
+    buffers.objectEnergies.at(1).usableEnergy = -1;
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(input, view, {}), std::invalid_argument);
 }
 
 TEST(MetalSceneTests, ownedReadbackReusesConnectionStorageAndUpdatesGraphValues)
