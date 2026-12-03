@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <string>
+#include <iosfwd>
 
 #include <boost/json/value.hpp>
 
@@ -47,7 +48,9 @@ public:
     bool deserializeContentFromFile(ContentDesc& content, std::filesystem::path const& filename) const;
 
     std::string serializeContentSnapshot(ContentDesc const& content) const;
+    void serializeContentSnapshot(ContentDesc const& content, std::ostream& output) const;
     ContentDesc deserializeContentSnapshot(std::string const& snapshot) const;
+    ContentDesc deserializeContentSnapshot(std::istream& input) const;
 
     boost::json::value serializeToJson(ObjectDesc const& object, bool omitDefaultValues = true) const;
     boost::json::value serializeToJson(EnergyDesc const& energy, bool omitDefaultValues = true) const;

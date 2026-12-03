@@ -1,5 +1,6 @@
 target_sources(PersisterTests
 PUBLIC
+    ContentSnapshotTests.cpp
     GridSimulationGenerator.cpp
     JsonSerializationTests.cpp
     JsonPrimitiveTests.cpp

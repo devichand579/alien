@@ -8,6 +8,7 @@
 
 #include <Data/Descs.h>
 #include <Data/SimulationParameters.h>
+#include <Persister/Interface/ContentSnapshot.h>
 
 class TemporalControlService
 {
@@ -15,6 +16,7 @@ class TemporalControlService
 
 public:
     static auto constexpr MaxNumPreviousTimesteps = 20;
+    static constexpr std::uint64_t MAX_UNDO_DISK_BYTES = 2ull * 1024 * 1024 * 1024;
 
     void calcSingleTimestep();
     bool hasPreviousTimestep();
@@ -34,7 +36,7 @@ private:
         uint64_t timestep = 0;
         std::chrono::milliseconds realTime;
         SimulationParameters parameters;
-        std::string data;
+        std::unique_ptr<ContentSnapshot> data;
     };
     Snapshot createSnapshot() const;
     Snapshot createSnapshot(ContentDesc const& simulationData) const;

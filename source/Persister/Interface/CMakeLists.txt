@@ -1,5 +1,7 @@
 
 add_library(PersisterInterface
+    ContentSnapshot.cpp
+    ContentSnapshot.h
     Definitions.h
     DeleteNetworkResourceRequestData.h
     DeleteNetworkResourceResultData.h

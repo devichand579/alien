@@ -41,6 +41,7 @@ if(NOT ALIEN_BUILD_CUDA_TESTS_ONLY)
     add_test(NAME PersisterPrimitiveTests COMMAND PersisterPrimitiveTests)
 
     add_executable(PersisterSerializationTests
+        source/Persister/Interface/Tests/ContentSnapshotTests.cpp
         source/Persister/Interface/Tests/SerializerServiceTest.cpp
         source/Persister/Interface/Tests/SerializationBufferTests.cpp)
     target_link_libraries(PersisterSerializationTests PRIVATE PersisterInterface EngineTestData GTest::GTest GTest::Main)

@@ -1,4 +1,5 @@
 #include <chrono>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -74,4 +75,41 @@ TEST(TemporalSnapshotTests, KeepsTwentyUndoStepsAndReusableFlashback)
         EXPECT_EQ(flashbackParameters.externalEnergy.value, facade->getSimulationParameters().externalEnergy.value);
         EXPECT_EQ(0.25f, facade->getSimulationParameters().timestepSize.value);
     }
+}
+
+TEST(TemporalSnapshotTests, CapturesRunningWorldWithMatchingTimestepAndRestoresIt)
+{
+    auto previous = _SimulationFacade::get();
+    auto facade = std::make_shared<_SimulationFacadeImpl>();
+    _SimulationFacadeImpl::set(facade);
+    auto& temporal = TemporalControlService::get();
+    temporal.clearSnapshots();
+    ExitScopeGuard cleanup([&]
+    {
+        temporal.clearSnapshots();
+        _SimulationFacadeImpl::set(previous);
+    });
+    SimulationParameters parameters;
+    parameters.friction.baseValue = 0;
+    facade->newSimulation(100, {128, 128}, parameters);
+    facade->setSimulationDataOwned(ContentDesc().objects({ObjectDesc().id(7).pos({10, 10}).vel({0.1f, 0}).type(SolidDesc().energy(10))}));
+    facade->setTpsRestriction(100);
+    facade->runSimulation();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (facade->getCurrentTimestep() == 100 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_GT(facade->getCurrentTimestep(), 100);
+    temporal.createFlashback();
+    EXPECT_TRUE(facade->isSimulationRunning());
+    facade->pauseSimulation();
+    facade->calcTimesteps(3);
+    temporal.restoreFlashback();
+    EXPECT_FALSE(facade->isSimulationRunning());
+    auto timestep = facade->getCurrentTimestep();
+    auto content = facade->getSimulationData();
+    ASSERT_EQ(1, content._objects.size());
+    EXPECT_NEAR(10 + (timestep - 100) * parameters.timestepSize.value * 0.1f, content._objects.at(0)._pos.x, 1e-4f);
+    EXPECT_FLOAT_EQ(10, content._objects.at(0)._pos.y);
 }

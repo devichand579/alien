@@ -2196,14 +2196,20 @@ boost::json::value SerializerService::getJsonFormatOfGenome() const
 std::string SerializerService::serializeContentSnapshot(ContentDesc const& content) const
 {
     std::ostringstream output(std::ios::binary);
+    serializeContentSnapshot(content, output);
+    return std::move(output).str();
+}
+
+void SerializerService::serializeContentSnapshot(ContentDesc const& content, std::ostream& output) const
+{
     zstd::ostream stream(output, 1, 2);
     cereal::BinaryOutputArchive archive(stream);
     archive(content);
     stream.flush();
-    if (!stream) {
+    if (!stream || !output)
+    {
         throw std::runtime_error("The simulation snapshot could not be compressed.");
     }
-    return std::move(output).str();
 }
 
 ContentDesc SerializerService::deserializeContentSnapshot(std::string const& snapshot) const
@@ -2218,6 +2224,11 @@ ContentDesc SerializerService::deserializeContentSnapshot(std::string const& sna
         }
     } buffer(snapshot);
     std::istream input(&buffer);
+    return deserializeContentSnapshot(input);
+}
+
+ContentDesc SerializerService::deserializeContentSnapshot(std::istream& input) const
+{
     zstd::istream stream(input);
     cereal::BinaryInputArchive archive(stream);
     ContentDesc content;
