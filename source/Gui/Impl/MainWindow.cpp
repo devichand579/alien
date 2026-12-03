@@ -1,6 +1,9 @@
 #include "MainWindow.h"
 
+#include <chrono>
+#include <cstdlib>
 #include <iostream>
+#include <string_view>
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -179,8 +182,23 @@ _MainWindow::_MainWindow()
 
 void _MainWindow::mainLoop()
 {
+    auto profileValue = std::getenv("ALIEN_GUI_PROFILE");
+    auto profileFrames = profileValue != nullptr && std::string_view(profileValue) == "1";
+    auto previousFrameEnd = std::chrono::steady_clock::now();
     while (!MainLoopController::get().shouldClose()) {
         MainLoopController::get().process();
+        if (profileFrames) {
+            auto end = std::chrono::steady_clock::now();
+            auto frameMilliseconds = std::chrono::duration<double, std::milli>(end - previousFrameEnd).count();
+            previousFrameEnd = end;
+            if (MainLoopController::get().isOperatingMode()) {
+                auto facade = _SimulationFacade::get();
+                std::clog << "gui_frame_profile uptime_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count()
+                          << " frame_ms=" << frameMilliseconds << " session=" << facade->getSessionId() << " timestep=" << facade->getCurrentTimestep()
+                          << " running=" << facade->isSimulationRunning()
+                          << " iconified=" << glfwGetWindowAttrib(WindowController::get().getWindowData().window, GLFW_ICONIFIED) << '\n';
+            }
+        }
     }
 }
 

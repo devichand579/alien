@@ -5385,6 +5385,40 @@ rendered a full-world screenshot, peaking at 4,948.21 MiB with normal pressure
 and no added swap. This is functional and allocation-structure evidence; it
 does not establish a large-scene frame-rate or throughput improvement.
 
+### Sustained GUI checks and frame timing
+
+After the user freed memory, the current production-facade GPU driver completed
+eight steps on 2,419,611 objects in 8,431.20 ms. Peak footprint was 11,158.27 MiB,
+with normal pressure and unchanged swap. This verifies the bounded compaction
+path on the large scene; the earlier pressure-stopped attempt was not a pass.
+
+The actual desktop then completed 60.005 seconds with three camera moves and
+38 GPU steps. Sampled populations stayed between 2,419,550 and 2,419,769. Peak
+footprint was 13,931.99 MiB (13.61 GiB), pause responded in 300.12 ms, and a
+full-world screenshot rendered successfully. Pressure remained normal and swap
+did not grow. The median ordinary state-read response was 16.61 ms; this is an
+API latency observation, not a rendering frame-rate measurement.
+
+The next three-minute attempt completed 94 GPU steps and nine camera moves
+before its monitor stopped the owned app on warning pressure after approximately
+136.94 seconds of simulation runtime. The peak was 15,078.49 MiB (14.73 GiB),
+below the ceiling, and swap did not grow. Pressure returned to normal after
+closing. This does not establish three-minute or fifteen-minute GUI acceptance.
+Further allocation work is required before extending the duration again.
+
+Setting `ALIEN_GUI_PROFILE=1` now logs optional desktop main-loop frame intervals,
+session, simulation timestep/running state, and whether the window is minimized.
+It is disabled normally and distinguishes display cadence from simulation TPS.
+The app rebuilt, and the small actual-desktop check passed. Its 73 visible,
+running frame samples had a 34.33 ms median, 36.64 ms p95, and 49.43 ms maximum
+at the configured 30 FPS target. A subsequent large profiled attempt stopped on
+warning pressure after four GPU steps, peaking at 16,068.51 MiB with no added
+swap. Its 288 visible running samples had a 34.33 ms median, 41.11 ms p95, and
+133.80 ms maximum. That brief capture does not establish sustained rendering
+smoothness or isolate the cause of the higher allocation peak. Future work
+should use the frame and memory traces to reduce temporary extraction/upload
+allocation overlap, rather than treating cached API response latency as FPS.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
