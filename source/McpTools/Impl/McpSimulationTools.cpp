@@ -171,17 +171,18 @@ void McpSimulationTools::loadSimulation(boost::json::object const& arguments, Mc
         },
         [this, filePath](PersisterRequestId const& requestId) {
             auto data = _PersisterFacade::get()->fetchReadSimulationData(requestId);
-            _context->applySimulation(data.simulationDesc);
+            auto worldSize = data.simulationDesc._worldSize;
+            auto timestep = data.simulationDesc._timestep;
+            _context->applySimulation(std::move(data.simulationDesc));
             _context->onSelectionChanged();
             _context->showMessage(data.filename.string());
-            auto const& worldSize = data.simulationDesc._worldSize;
             return McpToolResult{
                 .text = std::format(
                     "Loaded the simulation '{}' with a world size of {} x {} at time step {}. The simulation is paused.",
                     filePath,
                     worldSize.x,
                     worldSize.y,
-                    data.simulationDesc._timestep)};
+                    timestep)};
         },
         completion);
     _context->showMessage("Loading ...");

@@ -205,16 +205,17 @@ void McpNetworkTools::downloadResource(boost::json::object const& arguments, Mcp
                 : std::string();
 
             if (data.resourceType == NetworkResourceType_Simulation) {
-                auto const& simulation = std::get<SimulationDesc>(data.resourceData);
-                _context->applySimulation(simulation);
+                auto& simulation = std::get<SimulationDesc>(data.resourceData);
+                auto worldSize = simulation._worldSize;
+                _context->applySimulation(std::move(simulation));
                 _context->onSelectionChanged();
                 _context->showMessage(data.resourceName);
                 return McpToolResult{
                     .text = std::format(
                         "Downloaded and loaded the simulation '{}' with a world size of {} x {}. The simulation is paused.{}",
                         data.resourceName,
-                        simulation._worldSize.x,
-                        simulation._worldSize.y,
+                        worldSize.x,
+                        worldSize.y,
                         versionWarning)};
             }
             if (!SerializerService::get().serializeGenomeToFile(*genomePath, std::get<GenomeDesc>(data.resourceData))) {

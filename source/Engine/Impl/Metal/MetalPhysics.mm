@@ -850,6 +850,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> commitRemovalPipeline;
         id<MTLComputePipelineState> survivorFlagsPipeline;
         id<MTLComputePipelineState> scatterObjectPlanePipeline;
+        id<MTLComputePipelineState> restoreCompactedObjectPlanePipeline;
         id<MTLComputePipelineState> compactConnectionsPipeline;
         id<MTLComputePipelineState> countCompactedFunctionsPipeline;
         id<MTLComputePipelineState> indexCompactedSensorsPipeline;
@@ -1257,6 +1258,7 @@ namespace AlienMetal
             commitRemovalPipeline = makePipeline(library, @"commitCellRemoval");
             survivorFlagsPipeline = makePipeline(library, @"makeObjectSurvivorFlags");
             scatterObjectPlanePipeline = makePipeline(library, @"scatterObjectPlane");
+            restoreCompactedObjectPlanePipeline = makePipeline(library, @"restoreCompactedObjectPlane");
             compactConnectionsPipeline = makePipeline(library, @"compactObjectConnections");
             countCompactedFunctionsPipeline = makePipeline(library, @"countCompactedCellFunctions");
             indexCompactedSensorsPipeline = makePipeline(library, @"indexCompactedSensors");
@@ -4097,10 +4099,11 @@ namespace AlienMetal
             std::uint64_t planeBytes = 0;
             for (auto const& plane : planes)
             {
-                scratchBytes = std::max(scratchBytes, std::size_t(newCount) * plane.stride);
+                scratchBytes = std::max(scratchBytes, std::size_t(originalCount) * plane.stride);
                 planeBytes += (*plane.target).length;
             }
-            auto scratch = makeBuffer(scratchBytes);
+            constexpr std::size_t MAX_COMPACTION_SCRATCH_BYTES = 64 * 1024 * 1024;
+            auto scratch = makeBuffer(std::min(scratchBytes, MAX_COMPACTION_SCRATCH_BYTES));
             if (profileSteps)
             {
                 std::clog << "metal_object_compaction_profile timestep=" << timestep << " removed=" << pendingObjectRemovals
@@ -4109,19 +4112,23 @@ namespace AlienMetal
             }
             for (auto const& plane : planes)
             {
+                if (newCount == 0)
+                {
+                    break;
+                }
                 auto buffer = *plane.target;
                 auto planeArguments = arguments;
                 planeArguments.strideWords = UInt(plane.stride / sizeof(UInt));
-                encodeArguments(commands, scatterObjectPlanePipeline, originalCount, {buffer, scratch, objectSurvivorFlags, objectOffsets}, planeArguments);
-                if (newCount != 0)
+                auto chunkCapacity = UInt(scratch.length / plane.stride);
+                for (UInt start = 0; start < originalCount;)
                 {
-                    auto blit = [commands blitCommandEncoder];
-                    if (blit == nil)
-                    {
-                        throw std::runtime_error("Could not create a Metal object compaction encoder");
-                    }
-                    [blit copyFromBuffer:scratch sourceOffset:0 toBuffer:buffer destinationOffset:0 size:std::size_t(newCount) * plane.stride];
-                    [blit endEncoding];
+                    auto count = std::min(chunkCapacity, originalCount - start);
+                    planeArguments.count = start + count;
+                    planeArguments.sourceStart = start;
+                    encodeArguments(commands, scatterObjectPlanePipeline, count, {buffer, scratch, objectSurvivorFlags, objectOffsets}, planeArguments);
+                    // Stable compaction only writes toward the front. Capture this source chunk before restoring it, then advance.
+                    encodeArguments(commands, restoreCompactedObjectPlanePipeline, count, {scratch, buffer, objectSurvivorFlags, objectOffsets}, planeArguments);
+                    start += count;
                 }
             }
             auto newParticles = makeBuffer(particles.length);

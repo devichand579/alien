@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <bit>
 #include <fstream>
 #include <ranges>
 #include <sstream>
@@ -34,6 +35,9 @@ public:
         _serializerService->deserializeSimulationFromString(deserializedSimulationAfter, serializedSimulation);
 
         EXPECT_TRUE(_descTestDataFactory->compare(deserializedSimulationBefore._mainData, deserializedSimulationAfter._mainData));
+
+        auto snapshot = _serializerService->serializeContentSnapshot(data);
+        EXPECT_EQ(data, _serializerService->deserializeContentSnapshot(snapshot));
     }
 
 protected:
@@ -163,6 +167,37 @@ protected:
     SerializerService* _serializerService;
     std::filesystem::path _testDirectory;
 };
+
+TEST_F(SerializerServiceTests, snapshotPreservesRuntimeBitPatternsAndVectorSizes)
+{
+    auto nan = std::bit_cast<float>(uint32_t(0x7fc12345));
+    CellDesc cell;
+    cell._neuralActivity._signals = {-0.0f, nan};
+    cell._neuralActivity._memory.clear();
+    cell._neuralNetwork._weights = {NeuralNetWeight::fromRawValue(0x80), NeuralNetWeight::fromRawValue(0xff)};
+    cell._neuralNetwork._biases = {nan};
+    cell._neuralNetwork._activationFunctions.clear();
+    ContentDesc content;
+    content._objects = {ObjectDesc().id(0).pos({nan, -0.0f}).type(cell)};
+    auto snapshot = _serializerService->serializeContentSnapshot(content);
+    auto restored = _serializerService->deserializeContentSnapshot(snapshot);
+    ASSERT_EQ(1, restored._objects.size());
+    auto const& object = restored._objects.at(0);
+    EXPECT_EQ(0, object._id);
+    EXPECT_EQ(0x7fc12345, std::bit_cast<uint32_t>(object._pos.x));
+    EXPECT_EQ(0x80000000, std::bit_cast<uint32_t>(object._pos.y));
+    auto const& restoredCell = object.getCellRef();
+    ASSERT_EQ(2, restoredCell._neuralActivity._signals.size());
+    EXPECT_EQ(0x80000000, std::bit_cast<uint32_t>(restoredCell._neuralActivity._signals.at(0)));
+    EXPECT_EQ(0x7fc12345, std::bit_cast<uint32_t>(restoredCell._neuralActivity._signals.at(1)));
+    EXPECT_TRUE(restoredCell._neuralActivity._memory.empty());
+    EXPECT_EQ(cell._neuralNetwork._weights, restoredCell._neuralNetwork._weights);
+    ASSERT_EQ(1, restoredCell._neuralNetwork._biases.size());
+    EXPECT_EQ(0x7fc12345, std::bit_cast<uint32_t>(restoredCell._neuralNetwork._biases.at(0)));
+    EXPECT_TRUE(restoredCell._neuralNetwork._activationFunctions.empty());
+    EXPECT_THROW(_serializerService->deserializeContentSnapshot(snapshot.substr(0, snapshot.size() / 2)), std::exception);
+    EXPECT_THROW(_serializerService->deserializeContentSnapshot(""), std::exception);
+}
 
 TEST_F(SerializerServiceTests, borrowedContentKeepsTheExistingSimulationWireFormatAndMetadata)
 {

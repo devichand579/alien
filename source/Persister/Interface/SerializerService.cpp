@@ -34,6 +34,7 @@
 #include "JsonSerializationScope.h"
 #include "SerializationScope.h"
 #include "SettingsParserService.h"
+#include "SnapshotSerializationScope.h"
 
 #include "ZstdStream.h"
 
@@ -2190,6 +2191,38 @@ boost::json::value SerializerService::getJsonFormatOfObject() const
 boost::json::value SerializerService::getJsonFormatOfGenome() const
 {
     return serializeDescToJson(GenomeDesc(), {.omitDefaultValues = false, .describeFormat = true});
+}
+
+std::string SerializerService::serializeContentSnapshot(ContentDesc const& content) const
+{
+    std::ostringstream output(std::ios::binary);
+    zstd::ostream stream(output, 1, 2);
+    cereal::BinaryOutputArchive archive(stream);
+    archive(content);
+    stream.flush();
+    if (!stream) {
+        throw std::runtime_error("The simulation snapshot could not be compressed.");
+    }
+    return std::move(output).str();
+}
+
+ContentDesc SerializerService::deserializeContentSnapshot(std::string const& snapshot) const
+{
+    class InputBuffer : public std::streambuf
+    {
+    public:
+        explicit InputBuffer(std::string const& data)
+        {
+            auto begin = const_cast<char*>(data.data());
+            setg(begin, begin, begin + data.size());
+        }
+    } buffer(snapshot);
+    std::istream input(&buffer);
+    zstd::istream stream(input);
+    cereal::BinaryInputArchive archive(stream);
+    ContentDesc content;
+    archive(content);
+    return content;
 }
 
 void SerializerService::serializeDescription(ContentDesc const& description, std::ostream& stream) const

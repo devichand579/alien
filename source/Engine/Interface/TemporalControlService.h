@@ -23,7 +23,8 @@ public:
     void clearPreviousTimesteps();
 
     void createFlashback();
-    void createFlashback(ContentDesc&& simulationData);
+    void createFlashback(ContentDesc const& simulationData);
+    void clearSnapshots();
     bool hasFlashback() const;
     void restoreFlashback();
 
@@ -33,10 +34,10 @@ private:
         uint64_t timestep = 0;
         std::chrono::milliseconds realTime;
         SimulationParameters parameters;
-        ContentDesc data;
+        std::string data;
     };
     Snapshot createSnapshot() const;
-    Snapshot createSnapshot(ContentDesc&& simulationData) const;
+    Snapshot createSnapshot(ContentDesc const& simulationData) const;
     void applySnapshot(Snapshot const& snapshot) const;
     void restorePosition(RealVector2D& position, RealVector2D const& velocity, RealVector2D const& origPosition, RealVector2D const& origVelocity) const;
 

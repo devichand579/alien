@@ -340,7 +340,7 @@ if(TARGET Data)
     target_link_libraries(MetalGeometryTests PRIVATE EngineMetalWorker EngineTestData GTest::GTest GTest::Main)
     add_test(NAME MetalGeometryTests COMMAND MetalGeometryTests)
 
-    add_executable(MetalGeometryTransferTests ../Facade/Tests/GeometryTransferTests.cpp Tests/MetalGeometryCacheTests.cpp)
+    add_executable(MetalGeometryTransferTests ../Facade/Tests/GeometryTransferTests.cpp Tests/MetalGeometryCacheTests.cpp Tests/TemporalSnapshotTests.cpp)
     target_link_libraries(MetalGeometryTransferTests PRIVATE EngineMetalWorker GTest::GTest GTest::Main)
     add_test(NAME MetalGeometryTransferTests COMMAND MetalGeometryTransferTests)
 

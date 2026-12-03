@@ -183,6 +183,13 @@ void McpController::applySimulation(SimulationDesc const& simulation)
     }
 }
 
+void McpController::applySimulation(SimulationDesc&& simulation)
+{
+    if (auto errorMessage = NewSimulationService::get().loadSimulation(std::move(simulation))) {
+        throw std::runtime_error(*errorMessage);
+    }
+}
+
 void McpController::onSelectionChanged()
 {
     EditorModel::get().update();

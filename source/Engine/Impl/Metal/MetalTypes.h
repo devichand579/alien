@@ -807,7 +807,7 @@ namespace AlienMetal
         UInt count;
         UInt originalCount;
         UInt strideWords;
-        UInt padding;
+        UInt sourceStart;
     };
 
     enum : UInt

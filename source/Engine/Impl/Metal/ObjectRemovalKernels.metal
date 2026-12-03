@@ -291,12 +291,37 @@ kernel void scatterObjectPlane(
     constant ObjectCompactionParameters& arguments [[buffer(4)]],
     uint index [[thread_position_in_grid]])
 {
+    if (index >= arguments.count - arguments.sourceStart)
+    {
+        return;
+    }
+    index += arguments.sourceStart;
     if (index < arguments.count && live[index] != 0)
     {
-        auto destination = offsets[index];
+        auto destination = offsets[index] - offsets[arguments.sourceStart];
         for (uint i = 0; i < arguments.strideWords; ++i)
         {
-            output[destination * arguments.strideWords + i] = input[index * arguments.strideWords + i];
+            output[ulong(destination) * arguments.strideWords + i] = input[ulong(index) * arguments.strideWords + i];
+        }
+    }
+}
+
+kernel void restoreCompactedObjectPlane(
+    device const uint* input [[buffer(0)]],
+    device uint* output [[buffer(1)]],
+    device const uint* live [[buffer(2)]],
+    device const uint* offsets [[buffer(3)]],
+    constant ObjectCompactionParameters& arguments [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    auto destinationStart = offsets[arguments.sourceStart];
+    auto last = arguments.count - 1;
+    auto count = offsets[last] + live[last] - destinationStart;
+    if (index < count)
+    {
+        for (uint i = 0; i < arguments.strideWords; ++i)
+        {
+            output[ulong(destinationStart + index) * arguments.strideWords + i] = input[ulong(index) * arguments.strideWords + i];
         }
     }
 }

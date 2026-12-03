@@ -46,6 +46,9 @@ public:
     bool serializeContentToFile(std::filesystem::path const& filename, ContentDesc const& content) const;
     bool deserializeContentFromFile(ContentDesc& content, std::filesystem::path const& filename) const;
 
+    std::string serializeContentSnapshot(ContentDesc const& content) const;
+    ContentDesc deserializeContentSnapshot(std::string const& snapshot) const;
+
     boost::json::value serializeToJson(ObjectDesc const& object, bool omitDefaultValues = true) const;
     boost::json::value serializeToJson(EnergyDesc const& energy, bool omitDefaultValues = true) const;
     boost::json::value serializeToJson(CreatureDesc const& creature, bool omitDefaultValues = true) const;

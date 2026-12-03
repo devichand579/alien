@@ -277,7 +277,7 @@ namespace
         near(total, 51200);
     }
 
-    void largeCompactionPreservesEverySurvivingPlaneWithSharedScratch()
+    void checkLargeCompaction(bool removePrefix)
     {
         constexpr UInt COUNT = 270000;
         Scene scene(COUNT, FREE_CELL_PARTICLE);
@@ -288,11 +288,12 @@ namespace
         config.cellDeathProbability.fill(1);
         std::vector<NeuralNetworkData> networks(COUNT);
         std::vector<NeuralStateData> neural(COUNT);
+        auto removed = [removePrefix](UInt index) { return removePrefix ? index < 220000 : index % 17 == 0; };
         for (UInt i = 0; i < COUNT; ++i)
         {
             scene.particles.at(i).position = {20 + 2 * float(i % 512), 20 + 2 * float(i / 512)};
             scene.particles.at(i).velocity = {0.125f, 0.25f};
-            scene.energies.at(i).energy = i % 17 == 0 ? 49 : 100;
+            scene.energies.at(i).energy = removed(i) ? 49 : 100;
             networks.at(i).weights[0] = Int8(i % 64);
             networks.at(i).biases[0] = float(i % 32) * 0.125f;
             neural.at(i).activity.signals[0] = float(i % 16) * 0.125f;
@@ -306,7 +307,7 @@ namespace
         UInt destination = 0;
         for (UInt i = 0; i < COUNT; ++i)
         {
-            if (i % 17 == 0)
+            if (removed(i))
             {
                 continue;
             }
@@ -327,6 +328,12 @@ namespace
         require(view.energies.size() == COUNT - destination, "Compaction lost death energy particles");
         physics.step();
         require(physics.getObjectIds().size() == destination, "Compacted objects did not survive the next timestep");
+    }
+
+    void largeCompactionPreservesEverySurvivingPlaneWithSharedScratch()
+    {
+        checkLargeCompaction(false);
+        checkLargeCompaction(true);
     }
 
     void invalidProbabilitiesAreRejectedAndLayerOpacityScalesMortality()

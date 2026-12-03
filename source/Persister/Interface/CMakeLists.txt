@@ -42,6 +42,7 @@ add_library(PersisterInterface
     SenderId.h
     SenderInfo.h
     SerializationScope.h
+    SnapshotSerializationScope.h
     SerializationBuffer.h
     SerializedTypeIds.h
     SerializerService.cpp

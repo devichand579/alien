@@ -35,6 +35,7 @@ add_library(EngineInterface
 
 target_link_libraries(EngineInterface Base)
 target_link_libraries(EngineInterface Data)
+target_link_libraries(EngineInterface PersisterInterface)
 
 target_link_libraries(EngineInterface Boost::boost)
 

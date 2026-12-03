@@ -25,6 +25,7 @@ public:
 
     virtual void createSimulation(std::string const& projectName, IntVector2D const& worldSize) = 0;
     virtual void applySimulation(SimulationDesc const& simulation) = 0;
+    virtual void applySimulation(SimulationDesc&& simulation) { applySimulation(simulation); }
     virtual void onSelectionChanged() = 0;
     virtual void onNetworkResourcesChanged() = 0;
 

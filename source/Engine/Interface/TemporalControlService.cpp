@@ -5,6 +5,8 @@
 
 #include <Base/Definitions.h>
 
+#include <Persister/Interface/SerializerService.h>
+
 #include "SimulationFacade.h"
 
 void TemporalControlService::calcSingleTimestep()
@@ -48,9 +50,15 @@ void TemporalControlService::createFlashback()
     _flashback = createSnapshot();
 }
 
-void TemporalControlService::createFlashback(ContentDesc&& simulationData)
+void TemporalControlService::createFlashback(ContentDesc const& simulationData)
 {
-    _flashback = createSnapshot(std::move(simulationData));
+    _flashback = createSnapshot(simulationData);
+}
+
+void TemporalControlService::clearSnapshots()
+{
+    _flashback.reset();
+    _previousTimesteps.clear();
 }
 
 bool TemporalControlService::hasFlashback() const
@@ -70,15 +78,21 @@ void TemporalControlService::restoreFlashback()
 
 TemporalControlService::Snapshot TemporalControlService::createSnapshot() const
 {
-    return createSnapshot(_SimulationFacade::get()->getSimulationData());
+    auto facade = _SimulationFacade::get();
+    Snapshot result;
+    result.timestep = facade->getCurrentTimestep();
+    result.realTime = facade->getRealTime();
+    result.parameters = facade->getSimulationParameters();
+    facade->readSimulationData([&](ContentDesc const& data) { result.data = SerializerService::get().serializeContentSnapshot(data); });
+    return result;
 }
 
-TemporalControlService::Snapshot TemporalControlService::createSnapshot(ContentDesc&& simulationData) const
+TemporalControlService::Snapshot TemporalControlService::createSnapshot(ContentDesc const& simulationData) const
 {
     Snapshot result;
     result.timestep = _SimulationFacade::get()->getCurrentTimestep();
     result.realTime = _SimulationFacade::get()->getRealTime();
-    result.data = std::move(simulationData);
+    result.data = SerializerService::get().serializeContentSnapshot(simulationData);
     result.parameters = _SimulationFacade::get()->getSimulationParameters();
     return result;
 }
@@ -116,7 +130,7 @@ void TemporalControlService::applySnapshot(Snapshot const& snapshot) const
     _SimulationFacade::get()->setCurrentTimestep(snapshot.timestep);
     _SimulationFacade::get()->setRealTime(snapshot.realTime);
     _SimulationFacade::get()->clear();
-    _SimulationFacade::get()->setSimulationData(snapshot.data);
+    _SimulationFacade::get()->setSimulationDataOwned(SerializerService::get().deserializeContentSnapshot(snapshot.data));
     _SimulationFacade::get()->setSimulationParameters(parameters);
     if (simRunning) {
         _SimulationFacade::get()->runSimulation();

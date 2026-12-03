@@ -5286,8 +5286,8 @@ birth, but the GUI retry still reached warning pressure, at a 15,336.54 MiB peak
 That experiment retained more memory and was removed; it is not part of this
 checkpoint. The owned app closed and swap did not increase.
 
-The GUI currently retains a full decoded scene for flashback in addition to the
-worker's host mirror, unlike the owned CLI path. This retained copy is the next
+At this checkpoint the GUI retained a full decoded scene for flashback in addition to the
+worker's host mirror, unlike the owned CLI path. This retained copy was the next
 memory target. Object-buffer growth already uses bounded replacement groups;
 that optimization should not be repeated as an explanation for this stop.
 Flashback restore and undo behavior must be preserved while reducing snapshot
@@ -5296,6 +5296,75 @@ GUI operation, final-version fifteen-minute acceptance, and responsive pause and
 view controls remain open. Reports are under
 `build-agent-tools/local-stability/refresh-fusion/`, `desktop-check/`, and
 `mutation-support/`.
+
+## GUI snapshot and compaction memory checkpoint (2026-12-03)
+
+The GUI now stores flashback and all twenty undo entries as compressed native
+content snapshots. They stream the existing description field lists directly
+through a binary archive and Zstandard level 1 with two compression workers,
+without the maps, nested size-prefixed payloads, or compatibility conversions of
+the saved-file format. These snapshots only live within the current process;
+the `.sim` wire format is unchanged. Runtime floating-point bit patterns, vector
+sizes, entity IDs, metadata order, and optional values are retained. Creating a
+snapshot borrows the Metal worker's live content instead of cloning it first;
+restoration transfers ownership of the decoded content into the worker.
+
+GUI loading creates its compressed flashback before transferring the original
+decoded scene into the worker. Local and cloud MCP loading also transfer the
+decoded simulation through the context, preserving the existing const-reference
+fallback for other contexts. New sessions release the previous flashback and
+undo entries before loading. Static-parameter, moving-source/layer-position,
+external-energy, timestep, real-time, reusable-flashback, and twenty-entry undo
+semantics remain covered by regression tests.
+
+The 2,419,611-object fixture compressed to 208,634,511 bytes (198.97 MiB), taking
+2,207.75 ms to encode and 3,168.67 ms to decode in one observation. Re-encoding
+the decoded result produced exactly the same compressed snapshot. The probe
+retained both decoded scenes and encoded payloads during verification, peaking
+at 4,770.52 MiB with normal pressure and unchanged swap. This is a codec check,
+not a GPU simulation benchmark or a large GUI restore acceptance result.
+
+Object-plane compaction now uses at most 64 MiB of temporary GPU storage,
+instead of a scratch plane proportional to the survivor population. Source
+chunks are visited in order; each chunk is captured before its survivors are
+restored toward the front, so later source chunks are not overwritten. GPU
+prefix offsets retain the original survivor order. A 270,000-object regression
+checks exact surviving neural planes, IDs/order, positions, energy, and the next
+step, both for scattered removals and for a long removed prefix crossing chunk
+boundaries. The 2.42-million-object trace confirmed `scratch_mib=64`, compared
+with approximately 720 MiB in the earlier implementation.
+
+All 53 lightweight CTest groups passed, with a 675.67 MiB peak. Five affected
+rendering, cell-decay, geometry-transfer/temporal, scene, and constructor-birth
+groups also passed with Metal API and shader validation enabled, peaking at
+929.19 MiB. Both checks retained normal pressure and unchanged swap. The three
+heavy reference/comparator groups were excluded; this checkpoint does not claim
+new CUDA or Windows runtime validation.
+
+One before/after eight-step GPU pair on the original 806,537-object scene reduced
+peak process footprint from 4,267.05 to 4,020.27 MiB. Simulation wall times were
+2,476.13 and 2,478.55 ms, respectively; this observation does not establish a
+throughput improvement or statistical performance equivalence. Both runs
+completed with normal pressure and no added swap.
+
+The user authorized a 20 GiB process ceiling for large GUI checks. Warning or
+critical system pressure and more than 256 MiB of added swap still stop an
+owned test before that ceiling. The compressed-only GUI observation had an
+approximately 2 GiB lower paused footprint than the earlier GUI run, but its
+first update was stopped on warning pressure at 13,090.81 MiB. The subsequent
+bounded-compaction GUI attempt was stopped at 10,853.96 MiB, before the first
+GPU step completed. A corresponding headless attempt reached compaction and
+was stopped at 9,215.12 MiB. Swap remained unchanged, and pressure returned to
+normal after the owned processes closed. These are incomplete attempts under
+changing system memory headroom, not comparable completed-run peak reductions.
+
+Sustained GUI operation above two million objects, measured frame cadence and
+view/pause responsiveness, and final-version fifteen-minute acceptance remain
+open. Do not repeat unchanged large attempts without restored memory headroom.
+Further work includes rendering allocation lifetime and geometry staging,
+snapshot residency with many large undo entries, and GPU working-set costs.
+Reports are under `build-agent-tools/local-stability/gui-memory/`,
+`desktop-check/`, `larger-scenes/`, and `mutation-support/`.
 
 ## Legacy cloud snapshots and large-scene validation
 
