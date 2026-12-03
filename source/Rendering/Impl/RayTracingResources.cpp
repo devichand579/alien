@@ -1,6 +1,7 @@
 #include "RayTracingResources.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <ranges>
@@ -9,6 +10,7 @@
 #include <Engine/Interface/SimulationFacade.h>
 
 #include <Rendering/Impl/Shaders/ShaderSources.h>
+#include <Rendering/Impl/Shaders/ComputeRayQueryCS.h>
 
 #include "SimulationRenderer.h"
 #include "VulkanContext.h"
@@ -109,7 +111,7 @@ namespace
         case Binding_FrameConstants:
             return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         case Binding_Scene:
-            return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            return VulkanContext::get().isRayTracingSupported() ? VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         case Binding_SceneColor:
         case Binding_AntiAliased:
         case Binding_GasImage:
@@ -195,12 +197,25 @@ void _RayTracingResources::prepare(
     if (_frameConstants.buffer == VK_NULL_HANDLE) {
         createFrameResources();
     }
+    if (!VulkanContext::get().isRayTracingSupported() && !_computeSceneBuild)
+    {
+        _computeSceneBuild = createPipeline(std::string(Shaders::ComputeSceneBuildCS), {64, 1});
+    }
 
     // The descriptor set always refers to the scene, which only grows while it is needed
     auto sceneNeeded = isSceneNeeded(view, parameters);
     auto numSpheres = sceneNeeded ? numObjects.objects : 0;
     auto numCapsules = sceneNeeded ? numObjects.lineIndices / 2 : 0;
     auto numTriangles = sceneNeeded ? numObjects.triangleIndices / 3 : 0;
+    if (!VulkanContext::get().isRayTracingSupported())
+    {
+        auto primitives = uint64_t(numSpheres) + numCapsules + numTriangles;
+        if (primitives > (uint64_t(1) << 29))
+        {
+            throw AlienException("The compute ray tracing scene exceeds its index limit.");
+        }
+        _computeLeafCount = static_cast<uint32_t>(std::bit_ceil(std::max(uint64_t(1), primitives)));
+    }
     if (_scene.objectCapacity == 0 || numSpheres > _scene.objectCapacity || numCapsules > _scene.capsuleCapacity || numTriangles > _scene.triangleCapacity) {
         auto grow = [](uint64_t capacity, uint64_t required) { return std::max({MinCapacity, capacity, required * 3 / 2}); };
         auto scene = createSceneResources(
@@ -263,12 +278,11 @@ void _RayTracingResources::resetImageStates()
 }
 
 // The sizes shared with the shaders and the work group size are declared here, so that they cannot diverge
-RayTracingComputePipeline _RayTracingResources::createPipeline(std::string const& source, IntVector2D const& workGroupSize) const
+std::string _RayTracingResources::createShaderSource(std::string const& source, IntVector2D const& workGroupSize, bool hardware)
 {
     static_assert(sizeof(ShadowGridNodeData) == 6 * sizeof(uint32_t), "The struct ShadowGridNode in Shaders/RayTracingCommonCS.h mirrors ShadowGridNodeData");
     auto declarations = std::format(
         "#version 460\n"
-        "#extension GL_EXT_ray_query : require\n"
         "#extension GL_KHR_shader_subgroup_clustered : require\n"
         "layout(local_size_x = {}, local_size_y = {}, local_size_z = 1) in;\n"
         "const int MaxSourceLights = {};\n"
@@ -305,7 +319,17 @@ RayTracingComputePipeline _RayTracingResources::createPipeline(std::string const
         RayTracingLayout::SourceLightSpread,
         RayTracingLayout::MaxShadowGridNodes,
         ShadowGridNodeData::FixedPointScale);
-    return _RayTracingComputePipeline::create(declarations + std::string(Shaders::RayTracingCommonCS) + source, _pipelineLayout, workGroupSize);
+    auto queries = hardware ? std::string("#extension GL_EXT_ray_query : require\n") : std::string("#define ALIEN_COMPUTE_RAY_QUERY\n");
+    auto versionEnd = declarations.find('\n') + 1;
+    declarations.insert(versionEnd, queries);
+    return declarations + (hardware ? std::string("const uint RayFlagsNone = gl_RayFlagsNoneEXT;\n") : std::string(Shaders::ComputeRayQueryCS))
+        + std::string(Shaders::RayTracingCommonCS) + source;
+}
+
+RayTracingComputePipeline _RayTracingResources::createPipeline(std::string const& source, IntVector2D const& workGroupSize) const
+{
+    return _RayTracingComputePipeline::create(
+        createShaderSource(source, workGroupSize, VulkanContext::get().isRayTracingSupported()), _pipelineLayout, workGroupSize);
 }
 
 void _RayTracingResources::beginFrame(ExecutionParameters const& parameters)
@@ -360,7 +384,7 @@ void _RayTracingResources::access(VkCommandBuffer commandBuffer, RayTracingAcces
             barriers.add(*image, write ? ImageUsage::ComputeReadWrite : ImageUsage::ComputeRead);
         } else if (resource == RayTracingResource::Scene) {
             CHECK(!write);
-            barriers.add(_scene.topLevelBuffer, BufferUsage::RayQuery);
+            barriers.add(_scene.topLevelBuffer, VulkanContext::get().isRayTracingSupported() ? BufferUsage::RayQuery : BufferUsage::ComputeRead);
         } else {
             barriers.add(getBuffer(resource), write ? BufferUsage::ComputeReadWrite : BufferUsage::ComputeRead);
         }
@@ -406,10 +430,13 @@ _RayTracingResources::_RayTracingResources()
         .pBindings = bindings.data(),
     };
     checkVkResult(vkCreateDescriptorSetLayout(device, &setLayoutInfo, nullptr, &_descriptorSetLayout), "vkCreateDescriptorSetLayout");
+    VkPushConstantRange computeBuildConstants{.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 4 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
         .pSetLayouts = &_descriptorSetLayout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &computeBuildConstants,
     };
     auto result = vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_pipelineLayout);
     if (result != VK_SUCCESS) {
@@ -505,15 +532,32 @@ _RayTracingResources::SceneResources _RayTracingResources::createSceneResources(
     auto& context = VulkanContext::get();
     auto device = context.getDevice();
     SceneResources result{.objectCapacity = objectCapacity, .capsuleCapacity = capsuleCapacity, .triangleCapacity = triangleCapacity};
+    VkDeviceSize computeBytes = 0;
+    if (!context.isRayTracingSupported())
+    {
+        auto leaves = std::bit_ceil(objectCapacity + capsuleCapacity + triangleCapacity);
+        computeBytes = leaves * 2 * 32;
+        if (computeBytes > std::min(VkDeviceSize(512) * 1024 * 1024, VkDeviceSize(context.getProperties().limits.maxStorageBufferRange)))
+        {
+            throw AlienException("The compute ray tracing hierarchy exceeds its 512 MiB storage budget.");
+        }
+    }
     try {
         result.spheres = context.createBuffer(objectCapacity * SphereSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VulkanMemory::DeviceLocal);
-        result.sphereAabbs = context.createBuffer(objectCapacity * sizeof(VkAabbPositionsKHR), AabbBufferUsage, VulkanMemory::DeviceLocal);
-        result.capsuleAabbs = context.createBuffer(capsuleCapacity * sizeof(VkAabbPositionsKHR), AabbBufferUsage, VulkanMemory::DeviceLocal);
-        result.triangleAabbs = context.createBuffer(triangleCapacity * sizeof(VkAabbPositionsKHR), AabbBufferUsage, VulkanMemory::DeviceLocal);
+        auto aabbUsage = context.isRayTracingSupported() ? AabbBufferUsage : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        result.sphereAabbs = context.createBuffer(objectCapacity * sizeof(VkAabbPositionsKHR), aabbUsage, VulkanMemory::DeviceLocal);
+        result.capsuleAabbs = context.createBuffer(capsuleCapacity * sizeof(VkAabbPositionsKHR), aabbUsage, VulkanMemory::DeviceLocal);
+        result.triangleAabbs = context.createBuffer(triangleCapacity * sizeof(VkAabbPositionsKHR), aabbUsage, VulkanMemory::DeviceLocal);
         result.shadowCasters = context.createBuffer(
             (capsuleCapacity * CapsuleShadowEntries + triangleCapacity * TriangleShadowEntries) * ShadowCasterEntrySize,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VulkanMemory::DeviceLocal);
+
+        if (!context.isRayTracingSupported())
+        {
+            result.topLevelBuffer = context.createBuffer(computeBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VulkanMemory::DeviceLocal);
+            return result;
+        }
 
         auto bottomLevelGeometries = createBottomLevelGeometries(result.sphereAabbs, result.capsuleAabbs, result.triangleAabbs);
         auto bottomLevelBuildInfo = createBuildInfo(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, bottomLevelGeometries);
@@ -573,8 +617,14 @@ void _RayTracingResources::destroySceneResources(SceneResources& resources, bool
     auto& context = VulkanContext::get();
     if (context.isActive()) {
         auto destroyFunc = [device = context.getDevice(), bottomLevel = resources.bottomLevel, topLevel = resources.topLevel] {
-            vkDestroyAccelerationStructureKHR(device, topLevel, nullptr);
-            vkDestroyAccelerationStructureKHR(device, bottomLevel, nullptr);
+            if (topLevel != VK_NULL_HANDLE)
+            {
+                vkDestroyAccelerationStructureKHR(device, topLevel, nullptr);
+            }
+            if (bottomLevel != VK_NULL_HANDLE)
+            {
+                vkDestroyAccelerationStructureKHR(device, bottomLevel, nullptr);
+            }
         };
         if (immediately) {
             destroyFunc();
@@ -746,7 +796,7 @@ void _RayTracingResources::updateFrameConstants(
             {static_cast<uint32_t>(numObjects.objects),
              static_cast<uint32_t>(numObjects.lineIndices / 2),
              static_cast<uint32_t>(numObjects.triangleIndices / 3),
-             0},
+             _computeLeafCount},
         .tissue = {closeUpWeight, detailVisibility, 1.0f / view.zoomFactor, getTissueVisibility(view)},
         .parameters =
             {getBackgroundScale(), _stillPicture ? 0.0f : 1.0f, 1.0f / toFloat(_numAveragedFrames + 1), SimulationRenderer::getSolidDetailVisibility(view)},
@@ -794,9 +844,16 @@ void _RayTracingResources::writeDescriptorSet(VulkanGeometryBuffers const& geome
     _descriptorSet = VulkanContext::get().allocateFrameDescriptorSet(_descriptorSetLayout);
     auto constexpr General = VK_IMAGE_LAYOUT_GENERAL;
     auto constexpr ShaderReadOnly = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    DescriptorSetWriter()
-        .uniformBuffer(Binding_FrameConstants, _frameConstants.buffer)
-        .accelerationStructure(Binding_Scene, _scene.topLevel)
+    DescriptorSetWriter writer;
+    if (VulkanContext::get().isRayTracingSupported())
+    {
+        writer.accelerationStructure(Binding_Scene, _scene.topLevel);
+    }
+    else
+    {
+        writer.storageBuffer(Binding_Scene, _scene.topLevelBuffer.buffer);
+    }
+    writer.uniformBuffer(Binding_FrameConstants, _frameConstants.buffer)
         .storageBuffer(Binding_Objects, geometryBuffers->getBuffer(GeometryBufferType_Objects))
         .storageBuffer(Binding_LineIndices, geometryBuffers->getBuffer(GeometryBufferType_LineIndices))
         .storageBuffer(Binding_TriangleIndices, geometryBuffers->getBuffer(GeometryBufferType_TriangleIndices))
@@ -830,6 +887,39 @@ void _RayTracingResources::writeDescriptorSet(VulkanGeometryBuffers const& geome
 
 void _RayTracingResources::buildScene(VkCommandBuffer commandBuffer, NumRenderObjects const& numObjects)
 {
+    if (!VulkanContext::get().isRayTracingSupported())
+    {
+        CHECK(_computeSceneBuild);
+        VulkanBarriers()
+            .add(_scene.sphereAabbs, BufferUsage::ComputeRead)
+            .add(_scene.capsuleAabbs, BufferUsage::ComputeRead)
+            .add(_scene.triangleAabbs, BufferUsage::ComputeRead)
+            .add(_scene.topLevelBuffer, BufferUsage::ComputeReadWrite)
+            .record(commandBuffer);
+        bindDescriptorSet(commandBuffer);
+        auto dispatch = [&](uint32_t first, uint32_t count, uint32_t stage = 0, uint32_t distance = 0)
+        {
+            std::array<uint32_t, 4> constants{first, count, stage, distance};
+            vkCmdPushConstants(commandBuffer, _pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants.data());
+            auto columns = std::min(count, uint32_t(64 * 32768));
+            auto rows = (count + columns - 1) / columns;
+            _computeSceneBuild->dispatch(commandBuffer, {static_cast<int>(columns), static_cast<int>(rows)});
+            VulkanBarriers().add(_scene.topLevelBuffer, BufferUsage::ComputeReadWrite).record(commandBuffer);
+        };
+        dispatch(_computeLeafCount, _computeLeafCount);
+        for (uint32_t stage = 2; stage <= _computeLeafCount; stage *= 2)
+        {
+            for (auto distance = stage / 2; distance > 0; distance /= 2)
+            {
+                dispatch(_computeLeafCount, _computeLeafCount, stage, distance);
+            }
+        }
+        for (auto first = _computeLeafCount / 2; first > 0; first /= 2)
+        {
+            dispatch(first, first);
+        }
+        return;
+    }
     VulkanBarriers()
         .add(_scene.sphereAabbs, BufferUsage::BuildInput)
         .add(_scene.capsuleAabbs, BufferUsage::BuildInput)

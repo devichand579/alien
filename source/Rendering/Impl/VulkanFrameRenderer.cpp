@@ -39,10 +39,17 @@ in vec2 texCoord;
 out vec4 FragColor;
 
 uniform sampler2D sceneTexture;
+uniform vec2 sceneSize;
+uniform vec2 outputSize;
 
 void main()
 {
-    FragColor = vec4(texture(sceneTexture, texCoord).rgb, 1.0);
+    float sceneAspect = sceneSize.x / sceneSize.y;
+    float outputAspect = outputSize.x / outputSize.y;
+    vec2 visible = vec2(min(1.0, sceneAspect / outputAspect), min(1.0, outputAspect / sceneAspect));
+    vec2 uv = (texCoord - 0.5) / visible + 0.5;
+    FragColor = any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))
+        ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(texture(sceneTexture, uv).rgb, 1.0);
 }
 )";
 
@@ -110,6 +117,9 @@ void VulkanFrameRenderer::shutdown()
     auto& context = VulkanContext::get();
     auto device = context.getDevice();
     context.waitIdle();
+    _frameSubmitted = false;
+    _numRenderingsBeforeCapture.reset();
+    _capturedScene.reset();
 
     ImGui_ImplVulkan_Shutdown();
     _presentationShader.reset();
@@ -137,9 +147,9 @@ void VulkanFrameRenderer::clearScreen(FloatColorRGB const& color)
     _scene.reset();
 }
 
-void VulkanFrameRenderer::drawScene(SceneUpdateFunc const& updateFunc, SceneRenderFunc const& renderFunc)
+void VulkanFrameRenderer::drawScene(SceneUpdateFunc const& updateFunc, SceneRenderFunc const& renderFunc, SceneQualityFunc const& qualityFunc)
 {
-    _scene = Scene{.updateFunc = updateFunc, .renderFunc = renderFunc};
+    _scene = Scene{.updateFunc = updateFunc, .renderFunc = renderFunc, .qualityFunc = qualityFunc};
 }
 
 void VulkanFrameRenderer::captureScene(int numPrecedingRenderings)
@@ -149,7 +159,12 @@ void VulkanFrameRenderer::captureScene(int numPrecedingRenderings)
 
 std::optional<PictureData> VulkanFrameRenderer::fetchCapturedScene()
 {
-    return std::exchange(_capturedScene, std::nullopt);
+    auto result = std::exchange(_capturedScene, std::nullopt);
+    if (result && !_captureQualityComplete)
+    {
+        throw AlienException("The requested lighting could not be rendered. Recording stopped to avoid exporting reduced quality. See the log for details.");
+    }
+    return result;
 }
 
 void VulkanFrameRenderer::render(ImDrawData* drawData)
@@ -266,6 +281,8 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
         vkCmdSetViewport(_commandBuffer, 0, 1, &viewport);
         vkCmdSetScissor(_commandBuffer, 0, 1, &scissor);
         _presentationShader->setTexture("sceneTexture", *sceneImage);
+        _presentationShader->setVec2("sceneSize", {toFloat(sceneImage->size.x), toFloat(sceneImage->size.y)});
+        _presentationShader->setVec2("outputSize", {toFloat(_extent.width), toFloat(_extent.height)});
         _presentationShader->bind(_commandBuffer, PipelineState{.colorFormat = _surfaceFormat.format});
         vkCmdDraw(_commandBuffer, 3, 1, 0, 0);
     }
@@ -376,6 +393,7 @@ bool VulkanFrameRenderer::copySceneIfCaptureDue(VulkanImage& sceneImage)
         return false;
     }
     _numRenderingsBeforeCapture.reset();
+    _captureQualityComplete = !_scene || !_scene->qualityFunc || _scene->qualityFunc();
     copySceneToCaptureBuffer(sceneImage);
     return true;
 }

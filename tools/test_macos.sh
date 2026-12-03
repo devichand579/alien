@@ -29,11 +29,21 @@ if [[ -z "${VK_DRIVER_FILES:-}" && -z "${VK_ICD_FILENAMES:-}" ]]; then
 fi
 
 case "${1:-}" in
-    --gui)
+    --gui|--quality-gui)
+        qualityMode="$1"
         shift
         printf '%s\n' 'Starting the experimental desktop app. Editing and dragging operations are still being migrated.' \
             'The first launch downloads a startup simulation. F1 toggles the documentation window.'
         cd "$buildDir"
+        if [[ "$qualityMode" == --quality-gui ]]; then
+            if pgrep -x alien > /dev/null; then
+                printf '%s\n' 'ALIEN is already running. Close it before starting the guarded quality mode.' >&2
+                exit 1
+            fi
+            export ALIEN_COMPUTE_RAY_TRACING=1
+            printf '%s\n' 'Experimental lighting enabled. The guard stops ALIEN at 20 GiB, elevated system pressure, or 256 MiB of added swap.'
+            exec python3 "$repoRoot/tools/run_macos_guarded.py" -- "$buildDir/alien" --no-interop "$@"
+        fi
         exec "$buildDir/alien" --no-interop "$@"
         ;;
     '')
@@ -45,7 +55,7 @@ case "${1:-}" in
         printf '\nRendered test images: %s\n' "$ALIEN_RENDER_TEST_OUTPUT_DIR"
         ;;
     *)
-        printf '%s\n' 'Usage: tools/test_macos.sh [--gui]' >&2
+        printf '%s\n' 'Usage: tools/test_macos.sh [--gui|--quality-gui]' >&2
         exit 2
         ;;
 esac

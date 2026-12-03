@@ -5512,6 +5512,36 @@ the next memory target is GPU function-table storage reserved for every object
 despite compact function indexing. Fifteen-minute GUI operation and the cause
 of the earlier multi-second frame remain unverified. The goal remains active.
 
+## Experimental compute lighting and fixed-resolution video
+
+The Mac renderer now has an opt-in GPU compute ray-query path for the existing
+upstream tissue, illuminated-fluid, source-light, shadow and anti-aliasing
+shaders. It builds a balanced hierarchy from the same prepared bounding boxes,
+orders leaves by Morton key on the GPU, and preserves primitive indices and the
+shading calculations. Native Vulkan hardware ray queries remain the NVIDIA path.
+This is not a native Metal hardware ray-tracing implementation, and large-scene
+performance or matched NVIDIA/Mac image equivalence is not yet established.
+
+Recording retains native Retina pixels and offers 1080p and 4K presets rendered
+at the requested size. Output framing is locked during window resizing; the
+preview preserves aspect ratio. Picture export also preserves the horizontal
+world range when content scaling is not one. Requested lighting failures stop a
+recording instead of silently encoding reduced quality. Reinitializing the
+frame renderer now clears its submitted-frame flag and pending capture state.
+
+FFmpeg can be selected with `ALIEN_FFMPEG` or installed beside the Mac executable
+with `tools/setup_macos_video.sh`. The `--quality-gui` launcher enables compute
+lighting with a 20 GiB owned-process guard, system-pressure checks and a 256 MiB
+added-swap stop. Ordinary `--gui` remains the raster launch path. See
+[macos-video.md](macos-video.md) for camera, encoder and quality-mode instructions.
+
+The new GPU hierarchy/traversal check compares all returned candidates against
+brute-force bounds, including inactive primitives, padding, boundaries, parallel
+and reversed rays, and finite ray lengths. Both hardware and compute shader
+variants compile. Capture rejection/recovery and viewport-framing regressions
+are covered. These checks do not replace the outstanding long-running,
+multi-million-object GUI validation.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -22,6 +24,10 @@
 
 #include <Rendering/Impl/Shaders/ShaderSources.h>
 #include <Rendering/Impl/GeometryShaderExpansion.h>
+#include <Rendering/Impl/GlslCompiler.h>
+#include <Rendering/Impl/RayTracingComputePipeline.h>
+#include <Rendering/Impl/RayTracingResources.h>
+#include <Rendering/Impl/Shaders/ComputeRayQueryCS.h>
 #include <Rendering/Impl/Shader.h>
 #include <Rendering/Impl/SimulationRenderer.h>
 #include <Rendering/Impl/VulkanContext.h>
@@ -181,6 +187,284 @@ namespace
         std::vector<VulkanBuffer> buffers;
         std::vector<VulkanImage> images;
     };
+
+    TEST(RenderViewTests, ResizingPreservesFramingAndDetailScale)
+    {
+        RenderView view{.viewSize = {960, 540}, .zoomFactor = 4, .renderScale = 2, .visibleWorldRect = {{-20, 30}, {220, 165}}};
+        auto native = view.resized({1920, 1080});
+        EXPECT_FLOAT_EQ(view.visibleWorldRect.topLeft.x, native.visibleWorldRect.topLeft.x);
+        EXPECT_FLOAT_EQ(view.visibleWorldRect.topLeft.y, native.visibleWorldRect.topLeft.y);
+        EXPECT_FLOAT_EQ(view.visibleWorldRect.bottomRight.x, native.visibleWorldRect.bottomRight.x);
+        EXPECT_FLOAT_EQ(view.visibleWorldRect.bottomRight.y, native.visibleWorldRect.bottomRight.y);
+        EXPECT_FLOAT_EQ(view.getScreenZoomFactor(), native.getScreenZoomFactor());
+        auto taller = view.resized({1920, 1200});
+        EXPECT_FLOAT_EQ(-20, taller.visibleWorldRect.topLeft.x);
+        EXPECT_FLOAT_EQ(220, taller.visibleWorldRect.bottomRight.x);
+        EXPECT_FLOAT_EQ(22.5f, taller.visibleWorldRect.topLeft.y);
+        EXPECT_FLOAT_EQ(172.5f, taller.visibleWorldRect.bottomRight.y);
+        EXPECT_THROW(view.resized({0, 1080}), AlienException);
+    }
+
+    TEST(RayTracingShaderTests, HardwareAndComputeVariantsCompile)
+    {
+        std::vector<std::string> sources{
+            std::string(Shaders::RayTracingPrepareCS),
+            std::string(Shaders::RayTracingGasShadingCS) + std::string(Shaders::RayTracingTissueCS),
+            std::string(Shaders::RayTracingGasIrradianceCS),
+            std::string("#define SOURCE_LIGHT\n") + std::string(Shaders::RayTracingGasIrradianceCS),
+            std::string("#define WITHOUT_TISSUE\n") + std::string(Shaders::RayTracingGasShadingCS) + std::string(Shaders::RayTracingTissueCS),
+            std::string(Shaders::RayTracingAntiAliasingCS)};
+        for (bool hardware : {true, false})
+        {
+            for (size_t index = 0; index < sources.size(); ++index)
+            {
+                SCOPED_TRACE("hardware=" + std::to_string(hardware) + " shader=" + std::to_string(index));
+                auto source = _RayTracingResources::createShaderSource(sources.at(index), {16, 4}, hardware);
+                EXPECT_FALSE(GlslCompiler::compile(VK_SHADER_STAGE_COMPUTE_BIT, source).empty());
+            }
+        }
+    }
+
+    TEST_F(GeometryRenderingTests, CaptureRejectsReducedQualityAndRecovers)
+    {
+        auto imguiContext = ImGui::CreateContext();
+        ExitScopeGuard destroyContext([&] { ImGui::DestroyContext(imguiContext); });
+        auto& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.DisplaySize = {SIZE, SIZE};
+        io.Fonts->AddFontDefault();
+        unsigned char* fontPixels;
+        int width, height;
+        io.Fonts->GetTexDataAsAlpha8(&fontPixels, &width, &height);
+        auto& renderer = VulkanFrameRenderer::get();
+        renderer.setup(window);
+        ExitScopeGuard shutdownRenderer([&] { renderer.shutdown(); });
+        auto& context = VulkanContext::get();
+        auto image = context.createImage(
+            {SIZE, SIZE}, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        images.push_back(image);
+        context.submitAndWait([&](VkCommandBuffer commandBuffer)
+        {
+            VulkanContext::useImage(commandBuffer, image, ImageUsage::TransferDestination);
+            VkClearColorValue color{.float32 = {0.25f, 0.5f, 0.75f, 1.0f}};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdClearColorImage(commandBuffer, image.image, image.layout, &color, 1, &range);
+        });
+        for (bool complete : {false, true})
+        {
+            renderer.newFrame();
+            ImGui::NewFrame();
+            ImGui::Render();
+            renderer.drawScene([] {}, [&](VkCommandBuffer) -> VulkanImage& { return image; }, [complete] { return complete; });
+            renderer.captureScene(0);
+            renderer.render(ImGui::GetDrawData());
+            if (!complete)
+            {
+                EXPECT_THROW(renderer.fetchCapturedScene(), AlienException);
+                EXPECT_FALSE(renderer.fetchCapturedScene().has_value());
+            }
+            else
+            {
+                auto result = renderer.fetchCapturedScene();
+                ASSERT_TRUE(result.has_value());
+                EXPECT_EQ(IntVector2D(SIZE, SIZE), result->resolution);
+                EXPECT_EQ(SIZE * SIZE * PictureData::NumChannels, result->pixels.size());
+                EXPECT_NEAR(64, result->pixels.at(0), 1);
+                EXPECT_NEAR(128, result->pixels.at(1), 1);
+                EXPECT_NEAR(191, result->pixels.at(2), 1);
+            }
+        }
+    }
+
+    TEST_F(GeometryRenderingTests, ComputeRayQueriesMatchBruteForceBounds)
+    {
+        auto& context = VulkanContext::get();
+        struct Box
+        {
+            float minX, minY, minZ, maxX, maxY, maxZ;
+        };
+        struct Ray
+        {
+            std::array<float, 4> origin;
+            std::array<float, 4> direction;
+        };
+        std::vector<Box> boxes;
+        std::vector<Ray> rays;
+        for (int index = 0; index < 9; ++index)
+        {
+            auto x = toFloat(index % 3) * 4.0f - 4.0f;
+            auto y = toFloat(index / 3) * 4.0f - 4.0f;
+            boxes.push_back({x - 0.5f, y - 0.5f, -1, x + 0.5f, y + 0.5f, 2});
+            rays.push_back({{x, y, 20, 0}, {0, 0, -1, 40}});
+            rays.push_back({{x - 0.5f, y, 20, 0}, {0, 0, -1, 40}});
+            rays.push_back({{-20, y, 0.5f, 0}, {1, 0, 0, 40}});
+        }
+        boxes.at(4).minX = std::numeric_limits<float>::quiet_NaN();
+        rays.push_back({{100, 100, 20, 0}, {0, 0, -1, 40}});
+        rays.push_back({{-20, 0, 3, 0}, {1, 0, 0, 40}});
+        rays.push_back({{-20, -4, 0.5f, 0}, {-1, 0, 0, 40}});
+        rays.push_back({{-20, -4, 0.5f, 0}, {1, 0, 0, 1}});
+        auto makeBuffer = [&](void const* data, size_t bytes, VkBufferUsageFlags usage)
+        {
+            auto buffer = context.createBuffer(bytes, usage, VulkanMemory::HostVisible);
+            if (data != nullptr)
+            {
+                std::memcpy(buffer.mapped, data, bytes);
+            }
+            buffers.push_back(buffer);
+            return buffer;
+        };
+        struct Constants
+        {
+            std::array<uint32_t, 4> counts{4, 3, 2, 16};
+            std::array<float, 4> view{256, 256, 16, 16};
+            std::array<float, 4> rect{-8, -8, 0, 0};
+        } frame;
+        auto constants = makeBuffer(&frame, sizeof(frame), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        auto scene = makeBuffer(nullptr, 32 * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto input = makeBuffer(rays.data(), rays.size() * sizeof(Ray), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto output = makeBuffer(nullptr, rays.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto spheres = makeBuffer(boxes.data(), 4 * sizeof(Box), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto capsules = makeBuffer(boxes.data() + 4, 3 * sizeof(Box), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        auto triangles = makeBuffer(boxes.data() + 7, 2 * sizeof(Box), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::vector<VkDescriptorSetLayoutBinding> bindings;
+        for (auto binding : {0u, 1u, 2u, 3u, 6u, 7u, 8u})
+        {
+            bindings.push_back({
+                binding,
+                binding == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                1,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                nullptr});
+        }
+        VkDescriptorSetLayoutCreateInfo setInfo{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = static_cast<uint32_t>(bindings.size()),
+            .pBindings = bindings.data()};
+        VkDescriptorSetLayout setLayout;
+        checkVkResult(vkCreateDescriptorSetLayout(context.getDevice(), &setInfo, nullptr, &setLayout), "test descriptor layout");
+        VkPushConstantRange pushConstants{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo layoutInfo{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1,
+            .pSetLayouts = &setLayout,
+            .pushConstantRangeCount = 1,
+            .pPushConstantRanges = &pushConstants};
+        VkPipelineLayout layout;
+        checkVkResult(vkCreatePipelineLayout(context.getDevice(), &layoutInfo, nullptr, &layout), "test pipeline layout");
+        ExitScopeGuard destroyLayouts([&]
+        {
+            vkDestroyPipelineLayout(context.getDevice(), layout, nullptr);
+            vkDestroyDescriptorSetLayout(context.getDevice(), setLayout, nullptr);
+        });
+        auto prefix = std::string("#version 450\nlayout(local_size_x=64, local_size_y=1) in;\n") + std::string(Shaders::ComputeRayQueryCS) + R"(
+struct Aabb { float minX; float minY; float minZ; float maxX; float maxY; float maxZ; };
+layout(binding=0) uniform Constants { uvec4 counts; vec4 view; vec4 rect; } frame;
+layout(binding=6, std430) readonly buffer Spheres { Aabb sphereAabbs[]; };
+layout(binding=7, std430) readonly buffer Capsules { Aabb capsuleAabbs[]; };
+layout(binding=8, std430) readonly buffer Triangles { Aabb triangleAabbs[]; };
+)";
+        auto build = _RayTracingComputePipeline::create(prefix + std::string(Shaders::ComputeSceneBuildCS), layout, {64, 1});
+        auto trace = _RayTracingComputePipeline::create(prefix + R"(
+struct Ray { vec4 origin; vec4 direction; };
+layout(binding=2, std430) readonly buffer Rays { Ray rays[]; };
+layout(binding=3, std430) writeonly buffer Results { uint results[]; };
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= rays.length()) return;
+    Ray ray = rays[index];
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene, RayFlagsNone, 255u, ray.origin.xyz, ray.origin.w, ray.direction.xyz, ray.direction.w);
+    uint result = 0u;
+    while (rayQueryProceedEXT(query))
+    {
+        uint kind = rayQueryGetIntersectionGeometryIndexEXT(query, false);
+        uint primitive = rayQueryGetIntersectionPrimitiveIndexEXT(query, false);
+        uint offset = kind == 0u ? 0u : (kind == 1u ? frame.counts.x : frame.counts.x + frame.counts.y);
+        result |= 1u << (primitive + offset);
+    }
+    results[index] = result;
+}
+)", layout, {64, 1});
+        auto descriptor = context.allocateFrameDescriptorSet(setLayout);
+        DescriptorSetWriter().uniformBuffer(0, constants.buffer).storageBuffer(1, scene.buffer)
+            .storageBuffer(2, input.buffer).storageBuffer(3, output.buffer).storageBuffer(6, spheres.buffer)
+            .storageBuffer(7, capsules.buffer).storageBuffer(8, triangles.buffer).write(descriptor);
+        context.submitAndWait([&](VkCommandBuffer commandBuffer)
+        {
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &descriptor, 0, nullptr);
+            VulkanBarriers().add(scene, BufferUsage::ComputeReadWrite).record(commandBuffer);
+            auto buildLevel = [&](uint32_t first, uint32_t stage = 0, uint32_t distance = 0)
+            {
+                std::array<uint32_t, 4> range{first, first, stage, distance};
+                vkCmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(range), range.data());
+                build->dispatch(commandBuffer, {static_cast<int>(first), 1});
+                VulkanBarriers().add(scene, BufferUsage::ComputeReadWrite).record(commandBuffer);
+            };
+            buildLevel(16);
+            for (uint32_t stage = 2; stage <= 16; stage *= 2)
+            {
+                for (auto distance = stage / 2; distance > 0; distance /= 2)
+                {
+                    buildLevel(16, stage, distance);
+                }
+            }
+            for (uint32_t first = 8; first > 0; first /= 2)
+            {
+                buildLevel(first);
+            }
+            trace->dispatch(commandBuffer, {static_cast<int>(rays.size()), 1});
+            VkMemoryBarrier2 barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+            VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+            vkCmdPipelineBarrier2(commandBuffer, &dependency);
+        });
+        auto results = std::span(static_cast<uint32_t const*>(output.mapped), rays.size());
+        auto nodes = std::span(static_cast<uint32_t const*>(scene.mapped), size_t(32 * 8));
+        for (size_t index = 17; index < 32; ++index)
+        {
+            EXPECT_LE(nodes[(index - 1) * 8 + 6], nodes[index * 8 + 6]);
+        }
+        for (size_t rayIndex = 0; rayIndex < rays.size(); ++rayIndex)
+        {
+            uint32_t expected = 0;
+            auto const& ray = rays.at(rayIndex);
+            for (size_t index = 0; index < boxes.size(); ++index)
+            {
+                auto const& box = boxes.at(index);
+                if (!std::isfinite(box.minX)) continue;
+                std::array lower{box.minX, box.minY, box.minZ};
+                std::array upper{box.maxX, box.maxY, box.maxZ};
+                auto nearDistance = ray.origin.at(3);
+                auto farDistance = ray.direction.at(3);
+                bool hit = true;
+                for (size_t axis = 0; axis < 3; ++axis)
+                {
+                    auto direction = ray.direction.at(axis);
+                    auto origin = ray.origin.at(axis);
+                    if (direction == 0)
+                    {
+                        hit = hit && origin >= lower.at(axis) && origin <= upper.at(axis);
+                    }
+                    else
+                    {
+                        auto a = (lower.at(axis) - origin) / direction;
+                        auto b = (upper.at(axis) - origin) / direction;
+                        nearDistance = std::max(nearDistance, std::min(a, b));
+                        farDistance = std::min(farDistance, std::max(a, b));
+                    }
+                }
+                if (hit && nearDistance <= farDistance) expected |= uint32_t(1) << index;
+            }
+            EXPECT_EQ(expected, results[rayIndex]) << "ray " << rayIndex;
+        }
+    }
 
     TEST_F(GeometryRenderingTests, IndexedLinesAndTriangles)
     {

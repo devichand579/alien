@@ -35,7 +35,8 @@ public:
     // the screen of the current frame. Its rows are ordered from bottom to top as in OpenGL.
     using SceneUpdateFunc = std::function<void()>;
     using SceneRenderFunc = std::function<VulkanImage&(VkCommandBuffer)>;
-    void drawScene(SceneUpdateFunc const& updateFunc, SceneRenderFunc const& renderFunc);
+    using SceneQualityFunc = std::function<bool()>;
+    void drawScene(SceneUpdateFunc const& updateFunc, SceneRenderFunc const& renderFunc, SceneQualityFunc const& qualityFunc = {});
 
     // The scene is rendered the given number of times before it is copied without the user interface, also in frames that are not shown, e.g.
     // while the window is minimized. Rendering the frame of the copy then waits for the GPU, so that the copy can be fetched right afterwards.
@@ -82,6 +83,7 @@ private:
     {
         SceneUpdateFunc updateFunc;
         SceneRenderFunc renderFunc;
+        SceneQualityFunc qualityFunc;
     };
     std::optional<Scene> _scene;
 
@@ -90,4 +92,5 @@ private:
     IntVector2D _captureSize;
     VkFormat _captureFormat = VK_FORMAT_UNDEFINED;
     std::optional<PictureData> _capturedScene;
+    bool _captureQualityComplete = true;
 };

@@ -29,6 +29,7 @@ public:
 
     // Shows the simulation as background of the current frame
     void draw(RenderView const& view);
+    bool isQualityComplete() const { return !_qualityFallback; }
 
     // Throws an AlienException if the picture cannot be rendered, e.g. because the GPU memory does not suffice
     PictureData renderPicture(RenderView const& view);
@@ -68,4 +69,5 @@ private:
     RayTracingResources _rayTracingResources;
     RayTracingLayout _rayTracingLayout;
     std::optional<RayTracingDemand> _failedRayTracingDemand;
+    bool _qualityFallback = false;
 };

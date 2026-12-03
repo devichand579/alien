@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <ranges>
 #include <format>
@@ -54,8 +55,13 @@ void SimulationRenderer::setup(ImFont* labelFont)
     _geometryBuffers = _VulkanGeometryBuffers::create();
     _geometrySessionId = -1;
     createRasterGraph(labelFont);
-    if (VulkanContext::get().isRayTracingSupported()) {
+    auto computeRayTracing = std::getenv("ALIEN_COMPUTE_RAY_TRACING");
+    if (VulkanContext::get().isRayTracingSupported() || (computeRayTracing != nullptr && std::string_view(computeRayTracing) == "1")) {
         createRayTracingGraph(labelFont);
+        if (!VulkanContext::get().isRayTracingSupported())
+        {
+            log(Priority::Important, "experimental compute ray queries enabled for tissue, fluid illumination and source shadows");
+        }
     }
 }
 
@@ -75,7 +81,8 @@ void SimulationRenderer::draw(RenderView const& view)
         [this, view](VkCommandBuffer commandBuffer) -> VulkanImage& {
             auto parameters = _SimulationFacade::get()->getSimulationParameters();
             return selectGraph(view, parameters, false)->execute(commandBuffer, view, parameters);
-        });
+        },
+        [this] { return isQualityComplete(); });
 }
 
 PictureData SimulationRenderer::renderPicture(RenderView const& view)
@@ -235,6 +242,7 @@ bool SimulationRenderer::isRayTracingActive(SimulationParameters const& paramete
 
 RenderGraph const& SimulationRenderer::selectGraph(RenderView const& view, SimulationParameters const& parameters, bool forPicture)
 {
+    _qualityFallback = false;
     if (!isRayTracingActive(parameters)) {
         return _rasterGraph;
     }
@@ -245,6 +253,7 @@ RenderGraph const& SimulationRenderer::selectGraph(RenderView const& view, Simul
     };
     if (!forPicture && _failedRayTracingDemand && _failedRayTracingDemand->viewSize == demand.viewSize
         && demand.numSceneObjects * 3 >= _failedRayTracingDemand->numSceneObjects * 2) {
+        _qualityFallback = true;
         return _rasterGraph;
     }
     try {
@@ -254,6 +263,7 @@ RenderGraph const& SimulationRenderer::selectGraph(RenderView const& view, Simul
         }
         return _rayTracingGraph;
     } catch (std::exception const& exception) {
+        _qualityFallback = true;
         log(Priority::Important, std::string("ray tracing is not possible, the simulation is rasterized instead: ") + exception.what());
         if (!forPicture) {
             _failedRayTracingDemand = demand;

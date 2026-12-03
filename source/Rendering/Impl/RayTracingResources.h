@@ -90,6 +90,8 @@ public:
 
     void resetImageStates();
 
+    static std::string createShaderSource(std::string const& source, IntVector2D const& workGroupSize, bool hardwareRayQueries);
+
     // The pipelines share the layout of the descriptor set
     RayTracingComputePipeline createPipeline(std::string const& source, IntVector2D const& workGroupSize) const;
 
@@ -173,6 +175,8 @@ private:
     VulkanBuffer _frameConstants;
 
     SceneResources _scene;
+    RayTracingComputePipeline _computeSceneBuild;
+    uint32_t _computeLeafCount = 1;
     ViewResources _view;
     int _current = 0;
 
