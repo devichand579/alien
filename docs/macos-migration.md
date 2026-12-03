@@ -5366,6 +5366,25 @@ snapshot residency with many large undo entries, and GPU working-set costs.
 Reports are under `build-agent-tools/local-stability/gui-memory/`,
 `desktop-check/`, `larger-scenes/`, and `mutation-support/`.
 
+### Contiguous geometry connections
+
+Geometry extraction now reserves one neighbor-index array for the complete
+scene and gives each temporary render object a span into it. This removes
+per-object neighbor-list allocations during camera changes while preserving
+connection order and missing-ID validation. The spans remain valid because the
+complete connection count is checked and reserved before any are assigned.
+
+A frozen previous extractor and the updated extractor received the same actual
+GPU state after a step on the 806,537-object fixture. Across full-world,
+close-up, and wrapped/shadow-grid views, all 49,083,940 geometry-buffer bytes and
+all render counts matched exactly. Peak footprint was 3,512.46 MiB with normal
+pressure and unchanged swap. Five affected interface, rendering, geometry,
+transfer/temporal, and selection-facade test groups passed, peaking at 282.81 MiB.
+The actual desktop also loaded the scene, advanced four GPU steps, paused, and
+rendered a full-world screenshot, peaking at 4,948.21 MiB with normal pressure
+and no added swap. This is functional and allocation-structure evidence; it
+does not establish a large-scene frame-rate or throughput improvement.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -168,6 +169,7 @@ namespace
             }
             indices.reserve(scene._objects.size());
             objects.reserve(scene._objects.size());
+            size_t connectionCount = 0;
             for (auto const& object : scene._objects)
             {
                 if (!indices.emplace(object._id, objects.size()).second)
@@ -176,14 +178,21 @@ namespace
                 }
                 auto state = states.find(object._id);
                 objects.push_back({&object, correctedPosition(object._pos), state == states.end() ? stateFromDescription(object) : state->second});
+                if (object._connections.size() > connectionIndices.max_size() - connectionCount)
+                {
+                    throw std::length_error("Geometry connection storage exceeds the index limit");
+                }
+                connectionCount += object._connections.size();
             }
+            connectionIndices.reserve(connectionCount);
             for (auto& object : objects)
             {
-                object.connections.reserve(object.description->_connections.size());
+                auto start = connectionIndices.size();
                 for (auto const& connection : object.description->_connections)
                 {
-                    object.connections.emplace_back(indices.at(connection._objectId));
+                    connectionIndices.emplace_back(indices.at(connection._objectId));
                 }
+                object.connections = std::span<size_t const>(connectionIndices).subspan(start, object.description->_connections.size());
             }
         }
 
@@ -271,7 +280,7 @@ namespace
             ObjectDesc const* description;
             RealVector2D position;
             GeometryObjectState state;
-            std::vector<size_t> connections;
+            std::span<size_t const> connections;
             std::optional<unsigned int> vertex;
         };
 
@@ -286,7 +295,7 @@ namespace
         {
             auto const& connections = objects.at(object).connections;
             auto count = static_cast<int>(connections.size());
-            return connections.at((offset % count + count) % count);
+            return connections[(offset % count + count) % count];
         }
 
         int backIndex(size_t object, size_t neighbor) const
@@ -436,7 +445,7 @@ namespace
                 }
                 for (size_t j = 0; j < object.connections.size(); ++j)
                 {
-                    auto neighborIndex = object.connections.at(j);
+                    auto neighborIndex = object.connections[j];
                     auto const& neighbor = objects.at(neighborIndex);
                     if (neighbor.vertex && object.description->_id < neighbor.description->_id && near(i, neighborIndex))
                     {
@@ -674,6 +683,7 @@ namespace
         RealVector2D renderedTopLeft;
         float margin = 10;
         std::vector<Object> objects;
+        std::vector<size_t> connectionIndices;
         boost::unordered_flat_map<uint64_t, size_t> indices;
         std::unordered_map<uint64_t, CreatureDesc const*> creatures;
         GeometryData data;
