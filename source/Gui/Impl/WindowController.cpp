@@ -1,7 +1,9 @@
 #include "WindowController.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <sstream>
+#include <string_view>
 
 #include <boost/algorithm/string.hpp>
 
@@ -102,6 +104,13 @@ void WindowController::init()
     GLFWmonitor* primaryMonitor = glfwGetPrimaryMonitor();
     _desktopVideoMode = std::make_shared<GLFWvidmode>(*glfwGetVideoMode(primaryMonitor));
     _windowData.mode = _desktopVideoMode.get();
+
+    auto noFocus = std::getenv("ALIEN_GUI_NO_FOCUS");
+    if (noFocus != nullptr && std::string_view(noFocus) == "1")
+    {
+        glfwWindowHint(GLFW_FOCUSED, GLFW_FALSE);
+        glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+    }
 
     _windowData.window = [&] {
         if (isWindowedMode()) {

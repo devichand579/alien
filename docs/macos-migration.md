@@ -5465,6 +5465,53 @@ fifteen-minute GUI acceptance remain to be verified. The goal is still active.
 Reports are under `build-agent-tools/local-stability/desktop-check/`,
 `gui-memory/`, `larger-scenes/`, and `mutation-support/`.
 
+### Mixed-view and normal-display follow-up
+
+The workspace version completed a five-minute mixed-view check: 300.136 seconds,
+189 GPU steps, and 18 overview/medium/close-up changes. Sampled population was
+2,419,550--2,420,075 and peak footprint was 15,157.84 MiB (14.80 GiB). Pressure
+stayed normal and swap did not grow. The 8,310 visible running frame samples
+averaged 27.69 FPS at the 30 FPS setting; median/p95/p99 were
+35.28/37.85/91.10 ms. One interval reached 3,703.32 ms. This is a completed
+memory/duration check, not proof of consistently smooth rendering.
+
+Optional `ALIEN_GUI_PROFILE=1` diagnostics now also identify stages taking at
+least 50 ms: native events, controllers, frame limiting, settings writes,
+render-fence waits, resource cleanup, swapchain acquisition/resizing, geometry
+upload, scene drawing, submission, and presentation. `ALIEN_GUI_NO_FOCUS=1`
+keeps a diagnostic window visible without taking keyboard focus; ordinary
+startup behavior is unchanged when it is unset. Frame records include focus
+state. All targets rebuilt, and BaseTests, RenderingTests, and
+MetalGeometryTransferTests passed; actual desktop checks exercise the enabled
+diagnostics and focus hints.
+
+The first normal-display attempt was invalidated when a downloaded resource 146
+replaced the benchmark scene. The user confirmed they were using ALIEN during
+that attempt; it was not a crash or a memory-guard stop. Subsequent controlled
+checks leave the browser panel closed so that the simulation is visible and
+use the no-focus option. This changes the diagnostic window configuration,
+not simulation contents or biology.
+
+The normal Mac display defaults are a 1440 x 810 logical window, observed as
+a 2880 x 1620 Retina framebuffer, and a 40 FPS limit. The smaller scene passed
+four actual desktop GPU steps at these settings. The 2.42-million-object scene
+then completed 60.126 seconds, 36 GPU steps, and three camera moves, peaking at
+13,082.37 MiB (12.78 GiB). Pause responded in 189.65 ms. Its 2,217 visible
+running frame samples averaged 36.87 FPS, with a 26.00 ms median, 29.56 ms p95,
+90.80 ms p99, and 135.99 ms maximum; none exceeded 250 ms. All recorded running
+frames were visible and unfocused. Pressure remained normal and swap did not
+grow.
+
+A fifteen-minute attempt at the same display defaults was stopped by its
+monitor after approximately 25.81 seconds and ten completed GPU steps when
+system pressure became warning. Its sampled peak was 12,355.60 MiB (12.07 GiB),
+below the process ceiling, with no added swap. The owned app closed and system
+pressure returned to normal. No final checkpoint was exported from this
+incomplete attempt. Changing system headroom still prevents final acceptance;
+the next memory target is GPU function-table storage reserved for every object
+despite compact function indexing. Fifteen-minute GUI operation and the cause
+of the earlier multi-second frame remain unverified. The goal remains active.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a

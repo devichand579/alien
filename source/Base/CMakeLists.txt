@@ -16,6 +16,7 @@ add_library(Base
     ExitScopeGuard.h
     FileLogger.cpp
     FileLogger.h
+    FrameProfileScope.h
     GlobalSettings.cpp
     GlobalSettings.h
     Hashes.h

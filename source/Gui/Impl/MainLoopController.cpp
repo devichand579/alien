@@ -12,6 +12,7 @@
 #include <Fonts/IconsFontAwesome5.h>
 
 #include <Base/Definitions.h>
+#include <Base/FrameProfileScope.h>
 #include <Base/GlobalSettings.h>
 #include <Base/LoggingService.h>
 #include <Base/Resources.h>
@@ -99,7 +100,10 @@ void MainLoopController::setup()
 
 void MainLoopController::process()
 {
+    FrameProfileScope frameProfile("main.process");
+    FrameProfileScope eventsProfile("main.events");
     glfwPollEvents();
+    eventsProfile.finish();
     if (glfwWindowShouldClose(WindowController::get().getWindowData().window))
     {
         if (_programState == ProgramState::FirstTick || _programState == ProgramState::LoadingScreen)
@@ -144,8 +148,11 @@ void MainLoopController::process()
     }
 
     ImGui::Render();
+    FrameProfileScope renderProfile("main.render");
     _RenderingFacade::get()->render(ImGui::GetDrawData());
+    renderProfile.finish();
 
+    FrameProfileScope settingsProfile("main.save_settings");
     GlobalSettings::get().saveImGuiSettingsIfDirty();
 }
 
@@ -330,6 +337,7 @@ void MainLoopController::processFadeInUI()
 
 void MainLoopController::processOperatingMode()
 {
+    FrameProfileScope controllersProfile("main.controllers");
     RecorderController::get().processCamera();
     SimulationView::get().draw();
 
@@ -340,7 +348,10 @@ void MainLoopController::processOperatingMode()
     SimulationView::get().processSimulationScrollbars();
     popGlobalStyle();
 
+    controllersProfile.finish();
+    FrameProfileScope fpsProfile("main.fps_wait");
     FpsController::get().processForceFps(WindowController::get().getFps());
+    fpsProfile.finish();
 
     auto parameters = _SimulationFacade::get()->getSimulationParameters();
     WindowController::get().updateWindowTitle(parameters.projectName.value);

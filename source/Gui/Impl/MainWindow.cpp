@@ -196,6 +196,7 @@ void _MainWindow::mainLoop()
                 std::clog << "gui_frame_profile uptime_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(end.time_since_epoch()).count()
                           << " frame_ms=" << frameMilliseconds << " session=" << facade->getSessionId() << " timestep=" << facade->getCurrentTimestep()
                           << " running=" << facade->isSimulationRunning()
+                          << " focused=" << glfwGetWindowAttrib(WindowController::get().getWindowData().window, GLFW_FOCUSED)
                           << " iconified=" << glfwGetWindowAttrib(WindowController::get().getWindowData().window, GLFW_ICONIFIED) << '\n';
             }
         }

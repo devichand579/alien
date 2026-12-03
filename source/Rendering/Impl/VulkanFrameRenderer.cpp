@@ -11,6 +11,7 @@
 #include <imgui_impl_vulkan.h>
 
 #include <Base/LoggingService.h>
+#include <Base/FrameProfileScope.h>
 
 #include "Shader.h"
 
@@ -158,13 +159,17 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
     _capturedScene.reset();
 
     // The scene rendering overwrites resources of the previous frame, e.g. the geometry buffers
+    FrameProfileScope waitProfile("render.frame_wait");
     if (_frameSubmitted) {
         checkVkResult(vkWaitForFences(device, 1, &_frameFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         _frameSubmitted = false;
     }
+    waitProfile.finish();
+    FrameProfileScope cleanupProfile("render.completed_resources");
     if (context.getFrameNumber() > 0) {
         context.onFrameCompleted(context.getFrameNumber() - 1);
     }
+    cleanupProfile.finish();
 
     auto framebufferSize = getFramebufferSize();
     if (framebufferSize.x <= 0 || framebufferSize.y <= 0) {
@@ -172,12 +177,15 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
         return;
     }
     if (_swapchainOutdated || static_cast<uint32_t>(framebufferSize.x) != _extent.width || static_cast<uint32_t>(framebufferSize.y) != _extent.height) {
+        FrameProfileScope resizeProfile("render.swapchain_resize");
         context.waitIdle();
         createSwapchain();
     }
 
     uint32_t imageIndex = 0;
+    FrameProfileScope acquireProfile("render.acquire_image");
     auto acquireResult = vkAcquireNextImageKHR(device, _swapchain, UINT64_MAX, _imageAcquiredSemaphore, VK_NULL_HANDLE, &imageIndex);
+    acquireProfile.finish();
     if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
         _swapchainOutdated = true;
         renderFrameWithoutScreen();
@@ -196,7 +204,10 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
     VulkanImage* sceneImage = nullptr;
     auto sceneCopied = false;
     if (_scene) {
+        FrameProfileScope geometryProfile("render.geometry_update");
         _scene->updateFunc();
+        geometryProfile.finish();
+        FrameProfileScope sceneProfile("render.scene");
         sceneImage = &_scene->renderFunc(_commandBuffer);
         sceneCopied = copySceneIfCaptureDue(*sceneImage);
         VulkanContext::useImage(_commandBuffer, *sceneImage, ImageUsage::ShaderRead);
@@ -293,7 +304,9 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
         .pSignalSemaphoreInfos = &signalInfo,
     };
     checkVkResult(vkResetFences(device, 1, &_frameFence), "vkResetFences");
+    FrameProfileScope submitProfile("render.submit");
     checkVkResult(vkQueueSubmit2(context.getQueue(), 1, &submitInfo, _frameFence), "vkQueueSubmit2");
+    submitProfile.finish();
     _frameSubmitted = true;
 
     VkPresentInfoKHR presentInfo{
@@ -304,7 +317,9 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
         .pSwapchains = &_swapchain,
         .pImageIndices = &imageIndex,
     };
+    FrameProfileScope presentProfile("render.present");
     auto presentResult = vkQueuePresentKHR(context.getQueue(), &presentInfo);
+    presentProfile.finish();
     if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR) {
         _swapchainOutdated = true;
     } else {
