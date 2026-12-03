@@ -1,6 +1,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <mutex>
 #include <optional>
 
 #include <Base/AlienExceptions.h>
@@ -35,6 +36,7 @@
 #include "PeriodicUploader.h"
 #include "ServerSession.h"
 #include "SimulationRunner.h"
+#include "SimulationRecorder.h"
 
 namespace
 {
@@ -133,13 +135,19 @@ namespace
         ConsoleOutput::printStep("upload", arguments.uploadName, "every " + StringHelper::format(*arguments.uploadInterval) + " min");
     }
 
-    std::chrono::milliseconds runSimulation(SimulationFacade const& simulationFacade, CommandLineArguments const& arguments)
+    std::chrono::milliseconds runSimulation(SimulationFacade const& simulationFacade, CommandLineArguments const& arguments, SimulationDesc const& input)
     {
         ConsoleLiveOutput liveOutput;
         std::optional<PeriodicUploader> periodicUploader;
         initPeriodicUpload(periodicUploader, liveOutput, arguments);
+        std::optional<SimulationRecorder> recorder;
+        if (!arguments.recordingDirectory.empty())
+        {
+            recorder.emplace(simulationFacade, arguments, input);
+        }
 
-        auto singleRun = arguments.timesteps.has_value() && !ConsoleSimulationPanel::fitsIntoConsole() && !periodicUploader.has_value();
+        auto singleRun = arguments.timesteps.has_value() && !ConsoleSimulationPanel::fitsIntoConsole() && !periodicUploader.has_value()
+            && !recorder.has_value() && !arguments.durationSeconds.has_value();
         if (!singleRun) {
             ConsoleOutput::printHint("Press Q to stop the simulation and write the output file.");
         }
@@ -153,7 +161,8 @@ namespace
             calculatedTimesteps = *arguments.timesteps;
         } else {
             calculatedTimesteps = SimulationRunner::calcTimestepsWithLiveOutput(
-                simulationFacade, arguments.timesteps, liveOutput, periodicUploader ? &*periodicUploader : nullptr);
+                simulationFacade, arguments.timesteps, liveOutput, periodicUploader ? &*periodicUploader : nullptr,
+                recorder ? &*recorder : nullptr, arguments.durationSeconds);
         }
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTimepoint);
 
@@ -178,12 +187,13 @@ namespace
         auto startTimepoint = std::chrono::steady_clock::now();
         simData.timestep(simulationFacade->getCurrentTimestep())
             .simulationParameters(simulationFacade->getSimulationParameters())
-            .statistics(simulationFacade->getStatisticsHistory().getCopiedData())
             .realTime(simulationFacade->getRealTime());
+        auto const& history = simulationFacade->getStatisticsHistory();
         bool written = false;
         simulationFacade->readSimulationData([&](ContentDesc const& content)
         {
-            written = SerializerService::get().serializeSimulationToFiles(outputFilename, simData, content);
+            std::lock_guard lock(history.getMutex());
+            written = SerializerService::get().serializeSimulationToFiles(outputFilename, simData, content, history.getDataRef());
         });
         if (!written)
         {
@@ -206,6 +216,11 @@ int main(int argc, char** argv)
         CommandLineArguments arguments;
         if (auto const& exitCode = CommandLineParser::parse(arguments, argc, argv)) {
             return *exitCode;
+        }
+        if ((!arguments.recordingDirectory.empty() || arguments.durationSeconds)
+            && (arguments.outputFilename.empty() || std::filesystem::is_directory(arguments.outputFilename)))
+        {
+            throw std::invalid_argument("A bounded or recorded run requires a final file path via -o.");
         }
 
         Console::init(arguments.plainOutput);
@@ -237,7 +252,7 @@ int main(int argc, char** argv)
         simData._mainData = {};
         simData._statistics = {};
 
-        auto elapsed = runSimulation(simulationFacade, arguments);
+        auto elapsed = runSimulation(simulationFacade, arguments, simData);
         simulationFacade->setRealTime(simData._realTime + elapsed);
         if (arguments.debugMode) {
             ConsoleOutput::printBlock(KernelProfiler::get().getReport());

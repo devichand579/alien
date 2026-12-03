@@ -240,6 +240,15 @@ TEST_F(SerializerServiceTests, borrowedContentKeepsTheExistingSimulationWireForm
     EXPECT_EQ(beforeContent, content);
     ASSERT_EQ(1, metadata._mainData._objects.size());
     EXPECT_EQ(999, metadata._mainData._objects.at(0)._id);
+    metadata._statistics = {};
+    auto historyFilename = _testDirectory / "borrowed-history.sim";
+    ASSERT_TRUE(_serializerService->serializeSimulationToFiles(historyFilename, metadata, content, expected._statistics));
+    zstd::ifstream historyStream(historyFilename, std::ios::binary);
+    std::ostringstream historyBytes;
+    historyBytes << historyStream.rdbuf();
+    EXPECT_EQ(legacyBytes.str(), historyBytes.str());
+    EXPECT_TRUE(metadata._statistics.colors.empty());
+    EXPECT_TRUE(metadata._statistics.lineages.empty());
 }
 
 TEST_F(SerializerServiceTests, simulationFiles)

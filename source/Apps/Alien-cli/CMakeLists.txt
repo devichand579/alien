@@ -9,6 +9,8 @@ add_library(AlienCliCommon OBJECT
     PeriodicUploader.h
     ServerSession.cpp
     ServerSession.h
+    SimulationRecorder.cpp
+    SimulationRecorder.h
     SimulationRunner.cpp
     SimulationRunner.h)
 
@@ -22,6 +24,7 @@ target_link_libraries(AlienCliCommon PUBLIC
     PersisterInterface
     PersisterImpl
     Boost::boost
+    Boost::json
     GTest::GTest GTest::Main
     CLI11::CLI11)
 

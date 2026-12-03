@@ -14,7 +14,7 @@ smooth large-world GUI rendering or hour-long stability.
 | Rendering transfers | Asynchronous snapshots download directly into mapped Vulkan staging memory, removing an intermediate vector and copy for each plane. | Direct shared GPU geometry and removal of the remaining staging-to-device transfer. |
 | Hardware lighting | Experimental compute traversal reuses the existing lighting shaders. | Native Metal acceleration structures and hardware ray tracing, with matched image and frame-time comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
-| Recording and analysis | Video encoding queues at most four frames and applies backpressure. | Bounded streaming analysis/checkpoint output and long-duration recording validation. |
+| Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. | Longer million-object validation, GUI recording stress, and reducing statistics-encoding scratch allocations. |
 
 ## Readback correctness
 
@@ -120,3 +120,12 @@ more than 256 MiB added swap even below their process ceiling.
 Local measurement logs and resource samples are under
 `build-agent-tools/local-stability/sparse-functions/` and `larger-scenes/`.
 See [video setup and quality scope](macos-video.md) for export details.
+See [streamed headless runs](macos-long-runs.md) for statistics, checkpoints,
+duration controls, and analysis commands.
+
+The streaming path subsequently completed one- and two-minute headless GPU
+runs on 806,537 starting objects, with 370 and 880 steps and three checkpoints
+per run. Peak process footprint stayed about 4.65 GiB, with normal pressure and
+no added swap. The two-minute output included 21,240 streamed lineage records;
+a retained checkpoint reloaded and passed descriptor checksum restore checks.
+Million-object sustained GUI and high-quality recording validation remains open.

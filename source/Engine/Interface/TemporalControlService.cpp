@@ -92,11 +92,11 @@ TemporalControlService::Snapshot TemporalControlService::createSnapshot() const
     }
     try
     {
+        result.timestep = facade->getCurrentTimestep();
+        result.realTime = facade->getRealTime();
+        result.parameters = facade->getSimulationParameters();
         facade->readSimulationData([&](ContentDesc const& data)
         {
-            result.timestep = facade->getCurrentTimestep();
-            result.realTime = facade->getRealTime();
-            result.parameters = facade->getSimulationParameters();
             result.data = ContentSnapshot::create(data);
         });
     }

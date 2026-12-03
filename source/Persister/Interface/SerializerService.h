@@ -28,6 +28,8 @@ class SerializerService
 public:
     bool serializeSimulationToFiles(std::filesystem::path const& filename, SimulationDesc const& data) const;
     bool serializeSimulationToFiles(std::filesystem::path const& filename, SimulationDesc const& metadata, ContentDesc const& content) const;
+    bool serializeSimulationToFiles(
+        std::filesystem::path const& filename, SimulationDesc const& metadata, ContentDesc const& content, StatisticsHistoryData const& statistics) const;
     bool deserializeSimulationFromFiles(SimulationDesc& data, std::filesystem::path const& filename) const;
     bool deserializeSimulationInfoFromFile(SimulationFileInfo& info, std::filesystem::path const& filename) const;  // Reads only the beginning of the file
     bool deleteSimulation(std::filesystem::path const& filename) const;
@@ -76,6 +78,8 @@ private:
 
     void serializeSimulation(SimulationDesc const& data, std::ostream& stream) const;
     void serializeSimulation(SimulationDesc const& metadata, ContentDesc const& content, std::ostream& stream) const;
+    void serializeSimulation(
+        SimulationDesc const& metadata, ContentDesc const& content, StatisticsHistoryData const& statistics, std::ostream& stream) const;
     void deserializeSimulation(SimulationDesc& data, std::istream& stream) const;
 
     void serializeSettings(SimulationParameters const& parameters, std::ostream& stream) const;

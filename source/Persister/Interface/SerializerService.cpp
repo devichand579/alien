@@ -47,6 +47,7 @@ namespace
     {
         SimulationDesc const& metadata;
         ContentDesc const& content;
+        StatisticsHistoryData const* statistics = nullptr;
     };
 
     auto constexpr Id_Genome_Id = SerializationKey(0, "id");
@@ -1881,6 +1882,12 @@ bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& 
 
 bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& filename, SimulationDesc const& metadata, ContentDesc const& content) const
 {
+    return serializeSimulationToFiles(filename, metadata, content, metadata._statistics);
+}
+
+bool SerializerService::serializeSimulationToFiles(
+    std::filesystem::path const& filename, SimulationDesc const& metadata, ContentDesc const& content, StatisticsHistoryData const& statistics) const
+{
     try {
         log(Priority::Important, "save simulation to " + StringHelper::toUtf8(filename));
 
@@ -1892,7 +1899,7 @@ bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& 
         if (!stream) {
             return false;
         }
-        serializeSimulation(metadata, content, stream);
+        serializeSimulation(metadata, content, statistics, stream);
         stream.close();
         return static_cast<bool>(stream);
     } catch (...) {
@@ -2782,11 +2789,11 @@ namespace cereal
     SPLIT_SERIALIZATION(SimulationParameters)
 
     template <class Archive>
-    void loadSave(SerializationTask task, Archive& ar, SimulationDesc& data, ContentDesc& content)
+    void loadSave(SerializationTask task, Archive& ar, SimulationDesc& data, ContentDesc& content, StatisticsHistoryData const* borrowedStatistics = nullptr)
     {
         StatisticsHistoryData statistics;
         if (task == SerializationTask::Save) {
-            statistics = selectStatisticsToSave(data._statistics, content);
+            statistics = selectStatisticsToSave(borrowedStatistics ? *borrowedStatistics : data._statistics, content);
         }
         {
             SimulationDesc defaultData;
@@ -2816,7 +2823,7 @@ namespace cereal
     template <class Archive>
     void save(Archive& ar, SimulationSaveView const& view)
     {
-        loadSave(SerializationTask::Save, ar, const_cast<SimulationDesc&>(view.metadata), const_cast<ContentDesc&>(view.content));
+        loadSave(SerializationTask::Save, ar, const_cast<SimulationDesc&>(view.metadata), const_cast<ContentDesc&>(view.content), view.statistics);
     }
 }
 
@@ -2831,10 +2838,16 @@ void SerializerService::serializeSimulation(SimulationDesc const& data, std::ost
 
 void SerializerService::serializeSimulation(SimulationDesc const& metadata, ContentDesc const& content, std::ostream& stream) const
 {
+    serializeSimulation(metadata, content, metadata._statistics, stream);
+}
+
+void SerializerService::serializeSimulation(
+    SimulationDesc const& metadata, ContentDesc const& content, StatisticsHistoryData const& statistics, std::ostream& stream) const
+{
     SerializationContext context;
     cereal::PortableBinaryOutputArchive archive(stream);
     archive(Const::ProgramVersion);
-    archive(SimulationSaveView{metadata, content});
+    archive(SimulationSaveView{metadata, content, &statistics});
     context.throwOnFailure();
 }
 
