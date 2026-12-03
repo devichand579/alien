@@ -335,7 +335,7 @@ namespace AlienMetal
         UInt constructorReady;
         UInt constructorEnergyNeeded;
         UInt constructorOffspringIndex;
-        UInt constructorPadding;
+        UInt constructorNumBranches;
 #else
         UInt constructorNodeCount = 1;
         UInt constructorNumConcatenations = 1;
@@ -354,7 +354,7 @@ namespace AlienMetal
         UInt constructorReady = 0;
         UInt constructorEnergyNeeded = 0;
         UInt constructorOffspringIndex = INVALID_INDEX;
-        UInt constructorPadding = 0;
+        UInt constructorNumBranches = 0;
 #endif
     };
 

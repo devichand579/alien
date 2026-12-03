@@ -85,6 +85,7 @@ inline float addGenomeGenes(
         donor.cell.constructorNodeCount = 1;
         donor.cell.constructorNumConcatenations = 1;
         donor.cell.constructorBranchLimit = 1;
+        donor.cell.constructorNumBranches = 1;
         donor.cell.constructorProvideEnergy = 0;
         donor.cell.constructorSeparation = 0;
         if (genomeRandom(random) < 0.5f)

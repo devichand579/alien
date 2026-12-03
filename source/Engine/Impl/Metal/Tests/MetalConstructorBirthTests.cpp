@@ -3,6 +3,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -4502,6 +4503,94 @@ TEST(MetalConstructorBirthTests, manyConstructorsGrowAllObjectPlanes)
     EXPECT_EQ(130 * SENSOR_TAG_LIMIT, physics.getSensorDetections().size());
     EXPECT_EQ(390, readback(input, physics)._objects.size());
     checkGraph(physics);
+}
+
+TEST(MetalConstructorBirthTests, sensorStorageGrowsAcrossBirthsInsideExistingObjectCapacity)
+{
+    for (bool enableSensors : {false, true})
+    {
+        SCOPED_TRACE(enableSensors);
+        auto input = scene(std::vector<NodeDesc>(8, NodeDesc().cellType(SensorGenomeDesc())));
+        for (UInt index = 0; index < 64; ++index)
+        {
+            input._objects.push_back(ObjectDesc().id(100 + index).pos({80 + float(index % 8) * 3, 80 + float(index / 8) * 3}).type(SolidDesc()));
+        }
+        auto config = settings();
+        config.enableSensors = enableSensors;
+        auto buffers = MetalSceneConverter::toBuffers(input);
+        MetalPhysics physics(config);
+        upload(physics, buffers);
+        ASSERT_TRUE(physics.getSensorDetections().empty());
+        for (UInt wave = 0; wave < 8; ++wave)
+        {
+            for (UInt step = 0; step < 64 && physics.getParticles().size() < 67 + wave; ++step)
+            {
+                physics.step();
+            }
+            ASSERT_EQ(67 + wave, physics.getParticles().size());
+            EXPECT_EQ((wave + 1) * SENSOR_TAG_LIMIT, physics.getSensorDetections().size());
+            auto output = readback(input, physics);
+            for (UInt sensor = 0; sensor <= wave; ++sensor)
+            {
+                auto const& object = output._objects.at(66 + sensor);
+                EXPECT_EQ(buffers.nextEntityId + sensor, object._id);
+                EXPECT_EQ(CellType_Sensor, object.getCellRef().getCellType());
+            }
+            checkGraph(physics);
+        }
+    }
+}
+
+TEST(MetalConstructorBirthTests, actorOutputStorageGrowsWithoutGrowingTheObjectPlanes)
+{
+    for (auto const& type : std::vector<CellTypeGenomeDesc>{AttackerGenomeDesc(), MuscleGenomeDesc(), InjectorGenomeDesc()})
+    {
+        SCOPED_TRACE(type.index());
+        auto node = NodeDesc().cellType(type);
+        node._neuralNetwork._biases.at(0) = 1;
+        auto input = scene(std::vector<NodeDesc>(24, node), ConstructorDesc().provideEnergy(ProvideEnergy_Free));
+        input._objects.at(0).getCellRef()._neuralNetwork._biases.at(0) = 1;
+        for (UInt index = 0; index < 128; ++index)
+        {
+            input._objects.push_back(ObjectDesc().id(100 + index).pos({80 + float(index % 16) * 2, 80 + float(index / 16) * 2}).type(SolidDesc()));
+        }
+        auto config = settings();
+        config.enableNeuralSignals = true;
+        config.enableCellStates = true;
+        config.enableAttackers = true;
+        config.enableMuscles = true;
+        config.enableInjectors = true;
+        config.attackerEnergyCost.fill(0.1f);
+        config.muscleEnergyCost.fill(0.1f);
+        config.injectorEnergyCost.fill(0.1f);
+        MetalPhysics physics(config);
+        upload(physics, MetalSceneConverter::toBuffers(input));
+        for (UInt step = 0; step < 256 && physics.getParticles().size() < 154; ++step)
+        {
+            physics.step();
+        }
+        ASSERT_EQ(154, physics.getParticles().size());
+        physics.step(16);
+        auto output = readback(input, physics);
+        std::set<uint64_t> ids;
+        for (auto const& object : output._objects)
+        {
+            EXPECT_TRUE(ids.insert(object._id).second);
+        }
+        for (auto const& energy : output._energies)
+        {
+            EXPECT_TRUE(ids.insert(energy._id).second);
+        }
+        for (UInt index = 130; index < 154; ++index)
+        {
+            EXPECT_EQ(type.index(), UInt(output._objects.at(index).getCellRef().getCellType()));
+        }
+        if (std::holds_alternative<AttackerGenomeDesc>(type))
+        {
+            EXPECT_FALSE(output._energies.empty());
+        }
+        checkGraph(physics);
+    }
 }
 
 TEST(MetalConstructorBirthTests, newBranchPreservesNonpivotMuscleReference)

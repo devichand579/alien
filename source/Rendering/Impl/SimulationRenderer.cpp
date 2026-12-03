@@ -206,19 +206,7 @@ void SimulationRenderer::updateGeometry(RenderView const& view, [[maybe_unused]]
                 std::rethrow_exception(result->exception);
             }
             auto const& buffers = result->buffers;
-            auto counts = buffers->getNumObjects();
-            _geometryBuffers->updateNumObjects(counts, buffers->getShadowGridLayout());
-            std::vector<uint8_t> data;
-            for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
-            {
-                auto size = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
-                if (size > 0)
-                {
-                    data.resize(size);
-                    buffers->download(type, data.data(), size);
-                    _geometryBuffers->upload(type, data.data(), size);
-                }
-            }
+            _geometryBuffers->copyFrom(*buffers);
         }
         if (asynchronous)
         {

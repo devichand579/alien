@@ -365,6 +365,7 @@ namespace AlienMetal
                     }
                     state.constructorNumConcatenations = UInt(constructor._numConcatenations);
                     state.constructorBranchLimit = constructor._separation ? INVALID_INDEX : UInt(std::uint8_t(constructor._numBranches));
+                    state.constructorNumBranches = UInt(std::uint8_t(constructor._numBranches));
                     state.constructorGeneIndex = std::uint16_t(constructor._geneIndex);
                     state.constructorCurrentOffspring = std::uint16_t(constructor._currentOffspring);
                     auto geneIndex = state.constructorGeneIndex;
@@ -715,39 +716,75 @@ namespace AlienMetal
                     auto const& state = cellStates[i];
                     auto const& creature = creatureStates[state.creatureIndex];
                     auto genome = sourceGenomes.find(creature.genomeId);
-                    if (genome == sourceGenomes.end() || state.geneIndex >= genome->second->_genes.size())
+                    if (genome == sourceGenomes.end())
                     {
                         throw std::invalid_argument("New Metal cells require a known genome and gene");
                     }
-                    auto const& gene = genome->second->_genes.at(state.geneIndex);
-                    if (state.nodeIndex >= gene._nodes.size())
+                    CellDesc cell;
+                    if (!signalCells.empty() && !sensorCells.empty() && !muscleCells.empty() && !neuralNetworks.empty())
                     {
-                        throw std::invalid_argument("New Metal cell node exceeds its genome gene");
+                        GenomeNodeTemplate live{};
+                        live.cell = state;
+                        live.signal = signalCells[i];
+                        live.sensor = sensorCells[i];
+                        live.muscle = muscleCells[i];
+                        auto type = defaultGenomeCellType(live.signal.type);
+                        applyGenomeCellMode(type, live, true);
+                        applyGenomeCellProperties(type, live, signalEntries);
+                        cell._cellType = genomeCellTypeToDescription(type);
+                        if ((state.flags & BIOLOGY_CONSTRUCTOR) != 0)
+                        {
+                            cell._constructor = ConstructorDesc()
+                                                    .autoTriggerInterval(
+                                                        state.constructorAutoTriggerInterval == 0
+                                                            ? std::nullopt
+                                                            : std::optional<int>(std::bit_cast<int>(state.constructorAutoTriggerInterval)))
+                                                    .constructionAngle(state.constructorAngle)
+                                                    .provideEnergy(ProvideEnergy(state.constructorProvideEnergy))
+                                                    .separation(state.constructorSeparation != 0)
+                                                    .numBranches(int(state.constructorNumBranches))
+                                                    .numConcatenations(std::bit_cast<int>(state.constructorNumConcatenations))
+                                                    .geneIndex(int(state.constructorGeneIndex));
+                        }
                     }
-                    auto const& node = gene._nodes.at(state.nodeIndex);
-                    auto const& typeNode = gene._homogeneousCellType ? gene._nodes.at(0) : node;
-                    auto const& network = node._neuralNetwork;
-                    auto cell = CellDesc()
-                                    .creatureId(creature.id)
-                                    .constructionId(int(property.constructionId))
-                                    .cellType(genomeCellTypeToDescription(typeNode._cellType))
-                                    .neuralNetwork(NeuralNetDesc()
-                                                       .weights(network._weights)
-                                                       .biases(network._biases)
-                                                       .activationFunctions(network._activationFunctions)
-                                                       .connectionWeights(network._connectionWeights));
-                    if (node._constructor)
+                    else
                     {
-                        auto const& constructor = *node._constructor;
-                        cell._constructor = ConstructorDesc()
-                                                .autoTriggerInterval(constructor._autoTriggerInterval)
-                                                .constructionAngle(constructor._constructionAngle)
-                                                .provideEnergy(ProvideEnergy(state.constructorProvideEnergy))
-                                                .separation(constructor._separation)
-                                                .numBranches(int(std::uint8_t(constructor._numBranches)))
-                                                .numConcatenations(constructor._numConcatenations)
-                                                .geneIndex(int(std::uint16_t(constructor._geneIndex)));
+                        if (state.geneIndex >= genome->second->_genes.size())
+                        {
+                            throw std::invalid_argument("New Metal cells require a known genome gene");
+                        }
+                        auto const& gene = genome->second->_genes.at(state.geneIndex);
+                        if (state.nodeIndex >= gene._nodes.size())
+                        {
+                            throw std::invalid_argument("New Metal cell node exceeds its genome gene");
+                        }
+                        auto const& node = gene._nodes.at(state.nodeIndex);
+                        auto const& typeNode = gene._homogeneousCellType ? gene._nodes.at(0) : node;
+                        auto const& network = node._neuralNetwork;
+                        cell = CellDesc()
+                                        .creatureId(creature.id)
+                                        .constructionId(int(property.constructionId))
+                                        .cellType(genomeCellTypeToDescription(typeNode._cellType))
+                                        .neuralNetwork(NeuralNetDesc()
+                                                           .weights(network._weights)
+                                                           .biases(network._biases)
+                                                           .activationFunctions(network._activationFunctions)
+                                                           .connectionWeights(network._connectionWeights));
+                        if (node._constructor)
+                        {
+                            auto const& constructor = *node._constructor;
+                            cell._constructor = ConstructorDesc()
+                                                    .autoTriggerInterval(constructor._autoTriggerInterval)
+                                                    .constructionAngle(constructor._constructionAngle)
+                                                    .provideEnergy(ProvideEnergy(state.constructorProvideEnergy))
+                                                    .separation(constructor._separation)
+                                                    .numBranches(int(std::uint8_t(constructor._numBranches)))
+                                                    .numConcatenations(constructor._numConcatenations)
+                                                    .geneIndex(int(std::uint16_t(constructor._geneIndex)));
+                        }
                     }
+                    cell._creatureId = creature.id;
+                    cell._constructionId = int(property.constructionId);
                     type = cell;
                 }
                 else if (property.type != FREE_CELL_PARTICLE)

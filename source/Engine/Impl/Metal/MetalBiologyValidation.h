@@ -23,7 +23,7 @@ namespace AlienMetal
             && std::isfinite(cell.constructorReservedEnergy) && cell.constructorReservedEnergy >= 0
             && std::isfinite(cell.constructorAngle) && cell.constructorProvideEnergy <= 2 && cell.constructorSeparation <= 1
             && cell.constructorReady <= 1 && cell.constructorEnergyNeeded <= 1
-            && cell.constructorPadding == 0
+            && cell.constructorNumBranches <= 255
             && (cell.constructorOffspringIndex == INVALID_INDEX || (cell.flags & BIOLOGY_CONSTRUCTOR) != 0)
             && (cell.flags & ~(BIOLOGY_HEAD_CELL | BIOLOGY_CONSTRUCTOR | BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE)) == 0
             && ((cell.flags & BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE) == 0 || (cell.flags & BIOLOGY_CONSTRUCTOR) != 0);

@@ -13,5 +13,6 @@ namespace AlienMetal
     {
     public:
         static StatisticsEntry collect(ContentDesc const& scene, std::span<LineageEventTotals const> events);
+        static StatisticsEntry collect(SceneView const& scene, std::span<LineageEventTotals const> events);
     };
 }

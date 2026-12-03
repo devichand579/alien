@@ -289,6 +289,7 @@ namespace AlienMetal
                     result.cell.constructorSeparation = constructor._separation ? 1u : 0u;
                     result.cell.constructorNumConcatenations = UInt(constructor._numConcatenations);
                     result.cell.constructorBranchLimit = constructor._separation ? UInt(INVALID_INDEX) : UInt(std::uint8_t(constructor._numBranches));
+                    result.cell.constructorNumBranches = UInt(std::uint8_t(constructor._numBranches));
                     result.cell.constructorGeneIndex = std::uint16_t(constructor._geneIndex);
                     if (result.cell.constructorGeneIndex < genome._genes.size())
                     {

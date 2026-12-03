@@ -856,6 +856,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> indexCompactedSensorsPipeline;
         id<MTLComputePipelineState> invalidateCompactedTagsPipeline;
         UInt muscleCount = 0;
+        UInt muscleOutputCapacity = 0;
         id<MTLBuffer> muscleResults;
         id<MTLBuffer> muscleRandomStates;
         id<MTLBuffer> muscleCostFlags;
@@ -869,6 +870,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> processMusclesPipeline;
         id<MTLComputePipelineState> commitMuscleRadiationPipeline;
         UInt injectorCount = 0;
+        UInt injectorOutputCapacity = 0;
         UInt creatureCapacity = 0;
         id<MTLBuffer> geneNodeCounts;
         id<MTLBuffer> injectorResults;
@@ -890,6 +892,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> commitInjectionsPipeline;
         id<MTLComputePipelineState> applyInjectedConstructorsPipeline;
         UInt attackerCount = 0;
+        UInt attackerOutputCapacity = 0;
         id<MTLBuffer> attackerEvents;
         id<MTLBuffer> attackerResults;
         id<MTLBuffer> attackerRandomStates;
@@ -906,6 +909,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> applyAttackerEventsPipeline;
         id<MTLComputePipelineState> commitAttackerRadiationPipeline;
         UInt sensorCount = 0;
+        UInt sensorCapacity = 0;
         UInt sensorGridResetCount = 0;
         id<MTLBuffer> sensorCells;
         id<MTLBuffer> muscleCells;
@@ -2062,21 +2066,21 @@ namespace AlienMetal
                     static_cast<RandomState*>(newSensorRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0xd1b54a32d192ed03ull, id);
                 }
             }
-            auto sensorCapacity = enableSameCreatureConstruction ? source.size() : newSensorIndices.size();
-            auto newSensorIndexBuffer = makeBuffer(sensorCapacity * sizeof(UInt));
+            auto newSensorCapacity = newSensorIndices.size();
+            auto newSensorIndexBuffer = makeBuffer(newSensorCapacity * sizeof(UInt));
             if (!newSensorIndices.empty())
             {
                 std::memcpy(newSensorIndexBuffer.contents, newSensorIndices.data(), newSensorIndices.size() * sizeof(UInt));
             }
-            if (sensorCapacity > (INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT)
+            if (newSensorCapacity > (INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT)
             {
                 throw std::length_error("Metal sensor tag indexing exceeds the index limit");
             }
-            auto newSensorDetections = makeBuffer(sensorCapacity * SENSOR_TAG_LIMIT * sizeof(SensorDetectionData));
+            auto newSensorDetections = makeBuffer(newSensorCapacity * SENSOR_TAG_LIMIT * sizeof(SensorDetectionData));
             auto newSensorDetectionCounts = makeBuffer(newCreatureData.size() * sizeof(UInt));
             auto newSensorDetectionRanges = makeBuffer(newCreatureData.size() * sizeof(IndexRange));
             auto newSensorDetectionCursors = makeBuffer(newCreatureData.size() * sizeof(UInt));
-            auto newSensorDetectionIndices = makeBuffer(sensorCapacity * SENSOR_TAG_LIMIT * sizeof(UInt));
+            auto newSensorDetectionIndices = makeBuffer(newSensorCapacity * SENSOR_TAG_LIMIT * sizeof(UInt));
             auto newSensorDetectionScanLevels = makeScanLevels(UInt(newCreatureData.size()));
             std::memset(newSensorDetectionRanges.contents, 0, newSensorDetectionRanges.length);
             std::fill_n(
@@ -2107,9 +2111,10 @@ namespace AlienMetal
             }
             auto newAttackerFlags = makeBuffer(attackerSize * sizeof(UInt));
             auto newAttackerProposals = makeBuffer(attackerSize * sizeof(EnergyParticle));
-            auto newAttackerParticles = makeBuffer(attackerSize * sizeof(EnergyParticle));
-            auto newAttackerMetadata = makeBuffer(attackerSize * sizeof(EnergyMetadata));
-            auto newAttackerRandomOutput = makeBuffer(attackerSize * sizeof(RandomState));
+            auto attackerOutputSize = prepareAttackers ? newAttackerCount : UInt(0);
+            auto newAttackerParticles = makeBuffer(attackerOutputSize * sizeof(EnergyParticle));
+            auto newAttackerMetadata = makeBuffer(attackerOutputSize * sizeof(EnergyMetadata));
+            auto newAttackerRandomOutput = makeBuffer(attackerOutputSize * sizeof(RandomState));
             auto newAttackerBudgetIndices = makeBuffer(enableBackflow ? attackerSize * sizeof(UInt) : 0);
             auto muscleSize = enableMuscles && (newMuscleCount != 0 || enableSameCreatureConstruction) ? source.size() : 0;
             auto newMuscleResults = makeBuffer(source.size() * sizeof(MuscleResult));
@@ -2122,9 +2127,10 @@ namespace AlienMetal
             }
             auto newMuscleFlags = makeBuffer(muscleSize * sizeof(UInt));
             auto newMuscleProposals = makeBuffer(muscleSize * sizeof(EnergyParticle));
-            auto newMuscleParticles = makeBuffer(muscleSize * sizeof(EnergyParticle));
-            auto newMuscleMetadata = makeBuffer(muscleSize * sizeof(EnergyMetadata));
-            auto newMuscleRandomOutput = makeBuffer(muscleSize * sizeof(RandomState));
+            auto muscleOutputSize = enableMuscles ? newMuscleCount : UInt(0);
+            auto newMuscleParticles = makeBuffer(muscleOutputSize * sizeof(EnergyParticle));
+            auto newMuscleMetadata = makeBuffer(muscleOutputSize * sizeof(EnergyMetadata));
+            auto newMuscleRandomOutput = makeBuffer(muscleOutputSize * sizeof(RandomState));
             auto newMuscleBudgetIndices = makeBuffer(enableBackflow ? muscleSize * sizeof(UInt) : 0);
             auto injectorSize = prepareInjectors ? source.size() : 0;
             auto newInjectorResults = makeBuffer(source.size() * sizeof(InjectorResult));
@@ -2133,9 +2139,10 @@ namespace AlienMetal
             auto newInjectorBirthFlags = makeBuffer(injectorSize * sizeof(UInt));
             auto newInjectorCostFlags = makeBuffer(injectorSize * sizeof(UInt));
             auto newInjectorCostProposals = makeBuffer(injectorSize * sizeof(EnergyParticle));
-            auto newInjectorCostParticles = makeBuffer(injectorSize * sizeof(EnergyParticle));
-            auto newInjectorCostMetadata = makeBuffer(injectorSize * sizeof(EnergyMetadata));
-            auto newInjectorCostRandomOutput = makeBuffer(injectorSize * sizeof(RandomState));
+            auto injectorOutputSize = prepareInjectors ? newInjectorCount : UInt(0);
+            auto newInjectorCostParticles = makeBuffer(injectorOutputSize * sizeof(EnergyParticle));
+            auto newInjectorCostMetadata = makeBuffer(injectorOutputSize * sizeof(EnergyMetadata));
+            auto newInjectorCostRandomOutput = makeBuffer(injectorOutputSize * sizeof(RandomState));
             auto newInjectorCostBudgetIndices = makeBuffer(injectorSize * sizeof(UInt));
             auto newInjectorRandomStates = makeBuffer(injectorSize * sizeof(RandomState));
             std::memset(newInjectorResults.contents, 0, newInjectorResults.length);
@@ -2340,7 +2347,9 @@ namespace AlienMetal
             sensorGridCount = newSensorGridCount;
             sensorGridResetCount = UInt(std::max({densityCount, tileWordCount, blockCount}));
             sensorCount = UInt(newSensorIndices.size());
+            sensorCapacity = UInt(newSensorCapacity);
             muscleCount = newMuscleCount;
+            muscleOutputCapacity = muscleOutputSize;
             muscleResults = newMuscleResults;
             muscleRandomStates = newMuscleRandom;
             muscleCostFlags = newMuscleFlags;
@@ -2350,6 +2359,7 @@ namespace AlienMetal
             muscleCostRandomOutput = newMuscleRandomOutput;
             muscleCostBudgetIndices = newMuscleBudgetIndices;
             attackerCount = newAttackerCount;
+            attackerOutputCapacity = attackerOutputSize;
             attackerEvents = newAttackerEvents;
             attackerResults = newAttackerResults;
             attackerRandomStates = newAttackerRandom;
@@ -2363,6 +2373,7 @@ namespace AlienMetal
             communicationReceivers = newReceivers;
             communicationRange = newCommunicationRange;
             injectorCount = newInjectorCount;
+            injectorOutputCapacity = injectorOutputSize;
             geneNodeCounts = newGeneNodeCounts;
             constructorGenes = newConstructorGenes;
             constructorNodes = newConstructorNodes;
@@ -2759,9 +2770,6 @@ namespace AlienMetal
                 grow(attackerRandomStates, count * sizeof(RandomState));
                 grow(attackerCostFlags, count * sizeof(UInt));
                 grow(attackerCostProposals, count * sizeof(EnergyParticle));
-                grow(attackerCostParticles, count * sizeof(EnergyParticle));
-                grow(attackerCostMetadata, count * sizeof(EnergyMetadata));
-                grow(attackerCostRandomOutput, count * sizeof(RandomState));
                 if (enableBackflow)
                 {
                     grow(attackerCostBudgetIndices, count * sizeof(UInt));
@@ -2773,9 +2781,6 @@ namespace AlienMetal
                 grow(muscleRandomStates, count * sizeof(RandomState));
                 grow(muscleCostFlags, count * sizeof(UInt));
                 grow(muscleCostProposals, count * sizeof(EnergyParticle));
-                grow(muscleCostParticles, count * sizeof(EnergyParticle));
-                grow(muscleCostMetadata, count * sizeof(EnergyMetadata));
-                grow(muscleCostRandomOutput, count * sizeof(RandomState));
                 if (enableBackflow)
                 {
                     grow(muscleCostBudgetIndices, count * sizeof(UInt));
@@ -2789,21 +2794,8 @@ namespace AlienMetal
                 grow(injectorBirthFlags, count * sizeof(UInt));
                 grow(injectorCostFlags, count * sizeof(UInt));
                 grow(injectorCostProposals, count * sizeof(EnergyParticle));
-                grow(injectorCostParticles, count * sizeof(EnergyParticle));
-                grow(injectorCostMetadata, count * sizeof(EnergyMetadata));
-                grow(injectorCostRandomOutput, count * sizeof(RandomState));
                 grow(injectorCostBudgetIndices, count * sizeof(UInt));
                 grow(injectorRandomStates, count * sizeof(RandomState));
-            }
-            if (enableSameCreatureConstruction)
-            {
-                if (capacity > (INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT)
-                {
-                    throw std::length_error("Metal constructor sensor indexing exceeds the index limit");
-                }
-                grow(sensorIndices, count * sizeof(UInt));
-                grow(sensorDetections, count * SENSOR_TAG_LIMIT * sizeof(SensorDetectionData));
-                grow(sensorDetectionIndices, count * SENSOR_TAG_LIMIT * sizeof(UInt));
             }
             grow(sensorCells, count * sizeof(SensorCellData));
             grow(muscleCells, count * sizeof(MuscleCellData));
@@ -2972,6 +2964,94 @@ namespace AlienMetal
                 }
             }
             objectCapacity = capacity;
+        }
+
+        struct CompactPlane
+        {
+            id<MTLBuffer> __strong* buffer;
+            std::size_t stride;
+        };
+
+        void reserveCompactCapacity(std::uint64_t required, UInt& currentCapacity, std::uint64_t limit, std::initializer_list<CompactPlane> planes)
+        {
+            if (required <= currentCapacity)
+            {
+                return;
+            }
+            if (required > limit)
+            {
+                throw std::length_error("Metal compact function storage exceeds the index limit");
+            }
+            auto available = limit;
+            for (auto const& plane : planes)
+            {
+                available = std::min(available, std::uint64_t((*plane.buffer).length / plane.stride));
+            }
+            if (required <= available)
+            {
+                currentCapacity = UInt(available);
+                return;
+            }
+            constexpr std::uint64_t MAX_GROWTH_SPARE = 65536;
+            auto spare = std::max(std::uint64_t(1), std::min(std::uint64_t(currentCapacity) / 4, MAX_GROWTH_SPARE));
+            auto capacity = UInt(std::min(limit, std::max(required, std::uint64_t(currentCapacity) + spare)));
+            struct Replacement
+            {
+                id<MTLBuffer> __strong* target;
+                id<MTLBuffer> buffer;
+            };
+            std::vector<Replacement> replacements;
+            auto commands = makeCommandBuffer();
+            auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create a Metal compact function growth encoder");
+            }
+            for (auto const& plane : planes)
+            {
+                auto source = *plane.buffer;
+                auto replacement = makeBuffer(std::size_t(capacity) * plane.stride);
+                [blit fillBuffer:replacement range:NSMakeRange(0, replacement.length) value:0];
+                if (currentCapacity != 0)
+                {
+                    [blit copyFromBuffer:source sourceOffset:0 toBuffer:replacement destinationOffset:0
+                                   size:std::size_t(currentCapacity) * plane.stride];
+                }
+                replacements.push_back({plane.buffer, replacement});
+            }
+            [blit endEncoding];
+            complete(commands);
+            for (auto const& replacement : replacements)
+            {
+                *replacement.target = replacement.buffer;
+            }
+            currentCapacity = capacity;
+        }
+
+        void reserveFunctionCapacity(UInt additional)
+        {
+            reserveCompactCapacity(std::uint64_t(sensorCount) + additional, sensorCapacity,
+                std::min(std::uint64_t(objectCapacity), std::uint64_t((INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT)),
+                {{&sensorIndices, sizeof(UInt)}, {&sensorDetections, SENSOR_TAG_LIMIT * sizeof(SensorDetectionData)},
+                 {&sensorDetectionIndices, SENSOR_TAG_LIMIT * sizeof(UInt)}});
+            if (enableAttackers)
+            {
+                reserveCompactCapacity(std::uint64_t(attackerCount) + additional, attackerOutputCapacity, objectCapacity,
+                    {{&attackerCostParticles, sizeof(EnergyParticle)}, {&attackerCostMetadata, sizeof(EnergyMetadata)},
+                     {&attackerCostRandomOutput, sizeof(RandomState)}});
+            }
+            if (enableMuscles)
+            {
+                reserveCompactCapacity(std::uint64_t(muscleCount) + additional, muscleOutputCapacity, objectCapacity,
+                    {{&muscleCostParticles, sizeof(EnergyParticle)}, {&muscleCostMetadata, sizeof(EnergyMetadata)},
+                     {&muscleCostRandomOutput, sizeof(RandomState)}});
+            }
+            if (enableInjectors)
+            {
+                reserveCompactCapacity(std::uint64_t(injectorCount) + additional, injectorOutputCapacity, objectCapacity,
+                    {{&injectorCostParticles, sizeof(EnergyParticle)}, {&injectorCostMetadata, sizeof(EnergyMetadata)},
+                     {&injectorCostRandomOutput, sizeof(RandomState)}});
+            }
         }
 
         id<MTLCommandBuffer> makeCommandBuffer()
@@ -4717,6 +4797,7 @@ namespace AlienMetal
                 return;
             }
             reserveObjectCapacity(ready);
+            reserveFunctionCapacity(ready);
             auto requiredEntries = std::uint64_t(signalEntryCount) + std::uint64_t(memoryCount) * MEMORY_ENTRY_LIMIT;
             if (requiredEntries >= INVALID_INDEX)
             {

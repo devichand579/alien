@@ -1,5 +1,6 @@
 #include "MetalStatisticsCollector.h"
 
+#include <bit>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -37,9 +38,8 @@ namespace AlienMetal
             return energy;
         }
 
-        float meanMutationRate(MutationRatesDesc const& descriptor)
+        float meanMutationRate(MutationRatesData const& rates)
         {
-            auto rates = toMutationRatesData(descriptor);
             float sum = 0;
             int count = 0;
             auto add = [&](float value)
@@ -128,7 +128,7 @@ namespace AlienMetal
             {
                 auto const& genome = *genomes.at(creature._genomeId);
                 ++lineage.numGenomes;
-                lineage.sumMutationRates += meanMutationRate(genome._mutationRates);
+                lineage.sumMutationRates += meanMutationRate(toMutationRatesData(genome._mutationRates));
                 for (auto const& gene : genome._genes)
                 {
                     lineage.sumGenomeNodes += gene._nodes.size();
@@ -143,6 +143,125 @@ namespace AlienMetal
         for (auto const& energy : scene._energies)
         {
             objects.totalInternalEnergy += energy._energy;
+        }
+        for (auto const& event : events)
+        {
+            if (auto it = lineages.find(event.lineageId); it != lineages.end())
+            {
+                auto& lineage = it->second;
+                lineage.numCreatedCreatures += event.numCreatedCreatures;
+                lineage.totalMutations += event.totalMutations;
+                lineage.totalAttackedEnergy += event.totalAttackedEnergy;
+                lineage.totalMuscleActivity += event.totalMuscleActivity;
+            }
+        }
+        for (auto const& [id, lineage] : lineages)
+        {
+            result.lineageEntries.push_back(lineage);
+        }
+        return result;
+    }
+
+    StatisticsEntry MetalStatisticsCollector::collect(SceneView const& scene, std::span<LineageEventTotals const> events)
+    {
+        auto count = scene.objectEnergies.size();
+        if (scene.properties.size() != count || scene.cellStates.size() != count || scene.signalCells.size() != count)
+        {
+            throw std::invalid_argument("Metal statistics require matching live object planes");
+        }
+        StatisticsEntry result;
+        auto& objects = result.objectStatistics;
+        std::unordered_map<UInt64, GenomeStateData const*> genomes;
+        for (auto const& genome : scene.genomeStates)
+        {
+            genomes.emplace(genome.id, &genome);
+        }
+        std::vector<bool> countedCreatures(scene.creatureStates.size());
+        std::unordered_set<UInt64> countedGenomes;
+        std::map<UInt, LineageStatisticsEntry> lineages;
+        std::unordered_map<UInt, int> maxGenerations;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            auto const& property = scene.properties[i];
+            auto const& objectEnergy = scene.objectEnergies[i];
+            auto energy = objectEnergy.energy;
+            switch (property.type)
+            {
+            case SOLID_PARTICLE:
+                ++objects.numSolidObjects;
+                break;
+            case FLUID_PARTICLE:
+                ++objects.numFluidObjects;
+                break;
+            case FREE_CELL_PARTICLE:
+                ++objects.numFreeCellObjects;
+                break;
+            case CELL_PARTICLE:
+                ++objects.numCellObjects;
+                energy = objectEnergy.usableEnergy + energy;
+                if ((scene.cellStates[i].flags & BIOLOGY_CONSTRUCTOR) != 0)
+                {
+                    energy += scene.cellStates[i].constructorReservedEnergy;
+                }
+                if (scene.signalCells[i].type == SIGNAL_DEPOT_CELL)
+                {
+                    energy += scene.signalCells[i].depotStored;
+                }
+                break;
+            default:
+                throw std::invalid_argument("Invalid Metal object type during statistics collection");
+            }
+            objects.totalInternalEnergy += energy;
+            if (property.type != CELL_PARTICLE)
+            {
+                continue;
+            }
+            auto creatureIndex = scene.cellStates[i].creatureIndex;
+            if (creatureIndex >= scene.creatureStates.size())
+            {
+                throw std::invalid_argument("Metal statistics require a live creature for each cell");
+            }
+            auto const& creature = scene.creatureStates[creatureIndex];
+            auto generation = std::bit_cast<int>(creature.generation);
+            auto& lineage = lineages[creature.lineageId];
+            lineage.lineageId = creature.lineageId;
+            lineage.sumCreatureEnergy += energy;
+            if (!countedCreatures.at(creatureIndex))
+            {
+                countedCreatures.at(creatureIndex) = true;
+                ++lineage.numCreatures;
+                lineage.sumCreatureCells += std::bit_cast<int>(creature.numCells);
+                lineage.sumCreatureGenerations += generation;
+            }
+            if (lineage.representativeCellId == 0 || generation > maxGenerations[creature.lineageId])
+            {
+                maxGenerations[creature.lineageId] = generation;
+                lineage.representativeCellId = objectEnergy.id;
+            }
+            if (countedGenomes.insert(creature.genomeId).second)
+            {
+                auto const& genome = *genomes.at(creature.genomeId);
+                if (std::uint64_t(genome.nodeStart) + genome.nodeCount > scene.genomeNodes.size())
+                {
+                    throw std::invalid_argument("Metal statistics genome nodes exceed live storage");
+                }
+                ++lineage.numGenomes;
+                lineage.sumMutationRates += meanMutationRate(genome.rates);
+                lineage.sumGenomeNodes += genome.nodeCount;
+                for (auto const& node : scene.genomeNodes.subspan(genome.nodeStart, genome.nodeCount))
+                {
+                    if (node.color >= COLOR_COUNT)
+                    {
+                        throw std::invalid_argument("Invalid Metal genome color during statistics collection");
+                    }
+                    lineage.colorBitset |= 1u << node.color;
+                }
+            }
+        }
+        objects.numEnergyParticles = static_cast<uint32_t>(scene.energies.size());
+        for (auto const& energy : scene.energies)
+        {
+            objects.totalInternalEnergy += energy.energy;
         }
         for (auto const& event : events)
         {

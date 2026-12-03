@@ -60,6 +60,26 @@ void _VulkanGeometryBuffers::download(GeometryBufferType type, void* data, uint6
     context.destroyBuffer(readbackBuffer);
 }
 
+void _VulkanGeometryBuffers::copyFrom(_GeometryBuffers const& source)
+{
+    if (&source == this) {
+        return;
+    }
+    auto counts = source.getNumObjects();
+    updateNumObjects(counts, source.getShadowGridLayout());
+    for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type) {
+        auto size = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
+        if (size != 0) {
+            auto const& staging = _stagingBuffers.at(type);
+            if (staging.mapped == nullptr || size > staging.size) {
+                throw AlienException("Geometry snapshot upload requires sufficient mapped staging memory.");
+            }
+            source.download(type, staging.mapped, size);
+        }
+        _pendingUploadSizes.at(type) = size;
+    }
+}
+
 void _VulkanGeometryBuffers::prepareForRendering(VkCommandBuffer commandBuffer)
 {
     auto copied = false;

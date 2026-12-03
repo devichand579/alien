@@ -5637,3 +5637,6 @@ focused checks are `cloud-scene-final-tests.{log,xml}` and builds are recorded i
 
 The full migration remains incomplete until all gates are verified. The prototype
 must not silently substitute spring-only physics for the production simulation.
+
+Current scale, readback, buffer, and recording optimization status is tracked in
+[macOS scale and memory optimization](macos-optimization.md).

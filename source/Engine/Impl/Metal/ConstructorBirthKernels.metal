@@ -696,6 +696,7 @@ inline float mutateGenomeConstructors(thread const GenomeStateData& genome, devi
                 cell.constructorProvideEnergy = constructor.provideEnergy;
                 cell.constructorSeparation = constructor.separation;
                 cell.constructorBranchLimit = constructor.separation != 0 ? INVALID_INDEX : constructor.numBranches;
+                cell.constructorNumBranches = constructor.numBranches;
                 if (constructor.geneIndex < genome.geneCount)
                 {
                     cell.flags |= BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE;

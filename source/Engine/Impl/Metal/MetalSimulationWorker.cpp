@@ -380,6 +380,7 @@ namespace AlienMetal
             auto totals = eventTotals();
             _physics = std::move(physics);
             _description = std::move(description);
+            _sceneDirty = false;
             _eventOffsets = std::move(totals);
             _settingsForSimulation = settings;
             _selection.clear();
@@ -390,15 +391,31 @@ namespace AlienMetal
 
         void refreshScene()
         {
-            auto start = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            _description = readScene(*_physics, std::move(_description));
-            auto converted = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            updateHostServices();
-            if (_profileSteps)
+            if (!_sceneDirty)
             {
-                std::clog << "metal_scene_profile conversion_ms=" << std::chrono::duration<double, std::milli>(converted - start).count()
-                          << " host_services_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converted).count()
-                          << " object_capacity=" << _description._objects.capacity() << '\n';
+                return;
+            }
+            auto start = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            try
+            {
+                _description = readScene(*_physics, std::move(_description));
+                _sceneDirty = false;
+                auto converted = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                updateHostServices();
+                if (_profileSteps)
+                {
+                    std::clog << "metal_scene_profile conversion_ms=" << std::chrono::duration<double, std::milli>(converted - start).count()
+                              << " host_services_ms=" << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converted).count()
+                              << " object_capacity=" << _description._objects.capacity() << '\n';
+                }
+            }
+            catch (...)
+            {
+                _exception = std::current_exception();
+                _running = false;
+                resetTpsMeasurement();
+                publishReadState();
+                throw;
             }
         }
 
@@ -408,7 +425,7 @@ namespace AlienMetal
             _geometryExtractor.updateScene(_description);
             _selection.retainLiveEntities(_description);
             refreshSelection();
-            _statistics = MetalStatisticsCollector::collect(_description, eventTotals());
+            _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
         }
 
         UInt step(UInt maxSteps = 1, bool allowPause = false)
@@ -425,10 +442,16 @@ namespace AlienMetal
             do
             {
                 _physics->step();
+                _sceneDirty = true;
+                _geometryDirty = true;
                 ++steps;
             } while (steps < limit && (!allowPause || !_pauseRequested.load()) && std::chrono::steady_clock::now() - start < HOST_REFRESH_BUDGET);
             auto physicsComplete = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            refreshScene();
+            _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
+            if (_selectionShallowData.numClusterCells != 0 || _selectionShallowData.numEnergyParticles != 0)
+            {
+                refreshScene();
+            }
             if (_physics->getTimestep() % 10 == 0)
             {
                 _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
@@ -457,6 +480,7 @@ namespace AlienMetal
         bool _previewForced = false;
         SettingsForSimulation _settingsForSimulation{};
         ContentDesc _description;
+        bool _sceneDirty = false;
         SimulationGeometryExtractor _geometryExtractor;
         SimulationSelection _selection;
         SelectionShallowData _selectionShallowData;
@@ -496,6 +520,7 @@ namespace AlienMetal
         _settingsForSimulation = _settings;
         _physics = std::move(physics);
         _description = {};
+        _sceneDirty = false;
         _geometryExtractor.reset();
         _geometryDirty = true;
         _renderedBuffers.reset();
@@ -558,6 +583,7 @@ namespace AlienMetal
             && previous.shadowGrid.nodeDistance == request.shadowGrid.nodeDistance && previous.shadowGrid.size == request.shadowGrid.size;
         if (_geometryDirty || _renderedBuffers.lock() != geometryBuffers || !sameRequest)
         {
+            refreshScene();
             auto view = _physics->getSceneView();
             if (view.objectEnergies.size() != view.neuralStates.size() || view.objectEnergies.size() != view.properties.size())
             {
@@ -670,6 +696,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         auto selection = MetalSceneConverter::selectLiveMetadata(_description);
         ContentDesc live;
         live._creatures.reserve(selection.creatures.size());
@@ -714,6 +741,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         auto result = _description;
         auto outside = [&](RealVector2D const& pos)
         {
@@ -761,6 +789,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         return _selection.getSelectedData(_description, includeClusters);
     }
 
@@ -768,6 +797,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         return SimulationSelection::getInspectedData(_description, objectsIds);
     }
 
@@ -1007,6 +1037,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         _selection.switchSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
         _geometryDirty = true;
         refreshSelection();
@@ -1017,6 +1048,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         _selection.swapSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
         _geometryDirty = true;
         refreshSelection();
@@ -1032,6 +1064,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         _selection.setSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, startPos, endPos);
         _geometryDirty = true;
         refreshSelection();
@@ -1052,6 +1085,7 @@ namespace AlienMetal
     {
         std::lock_guard lock(_mutex);
         requireSimulation();
+        refreshScene();
         _selection.update(_description);
         _geometryDirty = true;
         refreshSelection();
