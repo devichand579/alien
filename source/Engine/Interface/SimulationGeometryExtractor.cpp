@@ -101,6 +101,20 @@ namespace
         std::vector<DetonationEventVertexData> detonations;
         std::vector<ShadowGridNodeData> shadows;
 
+        void clear()
+        {
+            objects.clear();
+            fluids.clear();
+            locations.clear();
+            selections.clear();
+            lines.clear();
+            triangles.clear();
+            arrows.clear();
+            attacks.clear();
+            detonations.clear();
+            shadows.clear();
+        }
+
         void upload(GeometryBuffers const& buffers, ShadowGridLayout const& shadowLayout) const
         {
             buffers->updateNumObjects(
@@ -135,6 +149,39 @@ namespace
         }
     };
 
+    struct RenderObject
+    {
+        ObjectDesc const* description;
+        RealVector2D position;
+        GeometryObjectState state;
+        std::span<size_t const> connections;
+        std::optional<unsigned int> vertex;
+    };
+
+    struct GeometryWorkspace
+    {
+        std::vector<RenderObject> objects;
+        std::vector<size_t> connectionIndices;
+        boost::unordered_flat_map<uint64_t, size_t> indices;
+        boost::unordered_flat_map<uint64_t, CreatureDesc const*> creatures;
+        GeometryData data;
+        std::vector<RealVector2D> positions;
+        std::vector<RealVector2D> nextPositions;
+        std::vector<FluidParticleVertexData> orderedFluids;
+
+        void clear()
+        {
+            objects.clear();
+            connectionIndices.clear();
+            indices.clear();
+            creatures.clear();
+            data.clear();
+            positions.clear();
+            nextPositions.clear();
+            orderedFluids.clear();
+        }
+    };
+
     class Extraction
     {
     public:
@@ -143,18 +190,28 @@ namespace
             SettingsForSimulation const& settings,
             uint64_t timestep,
             GeometryRequest const& request,
-            std::unordered_map<uint64_t, GeometryObjectState> const& states)
+            std::unordered_map<uint64_t, GeometryObjectState> const& states,
+            GeometryWorkspace& workspace)
             : scene(scene)
             , parameters(settings.simulationParameters)
             , worldSize{float(settings.worldSizeX), float(settings.worldSizeY)}
             , timestep(timestep)
             , request(request)
+            , objects(workspace.objects)
+            , connectionIndices(workspace.connectionIndices)
+            , indices(workspace.indices)
+            , creatures(workspace.creatures)
+            , data(workspace.data)
+            , positions(workspace.positions)
+            , nextPositions(workspace.nextPositions)
+            , orderedFluids(workspace.orderedFluids)
         {
             if (worldSize.x <= 0 || worldSize.y <= 0 || request.visibleWorldRect.topLeft.x > request.visibleWorldRect.bottomRight.x
                 || request.visibleWorldRect.topLeft.y > request.visibleWorldRect.bottomRight.y)
             {
                 throw std::invalid_argument("Invalid world or visible rectangle for geometry extraction");
             }
+            workspace.clear();
             auto start = [](float lower, float upper, float period) { return lower - std::max(0.0f, (period - (upper - lower)) / 2); };
             renderedTopLeft = {
                 start(request.visibleWorldRect.topLeft.x, request.visibleWorldRect.bottomRight.x, worldSize.x),
@@ -163,6 +220,7 @@ namespace
             {
                 margin = std::max(margin, parameters.maxBindingDistance.value[color]);
             }
+            creatures.reserve(scene._creatures.size());
             for (auto const& creature : scene._creatures)
             {
                 creatures.emplace(creature._id, &creature);
@@ -275,15 +333,6 @@ namespace
                 float(rgb & 255) / 255 * luminance + white};
         }
 
-        struct Object
-        {
-            ObjectDesc const* description;
-            RealVector2D position;
-            GeometryObjectState state;
-            std::span<size_t const> connections;
-            std::optional<unsigned int> vertex;
-        };
-
         struct Sector
         {
             bool triangle = false;
@@ -373,14 +422,14 @@ namespace
 
         void smooth()
         {
-            std::vector<RealVector2D> positions;
+            positions.reserve(objects.size());
             for (auto const& object : objects)
             {
                 positions.emplace_back(object.position);
             }
             for (int pass = 0; pass < SOLID_OUTLINE_PASSES; ++pass)
             {
-                auto next = positions;
+                nextPositions = positions;
                 for (size_t i = 0; i < objects.size(); ++i)
                 {
                     auto const& object = objects.at(i);
@@ -408,9 +457,9 @@ namespace
                     {
                         shift *= MAX_SOLID_OUTLINE_SHIFT / shiftLength;
                     }
-                    next.at(i) = object.position + shift;
+                    nextPositions.at(i) = object.position + shift;
                 }
-                positions = std::move(next);
+                positions.swap(nextPositions);
             }
             for (size_t i = 0; i < objects.size(); ++i)
             {
@@ -682,16 +731,44 @@ namespace
         GeometryRequest const& request;
         RealVector2D renderedTopLeft;
         float margin = 10;
-        std::vector<Object> objects;
-        std::vector<size_t> connectionIndices;
-        boost::unordered_flat_map<uint64_t, size_t> indices;
-        std::unordered_map<uint64_t, CreatureDesc const*> creatures;
-        GeometryData data;
+        std::vector<RenderObject>& objects;
+        std::vector<size_t>& connectionIndices;
+        boost::unordered_flat_map<uint64_t, size_t>& indices;
+        boost::unordered_flat_map<uint64_t, CreatureDesc const*>& creatures;
+        GeometryData& data;
+        std::vector<RealVector2D>& positions;
+        std::vector<RealVector2D>& nextPositions;
+        std::vector<FluidParticleVertexData>& orderedFluids;
     };
+}
+
+struct SimulationGeometryExtractor::Workspace
+{
+    GeometryWorkspace geometry;
+};
+
+SimulationGeometryExtractor::SimulationGeometryExtractor() = default;
+SimulationGeometryExtractor::~SimulationGeometryExtractor() = default;
+SimulationGeometryExtractor::SimulationGeometryExtractor(SimulationGeometryExtractor&& other) noexcept = default;
+SimulationGeometryExtractor& SimulationGeometryExtractor::operator=(SimulationGeometryExtractor&& other) noexcept = default;
+
+SimulationGeometryExtractor::SimulationGeometryExtractor(SimulationGeometryExtractor const& other)
+    : _activities(other._activities)
+{}
+
+SimulationGeometryExtractor& SimulationGeometryExtractor::operator=(SimulationGeometryExtractor const& other)
+{
+    if (this != &other)
+    {
+        _activities = other._activities;
+        _workspace.reset();
+    }
+    return *this;
 }
 
 void SimulationGeometryExtractor::reset(ContentDesc const& scene)
 {
+    _workspace.reset();
     _activities.clear();
     updateScene(scene);
 }
@@ -729,7 +806,11 @@ void SimulationGeometryExtractor::copy(
     {
         throw std::invalid_argument("Host geometry extraction requires non-shared geometry buffers");
     }
-    Extraction extraction(scene, settings, timestep, request, states);
+    if (!_workspace)
+    {
+        _workspace = std::make_unique<Workspace>();
+    }
+    Extraction extraction(scene, settings, timestep, request, states, _workspace->geometry);
     auto& output = extraction.data;
     clearLiveFlags();
     for (size_t index = 0; index < extraction.objects.size(); ++index)
@@ -819,7 +900,7 @@ void SimulationGeometryExtractor::copy(
         }
     }
     std::erase_if(_activities, [](auto const& item) { return !item.second.live; });
-    std::vector<FluidParticleVertexData> energies;
+    auto& energies = extraction.orderedFluids;
     for (auto const& energy : scene._energies)
     {
         auto position = extraction.correctedPosition(energy._pos);
@@ -841,7 +922,7 @@ void SimulationGeometryExtractor::copy(
         }
     }
     energies.insert(energies.end(), output.fluids.begin(), output.fluids.end());
-    output.fluids = std::move(energies);
+    output.fluids.swap(energies);
     extraction.smooth();
     extraction.connections();
     extraction.locations();

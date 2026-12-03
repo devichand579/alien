@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 
 #include <Data/Descs.h>
@@ -21,6 +22,13 @@ struct GeometryObjectState
 class SimulationGeometryExtractor
 {
 public:
+    SimulationGeometryExtractor();
+    ~SimulationGeometryExtractor();
+    SimulationGeometryExtractor(SimulationGeometryExtractor const& other);
+    SimulationGeometryExtractor& operator=(SimulationGeometryExtractor const& other);
+    SimulationGeometryExtractor(SimulationGeometryExtractor&& other) noexcept;
+    SimulationGeometryExtractor& operator=(SimulationGeometryExtractor&& other) noexcept;
+
     void reset(ContentDesc const& scene = {});
     void updateScene(ContentDesc const& scene);
     void copy(
@@ -32,6 +40,7 @@ public:
         std::unordered_map<uint64_t, GeometryObjectState> const& states = {});
 
 private:
+    struct Workspace;
     struct RenderedActivity
     {
         uint8_t value = 0;
@@ -40,4 +49,5 @@ private:
     };
     void clearLiveFlags();
     std::unordered_map<uint64_t, RenderedActivity> _activities;
+    std::unique_ptr<Workspace> _workspace;
 };

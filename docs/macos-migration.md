@@ -5419,6 +5419,52 @@ smoothness or isolate the cause of the higher allocation peak. Future work
 should use the frame and memory traces to reduce temporary extraction/upload
 allocation overlap, rather than treating cached API response latency as FPS.
 
+### Reusable geometry workspace
+
+Geometry extraction now reuses its temporary objects, connection indices,
+object/creature lookup tables, output vectors, smoothing double buffers, and
+ordered energy/fluid buffers. A session reset releases the workspace. Extractor
+copies retain independent activity history and start with an independent empty
+workspace; moves transfer ownership. Per-frame logical contents are cleared
+before reuse, including after an invalid input, so old geometry and markers
+cannot survive into a new request.
+
+The native app/CLI and test targets built. Five affected interface, rendering,
+geometry, transfer/temporal, and selection-facade groups passed, peaking at
+283.05 MiB. Three affected rendering/geometry groups passed with Metal API and
+shader validation, peaking at 512.53 MiB. New regressions cover empty scenes,
+energy/fluid ordering, selection/attack/location/shadow clearing, invalid-input
+recovery, and independent copied/moved extractors. A frozen previous extractor
+and the new one produced exactly the same 392,699,328 geometry-buffer bytes and
+counts across eight actual GPU steps and 24 full-world, close-up, and wrapped
+shadow-grid views on the original resource-139 scene. Its peak was 4,423.36 MiB.
+These checks all retained normal pressure and unchanged swap.
+
+The small actual-desktop check advanced four steps and rendered a screenshot,
+peaking at 5,026.21 MiB. A 2.42-million-object GUI check then completed 60.021
+seconds, 41 GPU steps, and three camera moves, peaking at 12,846.09 MiB
+(12.55 GiB). Pause responded in 360.50 ms. A read-only `vmmap` inspection ran
+during this check, so its frame outliers are not an undisturbed cadence result.
+
+A separate uninterrupted three-minute GUI check completed 180.120 seconds,
+131 GPU steps, and nine camera moves. Sampled population remained between
+2,419,550 and 2,420,070; the peak was 13,662.93 MiB (13.34 GiB). Pause responded
+in 688.86 ms and a full-world screenshot rendered successfully. The 5,047
+visible running frame samples averaged 28.03 FPS at the configured 30 FPS
+limit, with median/p95/p99 intervals of 35.33/35.87/89.66 ms and a 127.04 ms
+maximum. Nine intervals exceeded 100 ms and none exceeded 250 ms. All desktop
+checks above retained normal system pressure and no added swap under the
+20 GiB ceiling. These are observational results, not controlled before/after
+performance distributions. Simulation throughput remains roughly one step per
+second and is separate from displayed GUI cadence.
+
+The desktop checks used an 800 x 600 logical window with a 1600 x 1200 Retina
+framebuffer and the 30 FPS diagnostic setting. Five-minute mixed overview,
+medium, and close-up views, normal application display defaults, and final
+fifteen-minute GUI acceptance remain to be verified. The goal is still active.
+Reports are under `build-agent-tools/local-stability/desktop-check/`,
+`gui-memory/`, `larger-scenes/`, and `mutation-support/`.
+
 ## Legacy cloud snapshots and large-scene validation
 
 The public cloud snapshot with resource ID 150 contains 205,476 objects in a
