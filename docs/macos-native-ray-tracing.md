@@ -171,7 +171,20 @@ scene than the global physics population. Cache fidelity and measurements are
 documented in [macOS optimization](macos-optimization.md); reports and recordings
 are under `build-agent-tools/local-stability/cpu-scene-retention/`.
 
-Longer large-world camera flights, sustained multi-million-object validation, and
+The following camera-flight soak completed 1,800 GPU steps from the same
+2,419,611-object world in 801.72 seconds (13 minutes 22 seconds), ending with
+2,415,480 objects. Pan and zoom changes plus a window resize preserved the
+1080p/60 FPS export. All 1,801 frames decoded, producing 30.02 seconds of video.
+Peak combined footprint was 12.15 GiB, every pressure sample was normal, and
+swap did not grow. Summary/per-lineage statistics streamed to disk throughout.
+The visible ray workload reached 4,566 objects, 5,604 connections, and 1,724
+triangles, with 1,758 bottom-level builds / 1,854 updates and one top-level build /
+3,611 updates. The run used normal app validation settings and the original
+scene operators. Reports, video, CSV data, and the analysis plot use prefix
+`native-2419k-camera-1800steps` in the same directory. Full measurements and
+remaining implementation work are in [macOS optimization](macos-optimization.md).
+
+Broader large-world scenes, hour-scale validation, and
 matching against NVIDIA output remain work to complete. CPU geometry extraction
 and asynchronous snapshot copies also remain. Local reports and recordings are
 in `build-agent-tools/local-stability/ray-refits/`, with earlier native-route

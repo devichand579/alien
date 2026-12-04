@@ -142,6 +142,56 @@ of wall time and a ten-second video, rather than sustained live 60 FPS or
 hour-long acceptance. Reports and recordings are under
 `build-agent-tools/local-stability/cpu-scene-retention/`.
 
+## Multi-million-object camera-flight soak
+
+The next guarded check started with 2,419,611 objects and completed 1,800 real
+GPU timesteps over 801.72 seconds (13 minutes 22 seconds). It used native Metal
+ray queries, normal app validation settings, and the original scene operators.
+The camera panned and changed zoom from 8x to 12x and then 10x; a window resize
+kept the export at 1920 x 1080. All 1,801 exported frames decoded successfully
+at 60 FPS, making a 30.02-second video. This verifies processing over thirteen
+minutes, rather than thirteen minutes of video or sustained live 60 FPS.
+
+Peak combined ALIEN/encoder footprint was 12,437.1 MiB (12.15 GiB). Every system
+pressure sample remained normal, and swap did not grow. From minutes five
+through thirteen, the sampled footprint stayed between approximately 8.66 and
+9.34 GiB. This bounded observation does not establish hour-long stability or
+the same margin with additional memory-heavy applications.
+
+| Streamed measurement | Initial | After 1,800 steps |
+| --- | ---: | ---: |
+| Total objects | 2,419,611 | 2,415,480 |
+| Cell objects | 1,222,173 | 1,218,042 |
+| Energy particles | 42,603 | 66,926 |
+| Live lineages | 2,165 | 2,256 |
+
+Statistics streamed to 31 summary snapshots and 68,854 per-lineage CSV records.
+The physical-cell count and the sum of stored creature cell counts are distinct
+measurements: the latter exceeded the former by 29 after 1,800 steps. Both
+the CUDA and Metal injector paths reassign a target cell to a cloned creature
+without decrementing the previous creature count. Statistics preserve that
+existing metadata convention; the table above counts actual cell objects.
+This source comparison identifies a mechanism for divergence, not a complete
+event-by-event attribution of the long-run difference.
+Internal energy is recorded separately from the external energy pool; the CSV
+does not claim a complete energy-conservation audit. The native ray scene
+reached 4,566 visible objects, 5,604 connections, and 1,724 triangles. It used
+1,758 bottom-level builds / 1,854 updates and one top-level build / 3,611 updates.
+The visible ray scene remains smaller than the global physics population.
+
+The video, resource samples, statistics, summary JSON, and PNG/SVG analysis plot
+are under `build-agent-tools/local-stability/cpu-scene-retention/`, with prefix
+`native-2419k-camera-1800steps`.
+
+The next memory/throughput targets remain dense specialized planes and geometry
+production. Neural-network storage uses 312 bytes per object, about 720 MiB at
+this initial population before growth spare, including default networks for
+non-cell objects. Object compaction also allocates temporary scratch/output
+buffers and moves these dense planes. Reusing completed compaction buffers and
+packing specialized payloads need correctness and timing checks; their benefit
+has not yet been measured. GPU geometry generation and selective inspection
+remain incomplete.
+
 ## Shared emission scratch
 
 Radiation, injection costs, attacker costs, muscle costs, and cell removal each
