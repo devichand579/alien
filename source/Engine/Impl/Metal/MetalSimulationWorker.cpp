@@ -256,10 +256,13 @@ namespace AlienMetal
             physics.setScene(std::move(buffers));
         }
 
-        static ContentDesc readScene(MetalPhysics const& physics, ContentDesc description)
+        static ContentDesc readScene(
+            MetalPhysics const& physics,
+            ContentDesc description,
+            MetalSceneConverter::ObjectMetadata const* objectMetadata = nullptr)
         {
             auto view = physics.getSceneView();
-            return MetalSceneConverter::updateOwnedScene(std::move(description), view, physics.getEnergyIds(), true);
+            return MetalSceneConverter::updateOwnedScene(std::move(description), view, physics.getEnergyIds(), true, objectMetadata);
         }
 
         void preparePreview(bool detail, bool force)
@@ -379,19 +382,12 @@ namespace AlienMetal
                 description._genomes = content._genomes;
             }
             description = readScene(*physics, std::move(description));
-            // Fluid glow is static description metadata, not a Metal simulation plane.
-            std::unordered_map<uint64_t, float> fluidGlow;
-            for (auto const& object : description._objects)
-            {
-                if (object.getObjectType() == ObjectType_Fluid && std::bit_cast<uint32_t>(object.getFluidRef()._glow) != 0)
-                {
-                    fluidGlow.emplace(object._id, object.getFluidRef()._glow);
-                }
-            }
+            auto objectMetadata = MetalSceneConverter::captureObjectMetadata(description);
             auto totals = eventTotals();
-            _fluidGlow = std::move(fluidGlow);
+            _objectMetadata = std::move(objectMetadata);
             _physics = std::move(physics);
             _description = std::move(description);
+            _sceneObjectsDiscarded = false;
             _sceneDirty = false;
             _eventOffsets = std::move(totals);
             _settingsForSimulation = settings;
@@ -410,7 +406,9 @@ namespace AlienMetal
             auto start = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             try
             {
-                _description = readScene(*_physics, std::move(_description));
+                auto metadata = _sceneObjectsDiscarded ? &_objectMetadata : nullptr;
+                _description = readScene(*_physics, std::move(_description), metadata);
+                _sceneObjectsDiscarded = false;
                 _sceneDirty = false;
                 auto converted = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 updateHostServices();
@@ -453,6 +451,19 @@ namespace AlienMetal
                 throw std::overflow_error("The Metal simulation timestep is exhausted");
             }
             auto start = std::chrono::steady_clock::now();
+            if (!_sceneObjectsDiscarded && !_description._objects.empty()
+                && _selectionShallowData.numClusterCells == 0 && _selectionShallowData.numEnergyParticles == 0)
+            {
+                if (_profileSteps)
+                {
+                    std::clog << "metal_cpu_scene_eviction_profile objects=" << _description._objects.size()
+                              << " object_storage_bytes=" << _description._objects.capacity() * sizeof(ObjectDesc) << '\n';
+                }
+                _objectMetadata = MetalSceneConverter::captureObjectMetadata(_description);
+                std::vector<ObjectDesc>().swap(_description._objects);
+                _sceneObjectsDiscarded = true;
+                _sceneDirty = true;
+            }
             auto remaining = std::numeric_limits<uint64_t>::max() - _physics->getTimestep();
             auto historyBoundary = 10 - _physics->getTimestep() % 10;
             auto limit = std::min({uint64_t(maxSteps), uint64_t(MAX_HOST_REFRESH_STEPS), remaining, historyBoundary});
@@ -501,7 +512,8 @@ namespace AlienMetal
         bool _previewForced = false;
         SettingsForSimulation _settingsForSimulation{};
         ContentDesc _description;
-        std::unordered_map<uint64_t, float> _fluidGlow;
+        bool _sceneObjectsDiscarded = false;
+        MetalSceneConverter::ObjectMetadata _objectMetadata;
         std::vector<uint64_t> _geometryEnergyOrder;
         bool _sceneDirty = false;
         SimulationGeometryExtractor _geometryExtractor;
@@ -543,7 +555,8 @@ namespace AlienMetal
         _settingsForSimulation = _settings;
         _physics = std::move(physics);
         _description = {};
-        _fluidGlow.clear();
+        _sceneObjectsDiscarded = false;
+        _objectMetadata = {};
         _geometryEnergyOrder.clear();
         _sceneDirty = false;
         _geometryExtractor.reset();
@@ -610,7 +623,7 @@ namespace AlienMetal
         {
             auto view = _physics->getSceneView();
             auto energyIds = _physics->getEnergyIds();
-            MetalGeometrySource source(view, energyIds, _selection, _fluidGlow, _geometryEnergyOrder);
+            MetalGeometrySource source(view, energyIds, _selection, _objectMetadata.fluidGlow, _geometryEnergyOrder);
             auto settings = _settingsForSimulation;
             settings.simulationParameters = currentParameters();
             _geometryExtractor.copySource(geometryBuffers, source, settings, _physics->getTimestep(), request);
@@ -929,6 +942,8 @@ namespace AlienMetal
         std::lock_guard lock(_mutex);
         _physics.reset();
         _description = {};
+        _sceneObjectsDiscarded = false;
+        _objectMetadata = {};
         _selection.clear();
         _selectionShallowData = {};
         _geometryExtractor.reset();

@@ -157,6 +157,20 @@ swap did not grow. This trial is not a validated 2.42-million-object native
 recording. Both larger trials and their resource reports are under
 `build-agent-tools/local-stability/emission-scratch/`.
 
+After CPU object-cache eviction, the 2,419,611-object short trial completed 60
+GPU steps in 33.48 seconds at an 11.25 GiB peak, with normal pressure and no
+added swap. The subsequent run completed 600 real GPU steps in 272.13 seconds,
+ending with 2,419,080 objects and a 12.22 GiB sampled peak. Its 601-frame
+1080p/60 FPS export decoded successfully. The latter run used normal app
+validation settings (debug/API and shader validation off), profiling on, and
+all simulation operators. It traced up to 3,126 objects, 3,836 connections,
+and 1,180 triangles, using 384 bottom-level builds / 828 updates and one top-level
+build / 1,211 updates. Pressure remained normal and swap did not grow. This is
+4.5 minutes of wall time and a ten-second video, with a smaller visible ray
+scene than the global physics population. Cache fidelity and measurements are
+documented in [macOS optimization](macos-optimization.md); reports and recordings
+are under `build-agent-tools/local-stability/cpu-scene-retention/`.
+
 Longer large-world camera flights, sustained multi-million-object validation, and
 matching against NVIDIA output remain work to complete. CPU geometry extraction
 and asynchronous snapshot copies also remain. Local reports and recordings are

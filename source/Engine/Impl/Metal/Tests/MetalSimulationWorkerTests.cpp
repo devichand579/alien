@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -130,6 +131,95 @@ TEST(MetalSimulationWorkerTests, ownedSceneUpdatesReuseStorageAndKeepLvalueInput
     before = updated;
     EXPECT_THROW(MetalSceneConverter::updateOwnedScene(updated, view, energyIds), std::invalid_argument);
     EXPECT_EQ(before, updated);
+}
+
+TEST(MetalSimulationWorkerTests, reconstructedObjectCacheMatchesCompleteGpuReadbackForEveryCellFunction)
+{
+    using namespace AlienMetal;
+    std::vector<CellTypeDesc> types{BaseDesc(), DepotDesc().storedUsableEnergy(37),
+        SensorDesc().mode(DetectCreatureDesc().minNumCells(3).maxNumCells(30).restrictToColors(5)).minRange(2).maxRange(70),
+        GeneratorDesc(), AttackerDesc(), InjectorDesc(), MuscleDesc(), DefenderDesc(), ReconnectorDesc(),
+        DetonatorDesc().countdown(27), DigestorDesc().rawEnergyConductivity(0.73f),
+        MemoryDesc().mode(SignalStorageDesc().readOnly(true)).signalEntries({SignalEntryDesc(), SignalEntryDesc()}),
+        CommunicatorDesc(), VoidDesc(), SensorDesc(),
+        SensorDesc().mode(DetectCreatureDesc().minNumCells(0).maxNumCells(0)),
+        ReconnectorDesc().mode(ReconnectCreatureDesc())};
+    auto content = scene();
+    for (size_t i = 0; i < types.size(); ++i)
+    {
+        auto cell = CellDesc().cellType(types.at(i)).frontAngle(17).rawEnergy(31).usableEnergy(170)
+            .constructor(ConstructorDesc().reservedEnergy(13).geneIndex(0).autoTriggerInterval(i % 2 == 0 ? std::optional<int>(0) : std::nullopt))
+            .neuralNetwork(NeuralNetDesc().weight(0, 2, NeuralNetWeight::fromRawValue(-27)).bias(3, 0.25f).connectionWeight(2, -0.5f));
+        cell._neuralActivity._signals.at(2) = -0.7f;
+        cell._neuralActivity._memory.at(3) = 0.4f;
+        content.addCreature({ObjectDesc().id(1000 + i).pos({10 + float(i % 7) * 12, 80 + float(i / 7) * 12}).color(int(i % 10)).type(cell)});
+    }
+    content._objects.at(0)._sticky = true;
+    content._objects.at(0)._isStatic = true;
+    content._energies = {EnergyDesc().id(5000).pos({30, 100}).energy(71), EnergyDesc().id(4999).pos({20, 100}).energy(73)};
+    MetalPhysics physics(PhysicsSettings{});
+    upload(physics, content);
+    for (int frame = 0; frame < 3; ++frame)
+    {
+        auto view = physics.getSceneView();
+        auto ids = physics.getEnergyIds();
+        auto expected = MetalSceneConverter::updateOwnedScene(content, view, ids, true);
+        auto objectMetadata = MetalSceneConverter::captureObjectMetadata(content);
+        auto metadata = content;
+        metadata._objects.clear();
+        auto reconstructed = MetalSceneConverter::updateOwnedScene(
+            metadata, view, ids, true, &objectMetadata);
+        EXPECT_EQ(expected, reconstructed) << "GPU frame " << frame;
+        auto partial = view;
+        partial.neuralNetworks = {};
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(metadata, partial, ids, true, &objectMetadata),
+            std::invalid_argument);
+        EXPECT_THROW(MetalSceneConverter::updateOwnedScene(content, view, ids, true, &objectMetadata),
+            std::invalid_argument);
+        content = std::move(expected);
+        physics.step();
+    }
+}
+
+TEST(MetalSimulationWorkerTests, objectReconstructionRejectsIncompleteCreatureMetadata)
+{
+    using namespace AlienMetal;
+    auto content = ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).type(CellDesc().usableEnergy(83))});
+    MetalPhysics physics(PhysicsSettings{});
+    upload(physics, content);
+    content = MetalSceneConverter::updateOwnedScene(std::move(content), physics.getSceneView(), physics.getEnergyIds(), true);
+    physics.step();
+    EXPECT_NO_THROW(MetalSceneConverter::updateOwnedScene(content, physics.getSceneView(), physics.getEnergyIds(), true));
+    auto objectMetadata = MetalSceneConverter::captureObjectMetadata(content);
+    content._objects.clear();
+    EXPECT_THROW(MetalSceneConverter::updateOwnedScene(
+        content, physics.getSceneView(), physics.getEnergyIds(), true, &objectMetadata), std::invalid_argument);
+}
+
+TEST(MetalSimulationWorkerTests, objectEvictionPreservesFluidGlowAndRepeatedSaveInspectionAndSelection)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    auto input = scene();
+    input._objects.at(1).getFluidRef()._glow = -0.0f;
+    input._objects.push_back(ObjectDesc().id(18).pos({40, 40}).type(FluidDesc().glow(0.7f)));
+    facade.setSimulationData(input);
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        facade.calcTimesteps(2);
+        auto saved = facade.getSimulationData();
+        ASSERT_EQ(5, saved._objects.size());
+        EXPECT_EQ(std::bit_cast<uint32_t>(-0.0f), std::bit_cast<uint32_t>(saved._objects.at(1).getFluidRef()._glow));
+        EXPECT_FLOAT_EQ(0.7f, saved._objects.back().getFluidRef()._glow);
+        facade.readSimulationData([&](ContentDesc const& borrowed) { EXPECT_EQ(saved, borrowed); });
+        auto inspected = facade.getInspectedSimulationData({4});
+        ASSERT_EQ(1, inspected._objects.size());
+        EXPECT_EQ(saved._objects.at(3), inspected._objects.at(0));
+    }
+    facade.switchSelection({70, 70}, 2);
+    facade.calcTimesteps(2);
+    EXPECT_EQ(1, facade.getSelectionShallowData().numObjects);
+    EXPECT_EQ(1, facade.getSelectedSimulationData(false)._objects.size());
 }
 
 TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterStepping)

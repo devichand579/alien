@@ -9,7 +9,7 @@ smooth large-world GUI rendering or hour-long stability.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes; full descriptions are materialized on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still refresh the description after each update. |
+| Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes. Unselected running worlds release their CPU object cache and reconstruct it on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still retain and refresh the full description after each update. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share flags, proposals, and budget-index scratch. | Audit result planes and neural storage; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
@@ -60,8 +60,9 @@ compiled from the previously published commit.
 This is a single short comparison. It measures simulation and geometry
 preparation into host buffers, excluding the graphics draw/presentation. It
 shows a substantial preparation-speed improvement and only a small peak-memory
-change; it does not establish smooth live FPS. CPU geometry work and the cold
-CPU scene retained for future readback still consume memory.
+change; it does not establish smooth live FPS. CPU geometry work and on-demand
+scene materialization still consume memory. The retained cold object cache was
+subsequently addressed as described below.
 
 In a separate 32-step headless comparison, the statistics work at the final
 update fell from about 17 ms to 8.6 ms; wall time fell from 3.154 s to 2.730 s.
@@ -84,6 +85,62 @@ kept normal memory pressure and added no swap. Correctness and recording checks
 used Metal API and shader validation; timing comparisons disabled validation.
 Reports are under `build-agent-tools/local-stability/statistics-cache/` and
 `build-agent-tools/local-stability/larger-scenes/`.
+
+## GPU-backed CPU object cache
+
+Before stepping an unselected world, the Metal worker releases the cached
+`ObjectDesc` array and its nested neural/function allocations. Live physics and
+rendering continue from completed shared Metal planes. Creature/genome records,
+energy descriptions/order, and compact non-GPU object metadata remain available.
+The cache is reconstructed only when a full reader needs it. Selected worlds
+retain the existing full-cache path; selective inspection remains work to do.
+
+The non-GPU metadata preserves fluid glow, including negative zero, and optional
+sensor/reconnector cell-count bounds and constructor trigger intervals. An unset
+bound and an explicit zero can share the same GPU encoding while differing in
+the exported description. Keeping those small fields avoids silently changing
+saved settings. Reconstruction requires complete live planes and an empty object
+cache; it preserves the existing update-only API for other callers.
+
+A same-GPU-snapshot check compared the complete encoded scene before and after
+reconstruction. It matched 719,217,323 bytes for 806,537 uploaded objects and
+719,219,934 bytes for 806,523 objects after eight real GPU steps. Metadata for
+the latter reconstruction was captured before stepping, so the check includes
+new births, removals, and genome/creature changes. Unit checks cover every cell
+function, explicit-zero versus unset options, static objects, repeated saving,
+inspection, selection, missing metadata/planes, and signed-zero fluid glow.
+
+The 45-group Metal regression suite passed before the optional-field refinement;
+the refinement passed the worker, geometry-transfer, selection-facade, scene, and
+CLI integration groups, plus all 19 native rendering tests. The large exact-byte
+checks above validate the final metadata representation.
+
+A paired 806,537-object dense native recording advanced 60 GPU steps and exported
+61 frames at 1080p/60 FPS. Sampled combined peaks fell from 5,771.2 to
+5,124.0 MiB, about 647.2 MiB less. Retained object-array storage alone accounted
+for 397,665,288 bytes (379.24 MiB), before nested allocations. Mean measured GPU
+physics times were essentially unchanged at 82.77 and 82.83 ms; recording took
+14.08 and 13.49 seconds. These short single comparisons used API/shader validation
+and profiling and do not establish a general throughput gain.
+
+The 1,613,074-object short native check completed at a sampled peak of
+8,163.3 MiB. A 2,419,611-object short native check completed 60 GPU steps in
+33.48 seconds, peaking at 11,519.5 MiB (11.25 GiB), with normal pressure and no
+added swap. It traced up to 3,099 visible objects, 3,825 connections, and 1,176
+triangles. This follows the earlier pressure-stopped attempt; it does not prove
+that memory pressure is independent of other applications or longer runs.
+
+A subsequent 2,419,611-object native run used normal app validation settings
+(Metal debug/API and shader validation disabled), with profiling and all
+simulation operators retained. It completed 600 real GPU steps in 272.13 seconds,
+finishing with 2,419,080 objects. The 601-frame 1080p/60 FPS export decoded
+successfully. Peak combined footprint was 12,511.7 MiB (12.22 GiB); pressure
+stayed normal and no swap was added. The visible ray workload reached 3,126
+objects, 3,836 connections, and 1,180 triangles, with 384 bottom-level builds /
+828 updates and one top-level build / 1,211 updates. This is about 4.5 minutes
+of wall time and a ten-second video, rather than sustained live 60 FPS or
+hour-long acceptance. Reports and recordings are under
+`build-agent-tools/local-stability/cpu-scene-retention/`.
 
 ## Shared emission scratch
 

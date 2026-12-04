@@ -471,6 +471,56 @@ namespace AlienMetal
         return result;
     }
 
+    MetalSceneConverter::ObjectMetadata MetalSceneConverter::captureObjectMetadata(ContentDesc const& description)
+    {
+        ObjectMetadata result;
+        for (auto const& object : description._objects)
+        {
+            if (object.getObjectType() == ObjectType_Fluid)
+            {
+                auto glow = object.getFluidRef()._glow;
+                if (std::bit_cast<uint32_t>(glow) != 0)
+                {
+                    result.fluidGlow.emplace(object._id, glow);
+                }
+            }
+            else if (object.getObjectType() == ObjectType_Cell)
+            {
+                auto const& cell = object.getCellRef();
+                ObjectMetadata::CellFields fields;
+                fields.type = cell.getCellType();
+                if (auto sensor = std::get_if<SensorDesc>(&cell._cellType))
+                {
+                    if (auto mode = std::get_if<DetectCreatureDesc>(&sensor->_mode))
+                    {
+                        fields.hasBounds = true;
+                        fields.minNumCells = mode->_minNumCells;
+                        fields.maxNumCells = mode->_maxNumCells;
+                    }
+                }
+                else if (auto reconnector = std::get_if<ReconnectorDesc>(&cell._cellType))
+                {
+                    if (auto mode = std::get_if<ReconnectCreatureDesc>(&reconnector->_mode))
+                    {
+                        fields.hasBounds = true;
+                        fields.minNumCells = mode->_minNumCells;
+                        fields.maxNumCells = mode->_maxNumCells;
+                    }
+                }
+                if (cell._constructor)
+                {
+                    fields.hasConstructor = true;
+                    fields.autoTriggerInterval = cell._constructor->_autoTriggerInterval;
+                }
+                if (fields.hasBounds || fields.hasConstructor)
+                {
+                    result.cells.emplace(object._id, fields);
+                }
+            }
+        }
+        return result;
+    }
+
     LiveSceneMetadata MetalSceneConverter::selectLiveMetadata(ContentDesc const& description)
     {
         LiveSceneMetadata result;
@@ -594,7 +644,12 @@ namespace AlienMetal
     }
 
     ContentDesc
-    MetalSceneConverter::updateOwnedScene(ContentDesc updated, SceneView const& view, std::span<std::uint64_t const> energyIds, bool allowObjectRemoval)
+    MetalSceneConverter::updateOwnedScene(
+        ContentDesc updated,
+        SceneView const& view,
+        std::span<std::uint64_t const> energyIds,
+        bool allowObjectRemoval,
+        ObjectMetadata const* objectMetadata)
     {
         auto particles = view.particles;
         auto connections = view.connections;
@@ -613,6 +668,13 @@ namespace AlienMetal
         auto neuralNetworks = view.neuralNetworks;
         auto genomeGenes = view.genomeGenes;
         auto genomeEntries = view.genomeEntries;
+        auto reconstructObjects = objectMetadata != nullptr;
+        if (reconstructObjects && (!updated._objects.empty() || cellStates.size() != particles.size()
+            || neuralStates.size() != particles.size() || neuralNetworks.size() != particles.size() || signalCells.size() != particles.size()
+            || sensorCells.size() != particles.size() || muscleCells.size() != particles.size()))
+        {
+            throw std::invalid_argument("Metal object reconstruction requires an empty object cache and complete live planes");
+        }
         if (!genomeStates.empty())
         {
             std::unordered_set<uint64_t> existingGenomes;
@@ -785,7 +847,44 @@ namespace AlienMetal
                     }
                     cell._creatureId = creature.id;
                     cell._constructionId = int(property.constructionId);
+                    if (objectMetadata)
+                    {
+                        auto foundMetadata = objectMetadata->cells.find(id);
+                        if (foundMetadata != objectMetadata->cells.end())
+                        {
+                            auto const& fields = foundMetadata->second;
+                            if (fields.type != cell.getCellType() || fields.hasConstructor != cell._constructor.has_value())
+                            {
+                                throw std::invalid_argument("Metal object reconstruction changed cached cell metadata");
+                            }
+                            if (fields.hasConstructor)
+                            {
+                                cell._constructor->_autoTriggerInterval = fields.autoTriggerInterval;
+                            }
+                            if (fields.hasBounds && fields.type == CellType_Sensor)
+                            {
+                                auto& mode = std::get<DetectCreatureDesc>(std::get<SensorDesc>(cell._cellType)._mode);
+                                mode._minNumCells = fields.minNumCells;
+                                mode._maxNumCells = fields.maxNumCells;
+                            }
+                            else if (fields.hasBounds && fields.type == CellType_Reconnector)
+                            {
+                                auto& mode = std::get<ReconnectCreatureDesc>(std::get<ReconnectorDesc>(cell._cellType)._mode);
+                                mode._minNumCells = fields.minNumCells;
+                                mode._maxNumCells = fields.maxNumCells;
+                            }
+                        }
+                    }
                     type = cell;
+                }
+                else if (reconstructObjects && property.type == SOLID_PARTICLE)
+                {
+                    type = SolidDesc();
+                }
+                else if (reconstructObjects && property.type == FLUID_PARTICLE)
+                {
+                    auto foundGlow = objectMetadata->fluidGlow.find(id);
+                    type = FluidDesc().glow(foundGlow == objectMetadata->fluidGlow.end() ? 0.0f : foundGlow->second);
                 }
                 else if (property.type != FREE_CELL_PARTICLE)
                 {
@@ -802,7 +901,7 @@ namespace AlienMetal
                     updated._objects.reserve(std::min(std::size_t(INVALID_INDEX), updated._objects.size() + spare));
                 }
                 destinations.push_back(UInt(updated._objects.size()));
-                updated._objects.push_back(ObjectDesc()
+                updated._objects.push_back(ObjectDesc(!reconstructObjects)
                                                .id(id)
                                                .stiffness(particle.stiffness)
                                                .color(int(property.color))

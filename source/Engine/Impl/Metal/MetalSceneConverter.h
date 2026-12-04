@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 #include <Data/Descs.h>
@@ -20,15 +22,33 @@ namespace AlienMetal
     class MetalSceneConverter
     {
     public:
+        struct ObjectMetadata
+        {
+            struct CellFields
+            {
+                CellType type = CellType_Base;
+                bool hasBounds = false;
+                bool hasConstructor = false;
+                std::optional<int> minNumCells;
+                std::optional<int> maxNumCells;
+                std::optional<int> autoTriggerInterval;
+            };
+            std::unordered_map<uint64_t, CellFields> cells;
+            std::unordered_map<uint64_t, float> fluidGlow;
+        };
+
         static SceneBuffers toBuffers(ContentDesc const& description);
+        static ObjectMetadata captureObjectMetadata(ContentDesc const& description);
         static LiveSceneMetadata selectLiveMetadata(ContentDesc const& description);
         static ContentDesc getLiveScene(ContentDesc description);
         // Passing an rvalue transfers storage; callers must discard that source if conversion fails.
+        // Captured object metadata reconstructs an empty object cache from complete live planes.
         static ContentDesc updateOwnedScene(
             ContentDesc description,
             SceneView const& view,
             std::span<std::uint64_t const> energyIds,
-            bool allowObjectRemoval = false);
+            bool allowObjectRemoval = false,
+            ObjectMetadata const* objectMetadata = nullptr);
         static void updateScene(
             ContentDesc& description,
             std::span<Particle const> particles,
