@@ -100,6 +100,37 @@ live-FPS or whole-application speedup guarantee. The remaining gather and object
 passes each took about 20--23 ms, so whole-world preparation remains a larger
 target. Profiles and the independent comparison are in the same artifact folder.
 
+## Rendering access during heavy physics
+
+The background worker now hands completed GPU state to queued geometry requests
+before starting another physics batch. Previously, when a step exceeded a TPS
+restriction's interval, its expired timed wait could immediately reacquire the
+simulation lock. Geometry requests repeatedly timed out, leaving the renderer
+without fresh geometry even though physics and presentation continued.
+
+An atomic request count and wait/notification provide the handoff without copying
+the world. Scoped completion releases requests on success, exceptions, and lock
+timeouts. A regression with a deliberately unattainable TPS restriction failed on
+the previous worker with zero extracted objects and passes on the new worker.
+Tests also cover concurrent requests, errors, subsequent physics progress, and
+pause. The full Mac build and seven focused CTest groups passed with API/shader
+validation, including preview, CLI, and native rendering.
+
+A guarded live native-rendering check started with 2,419,611 objects, advanced
+32 GPU steps, and presented 645 frames in 15.74 seconds while panning and zooming.
+Actual extraction logs and acceleration-structure instrumentation confirmed
+visible geometry, with up to 9,106 ray primitives. Its sampled process peak was
+7,748.4 MiB (7.57 GiB), with normal pressure and no added swap. The preceding
+starved-worker attempt produced no geometry and is not a successful rendering
+benchmark, regardless of its presentation counter.
+
+The successful check used API/shader validation and averaged about 41 presented
+frames per second, with a 120.4 ms 95th-percentile frame time. Physics advanced
+about 2.0 steps per second despite a 10-TPS restriction. This does not establish
+smooth 60-FPS interaction or sustained large-world stability. Full-world gather
+and object preparation still dominate close-up updates and remain GPU-porting
+targets. Reports are under `build-agent-tools/local-stability/geometry-views/`.
+
 ## Readback correctness
 
 Physics remains authoritative on the GPU. Statistics/history do not require a

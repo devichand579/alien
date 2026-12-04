@@ -1,6 +1,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -179,4 +180,52 @@ TEST(MetalGeometryCacheTests, BackgroundGeometryUsesTheProductionWorkerAndResets
     EXPECT_NE(first.sessionId, nextSession.sessionId);
     EXPECT_NE(first.buffers, nextSession.buffers);
     EXPECT_TRUE(nextSession.buffers->getCellData().empty());
+}
+
+TEST(MetalGeometryCacheTests, RenderRequestsCompleteWhenPhysicsExceedsTheTpsInterval)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, {});
+    facade.setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).type(SolidDesc())}));
+    facade.setTpsRestriction(1000000);
+    facade.runSimulation();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (facade.getCurrentTimestep() < 2 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    auto initial = facade.getCurrentTimestep();
+    auto buffers = _HostGeometryViewBuffers::create();
+    facade.tryCopyBuffersFromCudaToRenderer(buffers, {.visibleWorldRect = {{0, 0}, {64, 64}}});
+    auto counts = buffers->getNumObjects();
+    facade.pauseSimulation();
+    ASSERT_GT(initial, 0);
+    EXPECT_EQ(1, counts.objects);
+    EXPECT_FALSE(facade.isSimulationRunning());
+}
+
+TEST(MetalGeometryCacheTests, FailedAndConcurrentGeometryRequestsReleaseThePhysicsWorker)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, {});
+    facade.setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).type(SolidDesc())}));
+    facade.setTpsRestriction(1000000);
+    facade.runSimulation();
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {64, 64}}};
+    EXPECT_THROW(facade.tryCopyBuffersFromCudaToRenderer({}, request), std::invalid_argument);
+    auto first = _HostGeometryViewBuffers::create();
+    auto second = _HostGeometryViewBuffers::create();
+    auto producer = std::async(std::launch::async, [&] { facade.tryCopyBuffersFromCudaToRenderer(first, request); });
+    facade.tryCopyBuffersFromCudaToRenderer(second, request);
+    producer.get();
+    auto initial = facade.getCurrentTimestep();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (facade.getCurrentTimestep() <= initial && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    facade.pauseSimulation();
+    EXPECT_EQ(1, first->getNumObjects().objects);
+    EXPECT_EQ(1, second->getNumObjects().objects);
+    EXPECT_GT(facade.getCurrentTimestep(), initial);
 }

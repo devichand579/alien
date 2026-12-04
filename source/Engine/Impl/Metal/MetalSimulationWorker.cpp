@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include <Base/GlobalSettings.h>
+#include <Base/ExitScopeGuard.h>
 #include <Engine/Interface/PreviewSimulationSettings.h>
 #include <Engine/Interface/SimulationGeometryExtractor.h>
 #include <Engine/Interface/SimulationParameterChanges.h>
@@ -530,6 +531,7 @@ namespace AlienMetal
         bool _shutdown = false;
         bool _running = false;
         std::atomic<bool> _pauseRequested = false;
+        std::atomic<unsigned int> _geometryRequests = 0;
         bool _syncRendering = false;
         int _tpsRestriction = 0;
         int _renderRatio = 1;
@@ -605,6 +607,12 @@ namespace AlienMetal
 
     void MetalSimulationWorker::tryCopyBuffersToRenderer(GeometryBuffers const& geometryBuffers, GeometryRequest const& request)
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _geometryRequests.fetch_sub(1);
+            _geometryRequests.notify_all();
+        });
+        _geometryRequests.fetch_add(1);
         std::unique_lock lock(_mutex, std::defer_lock);
         if (!lock.try_lock_for(std::chrono::milliseconds(500)))
         {
@@ -1153,6 +1161,17 @@ namespace AlienMetal
             }
             measureTps(steps);
             publishReadState();
+            auto pendingGeometry = _geometryRequests.load();
+            if (pendingGeometry != 0)
+            {
+                lock.unlock();
+                do
+                {
+                    _geometryRequests.wait(pendingGeometry);
+                    pendingGeometry = _geometryRequests.load();
+                } while (pendingGeometry != 0);
+                lock.lock();
+            }
             if (_tpsRestriction > 0)
             {
                 auto restriction = _tpsRestriction;
