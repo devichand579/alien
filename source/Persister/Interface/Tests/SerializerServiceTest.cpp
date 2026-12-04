@@ -418,14 +418,20 @@ TEST_F(SerializerServiceTests, statisticsHistoryWithDeduplicatedColorTimelines)
     for (int i = 0; i < 5; ++i) {
         before._statistics.colors.emplace_back(createSample(toDouble(i) * 100));
     }
+    auto originalHistory = before._statistics;
 
     std::string serialized;
     ASSERT_TRUE(_serializerService->serializeSimulationToString(serialized, before));
+    compare(originalHistory, before._statistics);
+    std::string repeated;
+    ASSERT_TRUE(_serializerService->serializeSimulationToString(repeated, before));
+    EXPECT_EQ(serialized, repeated);
+    compare(originalHistory, before._statistics);
 
     SimulationDesc after;
     ASSERT_TRUE(_serializerService->deserializeSimulationFromString(after, serialized));
 
-    compare(before._statistics, after._statistics);
+    compare(originalHistory, after._statistics);
 }
 
 TEST_F(SerializerServiceTests, emptyStatisticsHistory)

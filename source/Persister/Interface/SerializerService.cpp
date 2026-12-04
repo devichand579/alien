@@ -2452,7 +2452,7 @@ namespace
         std::vector<std::vector<uint32_t>> colorBitsetGroups;  // Parallel to uniqueTimelines
     };
 
-    DeduplicatedColorTimelines deduplicateColorTimelines(std::unordered_map<uint32_t, ColorTimeline> const& colorTimelines)
+    DeduplicatedColorTimelines deduplicateColorTimelines(std::unordered_map<uint32_t, ColorTimeline>& colorTimelines)
     {
         DeduplicatedColorTimelines result;
         std::unordered_map<size_t, std::vector<size_t>> hashToUniqueIndices;
@@ -2466,7 +2466,7 @@ namespace
         std::sort(sortedColorBitsets.begin(), sortedColorBitsets.end());
 
         for (auto const colorBitset : sortedColorBitsets) {
-            auto const& timeline = colorTimelines.at(colorBitset);
+            auto& timeline = colorTimelines.at(colorBitset);
             auto& candidateIndices = hashToUniqueIndices[hashColorTimeline(timeline)];
 
             std::optional<size_t> matchIndex;
@@ -2478,7 +2478,7 @@ namespace
             }
             if (!matchIndex) {
                 matchIndex = result.uniqueTimelines.size();
-                result.uniqueTimelines.emplace_back(timeline);
+                result.uniqueTimelines.emplace_back(std::move(timeline));
                 result.colorBitsetGroups.emplace_back();
                 candidateIndices.emplace_back(*matchIndex);
             }
@@ -2724,17 +2724,22 @@ namespace cereal
     SPLIT_SERIALIZATION(LineageTimeline)
 
     template <class Archive>
+    void loadSave(SerializationTask task, Archive& ar, StatisticsTimelines& data)
+    {
+        auto scope = getSerializationScope(task, ar);
+        scope.addDesc(Id_StatisticsHistory_Overall, data.overallTimeline);
+        scope.addDesc(Id_StatisticsHistory_Lineages, data.lineageTimelines);
+    }
+    SPLIT_SERIALIZATION(StatisticsTimelines)
+
+    template <class Archive>
     void loadSave(SerializationTask task, Archive& ar, StatisticsHistoryData& data)
     {
         StatisticsTimelines timelines;
         if (task == SerializationTask::Save) {
             timelines = convertToTimelines(data);
         }
-        {
-            auto scope = getSerializationScope(task, ar);
-            scope.addDesc(Id_StatisticsHistory_Overall, timelines.overallTimeline);
-            scope.addDesc(Id_StatisticsHistory_Lineages, timelines.lineageTimelines);
-        }
+        loadSave(task, ar, timelines);
         if (task == SerializationTask::Load) {
             data = convertToStatisticsHistory(timelines);
         }
@@ -2758,12 +2763,17 @@ namespace
 
     auto constexpr Id_SimulationParameters_Encoded = 0;
 
-    StatisticsHistoryData selectStatisticsToSave(StatisticsHistoryData const& statistics, ContentDesc const& mainData)
+    StatisticsTimelines selectStatisticsTimelinesToSave(StatisticsHistoryData const& statistics, ContentDesc const& mainData)
     {
-        StatisticsHistoryData result;
-        result.colors = statistics.colors;
+        std::unordered_map<uint32_t, std::vector<LineageSample> const*> selectedLineages;
         for (auto const lineageId : selectLineagesToSave(statistics.lineages, countCreaturesByLineage(mainData))) {
-            result.lineages.emplace(lineageId, statistics.lineages.at(lineageId));
+            selectedLineages.emplace(lineageId, &statistics.lineages.at(lineageId));
+        }
+        StatisticsTimelines result;
+        result.overallTimeline = convertToTimeline(statistics.colors);
+        for (auto const& [lineageId, samples] : selectedLineages)
+        {
+            result.lineageTimelines.emplace(lineageId, convertToTimeline(*samples));
         }
         return result;
     }
@@ -2792,8 +2802,9 @@ namespace cereal
     void loadSave(SerializationTask task, Archive& ar, SimulationDesc& data, ContentDesc& content, StatisticsHistoryData const* borrowedStatistics = nullptr)
     {
         StatisticsHistoryData statistics;
+        StatisticsTimelines savedStatistics;
         if (task == SerializationTask::Save) {
-            statistics = selectStatisticsToSave(borrowedStatistics ? *borrowedStatistics : data._statistics, content);
+            savedStatistics = selectStatisticsTimelinesToSave(borrowedStatistics ? *borrowedStatistics : data._statistics, content);
         }
         {
             SimulationDesc defaultData;
@@ -2807,7 +2818,14 @@ namespace cereal
 
             scope.addDesc(Id_Simulation_SimulationParameters, data._simulationParameters);
             scope.addDesc(Id_Simulation_Content, content);
-            scope.addDesc(Id_Simulation_Statistics, statistics);
+            if (task == SerializationTask::Save)
+            {
+                scope.addDesc(Id_Simulation_Statistics, savedStatistics);
+            }
+            else
+            {
+                scope.addDesc(Id_Simulation_Statistics, statistics);
+            }
         }
         if (task == SerializationTask::Load) {
             data._statistics = std::move(statistics);

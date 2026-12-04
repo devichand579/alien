@@ -14,7 +14,29 @@ smooth large-world GUI rendering or hour-long stability.
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
-| Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. | Longer million-object validation, GUI recording stress, and reducing statistics-encoding scratch allocations. |
+| Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
+
+## Save-time statistics scratch
+
+Saving no longer clones the complete overall history and selected lineage sample
+vectors before converting them to encoded timelines. It converts directly from
+the original history, then moves unique temporary color timelines into the
+deduplication result. The caller's history remains unchanged. Final timeline
+columns still materialize in memory; this is not fully bounded history encoding.
+
+Six independent before/after fixtures matched the previous serializer byte for
+byte after decompression. They cover normal and borrowed saves, empty history,
+duplicate and unique color timelines, and histories exceeding the existing
+250-lineage save limit. The repeated-save regression also checks input history
+preservation. Persister primitive/serialization, Metal worker, and CLI integration
+groups passed with Metal API and shader validation.
+
+A guarded 806,537-object GPU check advanced eight steps and saved successfully,
+peaking at 3,124.8 MiB. Its output reloaded and saved again at zero steps, peaking
+at 2,083.0 MiB. Both stayed at normal memory pressure and added no swap. These
+checks establish save/reload correctness; they do not quantify the memory savings
+of this change. Reports and byte-compatibility fixtures are under
+`build-agent-tools/local-stability/save-scratch/`.
 
 ## Readback correctness
 
