@@ -55,8 +55,8 @@ illumination, source-light, shadow, and anti-aliasing shaders. The simulation's
 its upstream name even though the experimental backend traverses a hierarchy in
 compute shaders rather than using Vulkan hardware ray-query extensions.
 
-The physics remains on Metal. This is not yet a native Metal hardware ray-tracing
-renderer. The hierarchy uses GPU Morton ordering and a balanced bounding tree;
+In this mode, physics remains on Metal and lighting uses compute traversal.
+The hierarchy uses GPU Morton ordering and a balanced bounding tree;
 building and traversing it can still be slower than a hardware hierarchy. Its
 storage has a 512 MiB limit. If the requested lighting cannot be rendered,
 recording stops instead of silently encoding the raster fallback.
@@ -66,6 +66,20 @@ stops them at 20 GiB combined footprint, elevated system memory pressure, or mor
 than 256 MiB of added system swap. A guard stop can lose unsaved work. These checks
 reduce memory risk; they do not guarantee protection against GPU or driver faults.
 The ordinary `--gui` launcher does not enable this guard or compute lighting.
+
+## Experimental native Metal lighting
+
+```sh
+python3 tools/setup_macos_native_rt.py
+./tools/test_macos.sh --native-rt-gui
+```
+
+This separate opt-in mode uses a pinned experimental MoltenVK build to expose
+Metal hardware acceleration structures and ray queries. It runs the existing
+hardware lighting shaders. The launcher verifies the local driver and requires
+hardware support rather than falling back. The stable `--quality-gui` compute
+route remains available. Native setup and validation limits are described in
+[native Metal ray tracing](macos-native-ray-tracing.md).
 
 ## Reference and validation scope
 
@@ -80,8 +94,9 @@ Some public snapshots contain cells and energy particles but no fluid particles;
 they cannot reproduce fluid clouds merely by changing the renderer.
 
 Small-scene export and intersection checks do not establish sustained high-quality
-rendering of millions of objects. Native Metal acceleration, large-scene frame
-times, and matched NVIDIA/Mac image comparisons remain to be validated.
+rendering of millions of objects. The experimental native Metal backend has
+passed small/medium export checks; large-scene frame times, longer runs, and
+matched NVIDIA/Mac image comparisons remain to be validated.
 
 Verified on the M5 Pro: a 215,379-object Vortices-based lighting demo with 8,000
 added fluid particles exported 241 frames at 1920 x 1080 / 60 FPS while advancing

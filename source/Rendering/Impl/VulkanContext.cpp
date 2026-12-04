@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <ranges>
 #include <stdexcept>
@@ -68,6 +69,12 @@ void VulkanContext::setup(GLFWwindow* window, std::optional<GpuUuid> const& pref
     createDevice();
     createSampler();
     _active = true;
+    auto requireHardware = std::getenv("ALIEN_REQUIRE_HARDWARE_RAY_TRACING");
+    if (requireHardware != nullptr && std::strcmp(requireHardware, "1") == 0 && !_rayTracingSupported)
+    {
+        shutdown();
+        throw std::runtime_error("Native hardware ray tracing was requested but is unavailable on the selected graphics driver or GPU.");
+    }
 }
 
 void VulkanContext::shutdown()

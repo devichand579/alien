@@ -13,6 +13,13 @@ and GUI responsiveness. Active scene behavior must remain enabled; physics-only
 particle probes do not satisfy this target. Current large-scene checkpoints below
 are intermediate evidence, not completion of this target.
 
+The latest optimization status, including compact live rendering, unified
+geometry buffers, disk-backed history, streamed recording, and experimental
+native Metal ray tracing, is tracked in [macOS scale and memory optimization](macos-optimization.md).
+Native ray-tracing setup and its verified limits are in
+[experimental native Metal ray tracing](macos-native-ray-tracing.md). The dated
+checkpoints below remain historical evidence, not current completion claims.
+
 ## Current implementation
 
 The implementation provides a Metal physics engine, a GPU-independent build of

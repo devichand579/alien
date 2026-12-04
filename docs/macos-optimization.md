@@ -12,7 +12,7 @@ smooth large-world GUI rendering or hour-long stability.
 | Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes; full descriptions are materialized on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still refresh the description after each update. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. | Audit dense function proposals, result planes, and neural storage; preserve their per-object indexing until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
-| Hardware lighting | Experimental compute traversal reuses the existing lighting shaders. | Native Metal acceleration structures and hardware ray tracing, with matched image and frame-time comparisons. |
+| Hardware lighting | Existing hardware ray-query shaders run through a pinned experimental MoltenVK native Metal backend. The stable compute route remains available. | Acceleration-structure updates/refits, longer large-world validation, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. | Longer million-object validation, GUI recording stress, and reducing statistics-encoding scratch allocations. |
 
@@ -126,6 +126,21 @@ Reports and videos are under `build-agent-tools/local-stability/unified-geometry
 CPU extraction and its working geometry remain. This allocation change is not
 GPU geometry generation, Metal/Vulkan buffer interop, or native hardware ray
 tracing.
+
+## Native hardware ray tracing
+
+An opt-in launcher now selects a verified, pinned experimental MoltenVK build
+from [upstream PR #2771](https://github.com/KhronosGroup/MoltenVK/pull/2771).
+The M5 Pro exposes hardware acceleration structures and ray queries through it,
+allowing ALIEN's existing hardware renderer to run without replacing its shading
+model. All 17 rendering tests and short 1080p/60 FPS moving/close-up exports
+passed with Metal API/shader validation. A paired paused close-up flight measured
+55.41 dB PSNR between the decoded compute and native recordings.
+
+The native path used more memory in these short comparisons. Acceleration
+structures are still rebuilt, and this does not establish large-world or
+hour-long performance. Setup, provenance, measurements, and remaining limits
+are documented in [native Metal ray tracing](macos-native-ray-tracing.md).
 
 ## Disk-backed history
 
