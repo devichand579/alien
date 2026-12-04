@@ -55,8 +55,8 @@ To return to the stable compute-lighting route, start a new process with:
 ## Validation and current limits
 
 The M5 Pro exposed `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`, and
-ALIEN enabled its existing hardware renderer. All 17 rendering tests passed with
-Metal API and shader validation. The required-hardware policy rejected the
+ALIEN enabled its existing hardware renderer. All 19 rendering tests passed with
+Metal API and shader validation after adding refit and command-completion checks. The required-hardware policy rejected the
 stable driver, and the launcher rejected a missing installation before starting
 its child. The setup also rejected an incorrect archive hash and provenance.
 
@@ -74,14 +74,72 @@ physics. Native and compute export took 5.40 and 5.82 seconds, with peaks of
 across the flight, supporting close visual agreement rather than pixel identity.
 The comparison does not establish equivalence for every scene or camera.
 
-A larger native recording started with 806,537 objects, exported all 61 frames
+A wide-view native-driver recording started with 806,537 objects, exported all 61 frames
 at 1920 x 1080 / 60 FPS, and advanced 60 GPU steps in 12.75 seconds. Peak owned
 process footprint, including encoding, was 5,919.7 MiB (5.78 GiB). The 8 GiB test
 guard did not trigger; pressure stayed normal and swap did not grow. This is
 still only a one-second video and a short simulation, not long-run acceptance.
+Later instrumentation showed that this wide view needed no acceleration-structure
+builds; it is not a hardware ray-query throughput measurement.
 
-Current acceleration structures are rebuilt each frame. Efficient updates or
-refits, longer large-world camera flights, sustained million-object validation,
-and matching against NVIDIA output remain work to complete. CPU geometry
-extraction and asynchronous snapshot copies also remain. Local reports and
-recordings are in `build-agent-tools/local-stability/unified-geometry/`.
+## Acceleration-structure updates
+
+On the Mac native backend, the top-level structure now updates its existing
+single instance after the preceding GPU build completes. The bottom-level
+structure can refit when all three primitive counts and the exact active/inactive
+bitmask match the previous build. Close-up activity is derived from existing
+CPU upload views, including fluid exclusions and connection/triangle endpoints;
+it does not download GPU geometry. Shadows-only views retain full bottom-level
+builds because source-range culling can change primitive activity on the GPU.
+Missing required host views, nonfinite input positions, count/mask changes, new resources,
+and invalidated frames also retain full builds.
+
+At most 31 consecutive bottom-level refits are permitted before a periodic
+rebuild, limiting hierarchy degradation as objects move. Scratch allocation
+covers both build and update requirements. Command-buffer completion tokens
+prevent an aborted or unsubmitted recording from becoming a valid update source.
+The active masks use two packed, reused bit vectors proportional to the visible
+primitive count. External GPU-only geometry does not require a CPU readback just
+to qualify for this optimization. These rules follow the
+[Vulkan update restrictions](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdBuildAccelerationStructuresKHR.html).
+
+GPU checks compare refitted images with forced fresh builds within one RGB
+level. They cover movement, active/inactive transitions, primitive-count changes,
+periodic rebuilding, resource growth, empty worlds, fluid-only worlds, aborted
+command recordings, and fresh completion tracking when presentation is unavailable.
+The stable renderer regression groups also pass; native
+refits remain scoped to the Mac backend.
+
+A paired 61-frame paused close-up export took 5.43 seconds with the published
+build and 4.18 seconds with refits. Every decoded frame was pixel-identical.
+Sampled peaks were 2,524.4 and 2,763.1 MiB: this single comparison shows a speed
+benefit, not a memory saving. A separate fixed-camera moving simulation advanced
+60 GPU steps while exporting 61 frames. With the same update-capable resources,
+forcing all 132 bottom-level and 132 top-level operations to rebuild took
+6.45 seconds. The policy used 58 bottom builds / 74 updates and one top build /
+131 updates, taking 5.99 seconds. Peaks were 3,356.2 and 3,347.2 MiB. These are
+short single comparisons, including normal timing and allocation variation.
+
+An instrumented dense close-up of the 806,537-object world advanced 60 GPU steps
+and exported 61 frames. It traced up to 2,672 visible objects, 3,010 connections,
+and 690 triangles. The policy used 23 bottom builds / 109 updates and one top
+build / 131 updates. Recording took 13.33 seconds and peaked at 5,885.1 MiB.
+All these checks used Metal API/shader validation, kept normal memory pressure,
+and added no swap. The world population and the visible ray-query workload are
+different measurements.
+
+A longer dense-camera recording from that world completed 600 real GPU steps
+in 124.53 seconds of recording time and exported 601 frames at 1920 x 1080 /
+60 FPS. The policy used 211 bottom builds / 1,001 updates and one top build /
+1,211 updates; the visible ray scene reached 2,699 objects, 3,039 connections,
+and 690 triangles. Peak combined process footprint was 6,493.2 MiB (6.34 GiB),
+with normal pressure and no added swap. This is about two minutes of wall-clock
+validation and a ten-second video, not a two-minute video or hour-long
+acceptance. Physics advanced throughout, and no biological operators were
+disabled for these runs.
+
+Longer large-world camera flights, sustained million-object validation, and
+matching against NVIDIA output remain work to complete. CPU geometry extraction
+and asynchronous snapshot copies also remain. Local reports and recordings are
+in `build-agent-tools/local-stability/ray-refits/`, with earlier native-route
+checks in `build-agent-tools/local-stability/unified-geometry/`.

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <memory>
+#include <span>
 
 #include <Engine/Interface/GeometryBuffers.h>
 
@@ -32,6 +34,9 @@ public:
 
     bool usesDirectHostMemory() const;
     MemoryUsage getMemoryUsage() const;
+
+    // Borrows the current CPU upload until the next upload or reallocation; empty for external GPU-only geometry.
+    std::span<std::byte const> getHostData(GeometryBufferType type) const;
 
     bool isMemoryShareable() const override;
     SharedGeometryMemory shareMemory(GeometryBufferType type) override;

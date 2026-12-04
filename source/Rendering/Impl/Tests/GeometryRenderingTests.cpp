@@ -39,6 +39,48 @@ namespace
 {
     auto constexpr SIZE = 256;
 
+    VkResult VKAPI_CALL unavailablePresentation(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*)
+    {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+
+#if defined(__APPLE__)
+    struct AccelerationBuildCounts
+    {
+        uint32_t bottomBuilds = 0;
+        uint32_t bottomUpdates = 0;
+        uint32_t topBuilds = 0;
+        uint32_t topUpdates = 0;
+    };
+    PFN_vkCmdBuildAccelerationStructuresKHR originalAccelerationBuild = nullptr;
+    AccelerationBuildCounts accelerationBuildCounts;
+    bool forceFreshAccelerationBuilds = false;
+
+    void VKAPI_CALL observeAccelerationBuilds(VkCommandBuffer commands, uint32_t count,
+        VkAccelerationStructureBuildGeometryInfoKHR const* infos, VkAccelerationStructureBuildRangeInfoKHR const* const* ranges)
+    {
+        std::vector<VkAccelerationStructureBuildGeometryInfoKHR> builds(infos, infos + count);
+        for (auto& build : builds)
+        {
+            auto update = build.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            if (build.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+            {
+                ++(update ? accelerationBuildCounts.bottomUpdates : accelerationBuildCounts.bottomBuilds);
+            }
+            else
+            {
+                ++(update ? accelerationBuildCounts.topUpdates : accelerationBuildCounts.topBuilds);
+            }
+            if (forceFreshAccelerationBuilds)
+            {
+                build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+                build.srcAccelerationStructure = VK_NULL_HANDLE;
+            }
+        }
+        originalAccelerationBuild(commands, count, builds.data(), ranges);
+    }
+#endif
+
     class GeometryRenderingTests : public ::testing::Test
     {
     protected:
@@ -227,6 +269,132 @@ namespace
         }
     }
 
+    TEST_F(GeometryRenderingTests, CommandCompletionDoesNotReviveAbortedRecordings)
+    {
+        auto& context = VulkanContext::get();
+        std::shared_ptr<VulkanCommandBufferCompletion const> completed;
+        context.submitAndWait([&](VkCommandBuffer commands)
+        {
+            completed = context.getCommandBufferCompletion(commands);
+            ASSERT_NE(nullptr, completed);
+            EXPECT_FALSE(completed->completed);
+        });
+        ASSERT_NE(nullptr, completed);
+        EXPECT_TRUE(completed->completed);
+        std::shared_ptr<VulkanCommandBufferCompletion const> aborted;
+        EXPECT_THROW(context.submitAndWait([&](VkCommandBuffer commands)
+        {
+            aborted = context.getCommandBufferCompletion(commands);
+            throw std::runtime_error("Injected recording failure");
+        }), std::runtime_error);
+        ASSERT_NE(nullptr, aborted);
+        EXPECT_FALSE(aborted->completed);
+        context.submitAndWait([](VkCommandBuffer) {});
+        EXPECT_FALSE(aborted->completed);
+    }
+
+    TEST_F(GeometryRenderingTests, NativeRefitsMatchFreshBuildsAndRebuildWhenMasksOrCountsChange)
+    {
+#if !defined(__APPLE__)
+        GTEST_SKIP() << "Native refits are enabled for the experimental Mac backend.";
+#else
+        if (!VulkanContext::get().isRayTracingSupported())
+        {
+            GTEST_SKIP() << "This driver has no native ray-query support.";
+        }
+        originalAccelerationBuild = vkCmdBuildAccelerationStructuresKHR;
+        vkCmdBuildAccelerationStructuresKHR = observeAccelerationBuilds;
+        ExitScopeGuard restoreBuildFunction([]
+        {
+            vkCmdBuildAccelerationStructuresKHR = originalAccelerationBuild;
+            forceFreshAccelerationBuilds = false;
+        });
+        auto facade = std::make_shared<_SimulationFacadeImpl>();
+        _SimulationFacadeImpl::set(facade);
+        ExitScopeGuard closeSimulation([&]
+        {
+            facade->closeSimulation();
+            _SimulationFacadeImpl::set(nullptr);
+        });
+        SimulationParameters parameters;
+        parameters.hardwareRayTracing.value = true;
+        facade->newSimulation(0, {128, 128}, parameters);
+        auto imguiContext = ImGui::CreateContext();
+        ExitScopeGuard destroyContext([&] { ImGui::DestroyContext(imguiContext); });
+        auto font = ImGui::GetIO().Fonts->AddFontDefault();
+        unsigned char* pixels = nullptr;
+        int width = 0, height = 0;
+        ImGui::GetIO().Fonts->GetTexDataAsAlpha8(&pixels, &width, &height);
+        auto& renderer = SimulationRenderer::get();
+        ExitScopeGuard shutdownRenderer([&] { renderer.shutdown(); });
+        renderer.setup(font);
+        RenderView view{.viewSize = {SIZE, SIZE}, .zoomFactor = 8, .visibleWorldRect = {{0, 0}, {32, 32}}};
+        auto content = ContentDesc().addCreature({
+            ObjectDesc().id(101).pos({15, 15}).color(1).type(CellDesc().usableEnergy(180)),
+            ObjectDesc().id(102).pos({16, 15}).color(2).type(CellDesc().usableEnergy(180)),
+            ObjectDesc().id(103).pos({15.5f, 16}).color(3).type(CellDesc().usableEnergy(180))});
+        content.addConnection(101, 102).addConnection(102, 103).addConnection(103, 101);
+        content._objects.push_back(ObjectDesc().id(104).pos({20, 20}).type(FluidDesc().energy(120)));
+        auto capture = [&](bool expectedBottomUpdate)
+        {
+            accelerationBuildCounts = {};
+            auto actual = renderer.renderPicture(view);
+            EXPECT_EQ(expectedBottomUpdate ? 1 : 0, accelerationBuildCounts.bottomUpdates);
+            EXPECT_EQ(expectedBottomUpdate ? 0 : 1, accelerationBuildCounts.bottomBuilds);
+            forceFreshAccelerationBuilds = true;
+            auto reference = renderer.renderPicture(view);
+            forceFreshAccelerationBuilds = false;
+            ASSERT_EQ(reference.pixels.size(), actual.pixels.size());
+            for (size_t index = 0; index < actual.pixels.size(); ++index)
+            {
+                ASSERT_NEAR(reference.pixels.at(index), actual.pixels.at(index), 1) << "channel " << index;
+            }
+        };
+        facade->setSimulationData(content);
+        capture(false);
+        content._objects.at(0)._pos.x += 0.25f;
+        facade->setSimulationData(content);
+        capture(true);
+        EXPECT_GT(accelerationBuildCounts.topUpdates, 0);
+        content._objects.at(3)._type = SolidDesc().energy(120);
+        facade->setSimulationData(content);
+        capture(false);
+        content._objects.at(3)._type = FluidDesc().energy(120);
+        facade->setSimulationData(content);
+        capture(false);
+        content._objects.push_back(ObjectDesc().id(105).pos({22, 22}).type(FreeCellDesc().energy(100)));
+        facade->setSimulationData(content);
+        capture(false);
+        accelerationBuildCounts = {};
+        for (int frame = 0; frame < 34; ++frame)
+        {
+            renderer.renderPicture(view);
+        }
+        EXPECT_GT(accelerationBuildCounts.bottomUpdates, 0);
+        EXPECT_GT(accelerationBuildCounts.bottomBuilds, 0);
+        EXPECT_EQ(0, accelerationBuildCounts.topBuilds);
+        EXPECT_EQ(34, accelerationBuildCounts.topUpdates);
+        for (int index = 0; index < 4097; ++index)
+        {
+            content._objects.push_back(ObjectDesc().id(1000 + index)
+                .pos({1.0f + float(index % 64) * 0.4f, 1.0f + float(index / 64) * 0.4f}).type(FreeCellDesc().energy(80)));
+        }
+        facade->setSimulationData(content);
+        accelerationBuildCounts = {};
+        renderer.renderPicture(view);
+        EXPECT_EQ(1, accelerationBuildCounts.bottomBuilds);
+        EXPECT_EQ(1, accelerationBuildCounts.topBuilds);
+        EXPECT_EQ(0, accelerationBuildCounts.bottomUpdates);
+        EXPECT_EQ(0, accelerationBuildCounts.topUpdates);
+        facade->setSimulationData(ContentDesc{});
+        capture(false);
+        capture(true);
+        facade->setSimulationData(ContentDesc().objects({ObjectDesc().id(7000).pos({16, 16}).type(FluidDesc().energy(120))}));
+        capture(false);
+        capture(true);
+#endif
+    }
+
     TEST_F(GeometryRenderingTests, SnapshotUploadPreservesEveryPlaneThroughGrowthAndShrinkage)
     {
         auto originalInterop = GlobalSettings::get().isInterop();
@@ -402,28 +570,49 @@ namespace
             VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdClearColorImage(commandBuffer, image.image, image.layout, &color, 1, &range);
         });
-        for (bool complete : {false, true})
+        auto originalAcquire = vkAcquireNextImageKHR;
+        ExitScopeGuard restoreAcquire([&] { vkAcquireNextImageKHR = originalAcquire; });
+        std::shared_ptr<VulkanCommandBufferCompletion const> preceding;
+        for (bool presentationAvailable : {true, false})
         {
-            renderer.newFrame();
-            ImGui::NewFrame();
-            ImGui::Render();
-            renderer.drawScene([] {}, [&](VkCommandBuffer) -> VulkanImage& { return image; }, [complete] { return complete; });
-            renderer.captureScene(0);
-            renderer.render(ImGui::GetDrawData());
-            if (!complete)
+            vkAcquireNextImageKHR = presentationAvailable ? originalAcquire : unavailablePresentation;
+            for (bool complete : {false, true})
             {
-                EXPECT_THROW(renderer.fetchCapturedScene(), AlienException);
-                EXPECT_FALSE(renderer.fetchCapturedScene().has_value());
-            }
-            else
-            {
-                auto result = renderer.fetchCapturedScene();
-                ASSERT_TRUE(result.has_value());
-                EXPECT_EQ(IntVector2D(SIZE, SIZE), result->resolution);
-                EXPECT_EQ(SIZE * SIZE * PictureData::NumChannels, result->pixels.size());
-                EXPECT_NEAR(64, result->pixels.at(0), 1);
-                EXPECT_NEAR(128, result->pixels.at(1), 1);
-                EXPECT_NEAR(191, result->pixels.at(2), 1);
+                renderer.newFrame();
+                ImGui::NewFrame();
+                ImGui::Render();
+                std::shared_ptr<VulkanCommandBufferCompletion const> completion;
+                renderer.drawScene([] {}, [&](VkCommandBuffer commands) -> VulkanImage&
+                {
+                    completion = context.getCommandBufferCompletion(commands);
+                    EXPECT_NE(nullptr, completion);
+                    EXPECT_NE(preceding, completion);
+                    if (completion)
+                    {
+                        EXPECT_FALSE(completion->completed);
+                    }
+                    return image;
+                }, [complete] { return complete; });
+                renderer.captureScene(0);
+                renderer.render(ImGui::GetDrawData());
+                ASSERT_NE(nullptr, completion);
+                EXPECT_TRUE(completion->completed);
+                preceding = completion;
+                if (!complete)
+                {
+                    EXPECT_THROW(renderer.fetchCapturedScene(), AlienException);
+                    EXPECT_FALSE(renderer.fetchCapturedScene().has_value());
+                }
+                else
+                {
+                    auto result = renderer.fetchCapturedScene();
+                    ASSERT_TRUE(result.has_value());
+                    EXPECT_EQ(IntVector2D(SIZE, SIZE), result->resolution);
+                    EXPECT_EQ(SIZE * SIZE * PictureData::NumChannels, result->pixels.size());
+                    EXPECT_NEAR(64, result->pixels.at(0), 1);
+                    EXPECT_NEAR(128, result->pixels.at(1), 1);
+                    EXPECT_NEAR(191, result->pixels.at(2), 1);
+                }
             }
         }
     }

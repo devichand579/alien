@@ -102,6 +102,7 @@ void VulkanContext::shutdown()
         vkDestroyDebugUtilsMessengerEXT(_instance, _debugMessenger, nullptr);
     }
     vkDestroyInstance(_instance, nullptr);
+    _commandBufferCompletions.clear();
     _active = false;
 }
 
@@ -544,10 +545,15 @@ void VulkanContext::submitAndWait(std::function<void(VkCommandBuffer)> const& re
     };
     VkCommandBuffer commandBuffer;
     checkVkResult(vkAllocateCommandBuffers(_device, &allocateInfo, &commandBuffer), "vkAllocateCommandBuffers");
-    ExitScopeGuard freeCommandBuffer([&] { vkFreeCommandBuffers(_device, _commandPool, 1, &commandBuffer); });
+    ExitScopeGuard freeCommandBuffer([&]
+    {
+        forgetCommandBuffer(commandBuffer);
+        vkFreeCommandBuffers(_device, _commandPool, 1, &commandBuffer);
+    });
 
     VkCommandBufferBeginInfo beginInfo{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     checkVkResult(vkBeginCommandBuffer(commandBuffer, &beginInfo), "vkBeginCommandBuffer");
+    startCommandBufferTracking(commandBuffer);
     recordFunc(commandBuffer);
 
     // A fence alone does not make the results of copies visible to reads of mapped memory
@@ -570,6 +576,31 @@ void VulkanContext::submitAndWait(std::function<void(VkCommandBuffer)> const& re
     checkVkResult(vkResetFences(_device, 1, &_submitFence), "vkResetFences");
     checkVkResult(vkQueueSubmit(_queue, 1, &submitInfo, _submitFence), "vkQueueSubmit");
     checkVkResult(vkWaitForFences(_device, 1, &_submitFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    notifyCommandBufferCompleted(commandBuffer);
+}
+
+void VulkanContext::startCommandBufferTracking(VkCommandBuffer commandBuffer)
+{
+    _commandBufferCompletions[commandBuffer] = std::make_shared<VulkanCommandBufferCompletion>();
+}
+
+void VulkanContext::notifyCommandBufferCompleted(VkCommandBuffer commandBuffer)
+{
+    if (auto found = _commandBufferCompletions.find(commandBuffer); found != _commandBufferCompletions.end())
+    {
+        found->second->completed = true;
+    }
+}
+
+void VulkanContext::forgetCommandBuffer(VkCommandBuffer commandBuffer)
+{
+    _commandBufferCompletions.erase(commandBuffer);
+}
+
+std::shared_ptr<VulkanCommandBufferCompletion const> VulkanContext::getCommandBufferCompletion(VkCommandBuffer commandBuffer) const
+{
+    auto found = _commandBufferCompletions.find(commandBuffer);
+    return found == _commandBufferCompletions.end() ? nullptr : found->second;
 }
 
 void VulkanContext::waitIdle()

@@ -117,6 +117,11 @@ void VulkanFrameRenderer::shutdown()
     auto& context = VulkanContext::get();
     auto device = context.getDevice();
     context.waitIdle();
+    if (_frameSubmitted)
+    {
+        context.notifyCommandBufferCompleted(_commandBuffer);
+    }
+    context.forgetCommandBuffer(_commandBuffer);
     _frameSubmitted = false;
     _numRenderingsBeforeCapture.reset();
     _capturedScene.reset();
@@ -177,6 +182,7 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
     FrameProfileScope waitProfile("render.frame_wait");
     if (_frameSubmitted) {
         checkVkResult(vkWaitForFences(device, 1, &_frameFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        context.notifyCommandBufferCompleted(_commandBuffer);
         _frameSubmitted = false;
     }
     waitProfile.finish();
@@ -215,6 +221,7 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
     checkVkResult(vkResetCommandBuffer(_commandBuffer, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo beginInfo{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     checkVkResult(vkBeginCommandBuffer(_commandBuffer, &beginInfo), "vkBeginCommandBuffer");
+    context.startCommandBufferTracking(_commandBuffer);
 
     VulkanImage* sceneImage = nullptr;
     auto sceneCopied = false;
@@ -344,6 +351,7 @@ void VulkanFrameRenderer::render(ImDrawData* drawData)
     }
     if (sceneCopied) {
         checkVkResult(vkWaitForFences(device, 1, &_frameFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        context.notifyCommandBufferCompleted(_commandBuffer);
         _capturedScene = readCaptureBuffer();
     }
     context.advanceFrameNumber();
@@ -367,6 +375,7 @@ void VulkanFrameRenderer::renderFrameWithoutScreen()
         checkVkResult(vkResetCommandBuffer(_commandBuffer, 0), "vkResetCommandBuffer");
         VkCommandBufferBeginInfo beginInfo{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         checkVkResult(vkBeginCommandBuffer(_commandBuffer, &beginInfo), "vkBeginCommandBuffer");
+        context.startCommandBufferTracking(_commandBuffer);
         auto sceneCopied = copySceneIfCaptureDue(_scene->renderFunc(_commandBuffer));
         checkVkResult(vkEndCommandBuffer(_commandBuffer), "vkEndCommandBuffer");
 
@@ -377,6 +386,7 @@ void VulkanFrameRenderer::renderFrameWithoutScreen()
         _frameSubmitted = true;
         if (sceneCopied) {
             checkVkResult(vkWaitForFences(device, 1, &_frameFence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            context.notifyCommandBufferCompleted(_commandBuffer);
             _capturedScene = readCaptureBuffer();
         }
     }

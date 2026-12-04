@@ -1,8 +1,10 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <volk.h>
@@ -102,6 +104,11 @@ enum class VulkanMemory
 
 void checkVkResult(VkResult result, char const* operation);
 
+struct VulkanCommandBufferCompletion
+{
+    bool completed = false;
+};
+
 // Owns the Vulkan instance and device and provides the basic resource handling
 class VulkanContext
 {
@@ -148,6 +155,10 @@ public:
 
     // Records the commands into an own command buffer, submits it and waits for its completion
     void submitAndWait(std::function<void(VkCommandBuffer)> const& recordFunc);
+    void startCommandBufferTracking(VkCommandBuffer commandBuffer);
+    void notifyCommandBufferCompleted(VkCommandBuffer commandBuffer);
+    void forgetCommandBuffer(VkCommandBuffer commandBuffer);
+    std::shared_ptr<VulkanCommandBufferCompletion const> getCommandBufferCompletion(VkCommandBuffer commandBuffer) const;
     void waitIdle();
 
     // Waits for the GPU and destroys all resources whose destruction has been postponed
@@ -208,4 +219,5 @@ private:
         std::function<void()> destroyFunc;
     };
     std::vector<PendingDestruction> _pendingDestructions;
+    std::unordered_map<VkCommandBuffer, std::shared_ptr<VulkanCommandBufferCompletion>> _commandBufferCompletions;
 };

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include <Base/Definitions.h>
 #include <Base/GlobalSettings.h>
 
 namespace
@@ -34,6 +35,18 @@ _VulkanGeometryBuffers::MemoryUsage _VulkanGeometryBuffers::getMemoryUsage() con
         result.stagingBytes += buffer.allocationSize;
     }
     return result;
+}
+
+std::span<std::byte const> _VulkanGeometryBuffers::getHostData(GeometryBufferType type) const
+{
+    auto const& buffer = _directHostMemory ? _buffers.at(type) : _stagingBuffers.at(type);
+    if (buffer.mapped == nullptr)
+    {
+        return {};
+    }
+    auto size = GeometryBufferLayout::getNumElements(getNumObjects(), type) * GeometryBufferLayout::ElementSizes.at(type);
+    CHECK(size <= buffer.size);
+    return {static_cast<std::byte const*>(buffer.mapped), static_cast<size_t>(size)};
 }
 
 _VulkanGeometryBuffers::~_VulkanGeometryBuffers()
