@@ -11,7 +11,7 @@ bool AsyncGeometryTransfer::start(int sessionId, GeometryRequest const& request,
     }
     if (!_buffers || _bufferSessionId != sessionId)
     {
-        _buffers = _HostGeometryBuffers::create();
+        _buffers = _HostGeometryViewBuffers::create();
         _bufferSessionId = sessionId;
     }
     _pending = std::async(

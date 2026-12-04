@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <Engine/Interface/AsyncGeometryTransfer.h>
+#include <Engine/Interface/SimulationGeometryExtractor.h>
 
 namespace
 {
@@ -86,4 +87,28 @@ TEST(AsyncGeometryTransferTests, retainsProducerErrorsAndWaitsBeforeShutdown)
     transfer.finish();
     EXPECT_FALSE(transfer.isPending());
     EXPECT_EQ(1, failed.buffers->getNumObjects().locations);
+}
+
+TEST(AsyncGeometryTransferTests, CachedBorrowedSnapshotSurvivesNoOpProducerAndShutdown)
+{
+    AsyncGeometryTransfer transfer;
+    SimulationGeometryExtractor extractor;
+    ContentDesc scene;
+    scene._objects.push_back(ObjectDesc().id(1).pos({17, 19}).type(SolidDesc()));
+    SettingsForSimulation settings{128, 128, {}, {}};
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {128, 128}}};
+    transfer.start(7, request, [&](GeometryBuffers const& buffers, GeometryRequest const& request)
+    {
+        extractor.copy(buffers, scene, settings, 0, request);
+    });
+    auto first = awaitResult(transfer);
+    ASSERT_FALSE(first.exception);
+    EXPECT_FLOAT_EQ(17, first.buffers->getCellData().at(0).pos[0]);
+    transfer.start(7, request, [](GeometryBuffers const&, GeometryRequest const&) {});
+    auto cached = awaitResult(transfer);
+    EXPECT_EQ(first.buffers, cached.buffers);
+    EXPECT_FLOAT_EQ(17, cached.buffers->getCellData().at(0).pos[0]);
+    extractor.reset();
+    transfer.finish();
+    EXPECT_FLOAT_EQ(19, cached.buffers->getCellData().at(0).pos[1]);
 }

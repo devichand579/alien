@@ -123,12 +123,47 @@ namespace
         }
         MetalGeometrySource source(view, energyIds, selection, glow, energyOrder);
         auto expected = _HostGeometryBuffers::create();
-        auto result = _HostGeometryBuffers::create();
+        auto result = _HostGeometryViewBuffers::create();
         reference.updateScene(content);
         reference.copy(expected, content, settings, physics.getTimestep(), request, states);
         actual.copySource(result, source, settings, physics.getTimestep(), request);
         expectGeometryEqual(expected, result);
     }
+}
+
+TEST(MetalGeometrySourceTests, BorrowedSnapshotsSurviveLaterExtractionResetAndExtractorDestruction)
+{
+    auto content = richScene();
+    SettingsForSimulation settings{128, 128, {}, {}};
+    settings.simulationParameters.numLayers = 1;
+    settings.simulationParameters.backgroundColor.layerValues[0].enabled = true;
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {128, 128}}, .shadowGrid = {{0, 0}, 2, {64, 64}}};
+    auto retained = _HostGeometryViewBuffers::create();
+    auto expected = _HostGeometryBuffers::create();
+    auto next = _HostGeometryViewBuffers::create();
+    std::unordered_map<uint64_t, GeometryObjectState> states{
+        {1, {.selected = 1, .event = CellEvent_Attacked, .eventCounter = 1, .eventPosition = {21, 20}}},
+        {2, {.selected = 1, .event = CellEvent_Detonation, .eventCounter = 1}}};
+    {
+        SimulationGeometryExtractor extractor;
+        extractor.copy(expected, content, settings, 0, request, states);
+        extractor.copy(retained, content, settings, 0, request, states);
+        expectGeometryEqual(expected, retained);
+        for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
+        {
+            EXPECT_GT(GeometryBufferLayout::getNumElements(retained->getNumObjects(), type), 0) << type;
+        }
+        content._objects.at(0)._pos = {60, 60};
+        extractor.copy(next, content, settings, 1, request, states);
+        expectGeometryEqual(expected, retained);
+        extractor.copy(next, {}, settings, 2, request);
+        EXPECT_TRUE(next->getCellData().empty());
+        EXPECT_TRUE(next->getAttackEventData().empty());
+        expectGeometryEqual(expected, retained);
+        extractor.reset();
+        expectGeometryEqual(expected, retained);
+    }
+    expectGeometryEqual(expected, retained);
 }
 
 TEST(MetalGeometrySourceTests, LivePlanesPreserveAllGeometryAcrossColorsSelectionCameraAndSteps)

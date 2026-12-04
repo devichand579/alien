@@ -163,3 +163,72 @@ void _HostGeometryBuffers::reallocate(GeometryBufferType type, uint64_t sizeInBy
 {
     _buffers.at(type).resize(sizeInBytes);
 }
+
+GeometryBuffers _HostGeometryViewBuffers::create()
+{
+    return GeometryBuffers(new _HostGeometryViewBuffers());
+}
+
+bool _HostGeometryViewBuffers::isMemoryShareable() const
+{
+    return false;
+}
+
+SharedGeometryMemory _HostGeometryViewBuffers::shareMemory(GeometryBufferType type)
+{
+    throw std::runtime_error("Host geometry views cannot be shared with the GPU.");
+}
+
+void _HostGeometryViewBuffers::upload(GeometryBufferType type, void const* data, uint64_t sizeInBytes)
+{
+    auto& plane = _planes.at(type);
+    plane.owned.resize(sizeInBytes);
+    if (sizeInBytes != 0)
+    {
+        std::memcpy(plane.owned.data(), data, sizeInBytes);
+    }
+    plane.borrowed = {};
+    plane.owner.reset();
+}
+
+void _HostGeometryViewBuffers::download(GeometryBufferType type, void* data, uint64_t sizeInBytes) const
+{
+    auto const& plane = _planes.at(type);
+    auto source = plane.owner ? plane.borrowed : std::span<std::byte const>(plane.owned);
+    if (sizeInBytes > source.size())
+    {
+        throw std::out_of_range("Geometry download exceeds the available snapshot data.");
+    }
+    if (sizeInBytes != 0)
+    {
+        std::memcpy(data, source.data(), sizeInBytes);
+    }
+}
+
+void _HostGeometryViewBuffers::borrowData(GeometryBufferType type, std::span<std::byte const> data, std::shared_ptr<void const> owner)
+{
+    if (!data.empty() && !owner)
+    {
+        throw std::invalid_argument("Borrowed geometry requires a lifetime owner.");
+    }
+    auto& plane = _planes.at(type);
+    std::vector<std::byte>().swap(plane.owned);
+    plane.borrowed = data;
+    plane.owner = std::move(owner);
+}
+
+void _HostGeometryViewBuffers::clearBorrowedData()
+{
+    for (auto& plane : _planes)
+    {
+        plane.borrowed = {};
+        plane.owner.reset();
+    }
+}
+
+void _HostGeometryViewBuffers::reallocate(GeometryBufferType type, uint64_t sizeInBytes)
+{
+    auto& plane = _planes.at(type);
+    plane.borrowed = {};
+    plane.owner.reset();
+}

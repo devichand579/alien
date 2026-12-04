@@ -11,7 +11,7 @@ smooth large-world GUI rendering or hour-long stability.
 | --- | --- | --- |
 | Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes. Unselected running worlds release their CPU object cache and reconstruct it on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still retain and refresh the full description after each update. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads use packed slots, a shared exact default, and recycled birth slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
-| Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
+| Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. Duplicate staging allocations and staging-to-device copies are removed. Asynchronous frames retain immutable extraction vectors instead of copying them to another host allocation. | GPU geometry generation and removal of the remaining CPU working buffers and final host-to-Vulkan copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
@@ -37,6 +37,43 @@ at 2,083.0 MiB. Both stayed at normal memory pressure and added no swap. These
 checks establish save/reload correctness; they do not quantify the memory savings
 of this change. Reports and byte-compatibility fixtures are under
 `build-agent-tools/local-stability/save-scratch/`.
+
+## Asynchronous geometry snapshots
+
+The live Mac renderer's asynchronous transfer retains the extractor's final
+geometry vectors through shared lifetime owners. It no longer allocates and
+copies a second host snapshot. The consumer still copies into the mapped Vulkan
+buffers before starting another transfer. Ordinary uploads from other producers
+continue to own their input, including temporary stack data.
+
+An extractor detaches its output storage when another snapshot retains it.
+Reusing the same consumed destination releases the previous owners before
+extraction, allowing its vector capacity to be reused. Retained snapshots survive
+other destinations, scene changes, extractor reset, and destruction. A producer
+that has no new geometry leaves its cached snapshot available; this matters for
+TPS restrictions and unsuccessful nonblocking worker-lock attempts.
+
+The full Mac build and five focused CTest groups passed with Metal API and shader
+validation: interface, native rendering (19 cases), worker, geometry transfer,
+and selection facade. Tests cover all ten geometry planes, lifetime isolation,
+ordinary upload ownership, cached asynchronous frames, coloring modes, camera
+changes, selection, and GPU births.
+
+Guarded before/after checks started with 806,537 objects. Each advanced 16 GPU
+steps and prepared full-world asynchronous geometry. GPU readback matched the
+source snapshot at the first and last steps, checking about 95.9 million bytes
+per run. Sampled peaks were 3,138.3 and 3,120.3 MiB. Separate native-lighting checks
+used the actual asynchronous renderer, 1080p targets, camera pan/zoom, and a
+10-TPS restriction. Both advanced 33 GPU steps; the new path rendered 176 frames
+at a sampled peak of 3,587.9 MiB. All checks kept normal memory pressure and added
+no swap.
+
+These are short correctness checks. Concurrent compilation and validation were
+enabled, so their timings do not establish a throughput improvement or sustained
+60-FPS interaction. The small peak-footprint differences also do not measure the
+entire removed allocation: loading and other retained workspace dominate these
+peaks. Reports and independent prior-library probes are under
+`build-agent-tools/local-stability/geometry-views/`.
 
 ## Readback correctness
 

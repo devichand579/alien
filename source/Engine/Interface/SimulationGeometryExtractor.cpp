@@ -201,7 +201,7 @@ namespace
             shadows.clear();
         }
 
-        void upload(GeometryBuffers const& buffers, ShadowGridLayout const& shadowLayout) const
+        void upload(GeometryBuffers const& buffers, ShadowGridLayout const& shadowLayout, std::shared_ptr<GeometryData const> const& owner) const
         {
             buffers->updateNumObjects(
                 {.objects = objects.size(),
@@ -215,11 +215,19 @@ namespace
                  .detonationEventVertices = detonations.size(),
                  .shadowGridNodes = shadows.size()},
                 shadowLayout);
+            auto views = dynamic_cast<_HostGeometryViewBuffers*>(buffers.get());
             auto copy = [&](GeometryBufferType type, auto const& data)
             {
                 if (!data.empty())
                 {
-                    buffers->upload(type, data.data(), data.size() * sizeof(data.front()));
+                    if (views)
+                    {
+                        views->borrowData(type, std::as_bytes(std::span(data)), owner);
+                    }
+                    else
+                    {
+                        buffers->upload(type, data.data(), data.size() * sizeof(data.front()));
+                    }
                 }
             };
             copy(GeometryBufferType_Objects, objects);
@@ -249,10 +257,19 @@ namespace
         std::vector<size_t> connectionIndices;
         boost::unordered_flat_map<uint64_t, size_t> indices;
         boost::unordered_flat_map<uint64_t, CreatureDesc const*> creatures;
-        GeometryData data;
+        std::shared_ptr<GeometryData> data = std::make_shared<GeometryData>();
         std::vector<RealVector2D> positions;
         std::vector<RealVector2D> nextPositions;
         std::vector<FluidParticleVertexData> orderedFluids;
+
+        GeometryData& writableData()
+        {
+            if (data.use_count() != 1)
+            {
+                data = std::make_shared<GeometryData>();
+            }
+            return *data;
+        }
 
         void clear()
         {
@@ -260,7 +277,7 @@ namespace
             connectionIndices.clear();
             indices.clear();
             creatures.clear();
-            data.clear();
+            data->clear();
             positions.clear();
             nextPositions.clear();
             orderedFluids.clear();
@@ -284,7 +301,7 @@ namespace
             , objects(workspace.objects)
             , connectionIndices(workspace.connectionIndices)
             , indices(workspace.indices)
-            , data(workspace.data)
+            , data(workspace.writableData())
             , positions(workspace.positions)
             , nextPositions(workspace.nextPositions)
             , orderedFluids(workspace.orderedFluids)
@@ -915,6 +932,10 @@ void SimulationGeometryExtractor::copySource(
     {
         _workspace = std::make_unique<Workspace>();
     }
+    if (auto views = dynamic_cast<_HostGeometryViewBuffers*>(buffers.get()))
+    {
+        views->clearBorrowedData();
+    }
     Extraction extraction(scene, settings, timestep, request, _workspace->geometry);
     auto& output = extraction.data;
     clearLiveFlags();
@@ -1031,5 +1052,5 @@ void SimulationGeometryExtractor::copySource(
     extraction.connections();
     extraction.locations();
     extraction.shadowGrid();
-    output.upload(buffers, request.shadowGrid);
+    output.upload(buffers, request.shadowGrid, _workspace->geometry.data);
 }
