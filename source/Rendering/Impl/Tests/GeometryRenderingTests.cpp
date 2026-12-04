@@ -233,73 +233,147 @@ namespace
         GlobalSettings::get().setInterop(false);
         ExitScopeGuard restoreInterop([&] { GlobalSettings::get().setInterop(originalInterop); });
         auto source = _HostGeometryBuffers::create();
-        auto destination = _VulkanGeometryBuffers::create();
-        auto& context = VulkanContext::get();
-        for (uint64_t count : {3u, 100003u, 0u, 7u})
+        for (auto mode : {_VulkanGeometryBuffers::UploadMode::Automatic, _VulkanGeometryBuffers::UploadMode::Staged})
         {
-            SCOPED_TRACE(count);
-            NumRenderObjects counts{};
-            ShadowGridLayout shadow{};
-            if (count != 0)
+            SCOPED_TRACE(int(mode));
+            auto destination = _VulkanGeometryBuffers::create(mode);
+            auto& context = VulkanContext::get();
+            for (uint64_t count : {3u, 100003u, 0u, 7u})
             {
-                counts = {.objects = count, .fluidParticles = count / 2 + 1, .locations = count / 100 + 1, .lineIndices = count * 2,
-                    .triangleIndices = count * 3, .selectedObjects = count / 100 + 1, .connectionArrowVertices = 6,
-                    .attackEventVertices = 9, .detonationEventVertices = 2, .shadowGridNodes = 4};
-                shadow = {.origin = {13, 17}, .nodeDistance = 2, .size = {2, 2}};
-            }
-            source->updateNumObjects(counts, shadow);
-            std::array<std::vector<uint8_t>, GeometryBufferType_Count> expected;
-            std::array<VulkanBuffer, GeometryBufferType_Count> readback{};
-            for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
-            {
-                auto bytes = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
-                auto& data = expected.at(type);
-                data.resize(bytes);
-                for (size_t index = 0; index < data.size(); ++index)
+                SCOPED_TRACE(count);
+                NumRenderObjects counts{};
+                ShadowGridLayout shadow{};
+                if (count != 0)
                 {
-                    data.at(index) = static_cast<uint8_t>(index * 17 + type * 31 + count);
+                    counts = {.objects = count, .fluidParticles = count / 2 + 1, .locations = count / 100 + 1, .lineIndices = count * 2,
+                        .triangleIndices = count * 3, .selectedObjects = count / 100 + 1, .connectionArrowVertices = 6,
+                        .attackEventVertices = 9, .detonationEventVertices = 2, .shadowGridNodes = 4};
+                    shadow = {.origin = {13, 17}, .nodeDistance = 2, .size = {2, 2}};
                 }
-                if (bytes != 0)
-                {
-                    source->upload(type, data.data(), bytes);
-                    readback.at(type) = context.createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VulkanMemory::HostReadback);
-                    buffers.push_back(readback.at(type));
-                }
-            }
-            destination->copyFrom(*source);
-            EXPECT_EQ(shadow.size, destination->getShadowGridLayout().size);
-            EXPECT_FLOAT_EQ(shadow.nodeDistance, destination->getShadowGridLayout().nodeDistance);
-            context.submitAndWait([&](VkCommandBuffer commandBuffer)
-            {
-                destination->prepareForRendering(commandBuffer);
-                VkMemoryBarrier2 barrier{
-                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-                    .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
-                VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
-                vkCmdPipelineBarrier2(commandBuffer, &dependency);
+                source->updateNumObjects(counts, shadow);
+                std::array<std::vector<uint8_t>, GeometryBufferType_Count> expected;
+                std::array<VulkanBuffer, GeometryBufferType_Count> readback{};
                 for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
                 {
-                    auto bytes = expected.at(type).size();
+                    auto bytes = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
+                    auto& data = expected.at(type);
+                    data.resize(bytes);
+                    for (size_t index = 0; index < data.size(); ++index)
+                    {
+                        data.at(index) = static_cast<uint8_t>(index * 17 + type * 31 + count);
+                    }
                     if (bytes != 0)
                     {
-                        VkBufferCopy copy{.size = bytes};
-                        vkCmdCopyBuffer(commandBuffer, destination->getBuffer(type), readback.at(type).buffer, 1, &copy);
+                        source->upload(type, data.data(), bytes);
+                        readback.at(type) = context.createBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VulkanMemory::HostReadback);
+                        buffers.push_back(readback.at(type));
                     }
                 }
-            });
-            for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
-            {
-                EXPECT_EQ(GeometryBufferLayout::getNumElements(counts, type), GeometryBufferLayout::getNumElements(destination->getNumObjects(), type));
-                auto const& data = expected.at(type);
-                if (!data.empty())
+                destination->copyFrom(*source);
+                auto memory = destination->getMemoryUsage();
+                EXPECT_GT(memory.geometryBytes, 0);
+                if (destination->usesDirectHostMemory())
                 {
-                    EXPECT_EQ(0, std::memcmp(data.data(), readback.at(type).mapped, data.size())) << "plane " << type;
+                    EXPECT_EQ(0, memory.stagingBytes);
+                }
+                else
+                {
+                    EXPECT_GT(memory.stagingBytes, 0);
+                }
+                EXPECT_EQ(shadow.size, destination->getShadowGridLayout().size);
+                EXPECT_FLOAT_EQ(shadow.nodeDistance, destination->getShadowGridLayout().nodeDistance);
+                context.submitAndWait([&](VkCommandBuffer commandBuffer)
+                {
+                    destination->prepareForRendering(commandBuffer);
+                    VkMemoryBarrier2 barrier{
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                        .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                        .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+                    VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &barrier};
+                    vkCmdPipelineBarrier2(commandBuffer, &dependency);
+                    for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
+                    {
+                        auto bytes = expected.at(type).size();
+                        if (bytes != 0)
+                        {
+                            VkBufferCopy copy{.size = bytes};
+                            vkCmdCopyBuffer(commandBuffer, destination->getBuffer(type), readback.at(type).buffer, 1, &copy);
+                        }
+                    }
+                });
+                for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
+                {
+                    EXPECT_EQ(GeometryBufferLayout::getNumElements(counts, type), GeometryBufferLayout::getNumElements(destination->getNumObjects(), type));
+                    auto const& data = expected.at(type);
+                    if (!data.empty())
+                    {
+                        EXPECT_EQ(0, std::memcmp(data.data(), readback.at(type).mapped, data.size())) << "plane " << type;
+                    }
                 }
             }
         }
+    }
+
+    TEST_F(GeometryRenderingTests, DirectHostGeometryMatchesStagedPixelsAcrossUpdatesAndGrowth)
+    {
+#if !defined(__APPLE__)
+        GTEST_SKIP() << "Direct host geometry is enabled automatically on supported Apple integrated GPUs.";
+#else
+        auto originalInterop = GlobalSettings::get().isInterop();
+        GlobalSettings::get().setInterop(false);
+        ExitScopeGuard restoreInterop([&] { GlobalSettings::get().setInterop(originalInterop); });
+        auto direct = _VulkanGeometryBuffers::create(_VulkanGeometryBuffers::UploadMode::DirectHost);
+        auto staged = _VulkanGeometryBuffers::create(_VulkanGeometryBuffers::UploadMode::Staged);
+        EXPECT_TRUE(direct->usesDirectHostMemory());
+        EXPECT_FALSE(staged->usesDirectHostMemory());
+        auto shader = createShader(ShaderSources::Triangle);
+        auto& context = VulkanContext::get();
+        int frame = 0;
+        for (uint32_t count : {3u, 100003u, 0u, 3u})
+        {
+            SCOPED_TRACE(count);
+            auto base = count == 0 ? 0 : count - 3;
+            std::vector<ObjectVertexData> vertices(count);
+            std::array<uint32_t, 3> indices{base, base + 1, base + 2};
+            if (count != 0)
+            {
+                vertices.at(base) = {{2.0f + frame, 2.0f, 0.1f}, {1.0f, 0.2f, 0.1f}, 0, 0, 0};
+                vertices.at(base + 1) = {{13.0f, 3.0f + frame, 0.2f}, {0.2f, 1.0f, 0.1f}, 0, 0, 0};
+                vertices.at(base + 2) = {{7.0f, 13.0f, 0.3f}, {0.1f, 0.2f, 1.0f}, 0, 0, 0};
+            }
+            std::vector<uint8_t> reference;
+            for (auto const& destination : {staged, direct})
+            {
+                destination->updateNumObjects({.objects = count, .triangleIndices = count == 0 ? 0u : 3u});
+                if (count != 0)
+                {
+                    destination->upload(GeometryBufferType_Objects, vertices.data(), vertices.size() * sizeof(ObjectVertexData));
+                    destination->upload(GeometryBufferType_TriangleIndices, indices.data(), sizeof(indices));
+                }
+                context.submitAndWait([&](VkCommandBuffer commands) { destination->prepareForRendering(commands); });
+                auto pixels = render(shader, {.vertexLayout = VertexLayout::Objects}, destination->getBuffer(GeometryBufferType_Objects),
+                    count == 0 ? 0 : 3, destination->getBuffer(GeometryBufferType_TriangleIndices));
+                if (count != 0)
+                {
+                    expectVisible(pixels);
+                }
+                if (destination == staged)
+                {
+                    reference = std::move(pixels);
+                }
+                else
+                {
+                    EXPECT_EQ(reference, pixels);
+                }
+            }
+            EXPECT_GT(staged->getMemoryUsage().stagingBytes, 0);
+            EXPECT_EQ(0, direct->getMemoryUsage().stagingBytes);
+            EXPECT_EQ(staged->getMemoryUsage().geometryBytes, direct->getMemoryUsage().geometryBytes);
+            ++frame;
+        }
+#endif
     }
 
     TEST_F(GeometryRenderingTests, CaptureRejectsReducedQualityAndRecovers)

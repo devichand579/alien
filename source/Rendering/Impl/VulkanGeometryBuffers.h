@@ -10,23 +10,39 @@
 class _VulkanGeometryBuffers;
 using VulkanGeometryBuffers = std::shared_ptr<_VulkanGeometryBuffers>;
 
-// Geometry buffers in device local memory. The GPU engine either writes into them directly or the data arrives over a staging buffer.
+// Device-local geometry, populated through engine interop, unified host mapping, or a staging buffer.
 class _VulkanGeometryBuffers : public _GeometryBuffers
 {
 public:
-    static VulkanGeometryBuffers create();
+    enum class UploadMode
+    {
+        Automatic,
+        Staged,
+        DirectHost,
+    };
+
+    struct MemoryUsage
+    {
+        uint64_t geometryBytes = 0;
+        uint64_t stagingBytes = 0;
+    };
+
+    static VulkanGeometryBuffers create(UploadMode uploadMode = UploadMode::Automatic);
     ~_VulkanGeometryBuffers() override;
+
+    bool usesDirectHostMemory() const;
+    MemoryUsage getMemoryUsage() const;
 
     bool isMemoryShareable() const override;
     SharedGeometryMemory shareMemory(GeometryBufferType type) override;
 
+    // Complete prior GPU reads before uploads or copyFrom overwrite mapped geometry.
     void upload(GeometryBufferType type, void const* data, uint64_t sizeInBytes) override;
     void download(GeometryBufferType type, void* data, uint64_t sizeInBytes) const override;
 
     void copyFrom(_GeometryBuffers const& source);
 
-    // Copies the uploaded data to the device local buffers. Shared memory needs no barrier since the GPU engine has finished writing it when
-    // the frame is submitted.
+    // Makes host writes or staged copies visible to the geometry consumers.
     void prepareForRendering(VkCommandBuffer commandBuffer);
 
     VkBuffer getBuffer(GeometryBufferType type) const;
@@ -35,9 +51,10 @@ protected:
     void reallocate(GeometryBufferType type, uint64_t sizeInBytes) override;
 
 private:
-    _VulkanGeometryBuffers();
+    explicit _VulkanGeometryBuffers(UploadMode uploadMode);
 
     bool _shareable = false;
+    bool _directHostMemory = false;
     std::array<VulkanBuffer, GeometryBufferType_Count> _buffers;
     std::array<VulkanBuffer, GeometryBufferType_Count> _stagingBuffers;
     std::array<uint64_t, GeometryBufferType_Count> _pendingUploadSizes = {};

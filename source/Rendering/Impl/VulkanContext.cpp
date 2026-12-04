@@ -201,8 +201,12 @@ VulkanBuffer VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags u
         VkMemoryRequirements requirements;
         vkGetBufferMemoryRequirements(_device, result.buffer, &requirements);
 
-        auto hostVisible = memory == VulkanMemory::HostVisible || memory == VulkanMemory::HostReadback;
+        auto hostVisible = memory == VulkanMemory::HostVisible || memory == VulkanMemory::HostReadback || memory == VulkanMemory::DeviceLocalHostVisible;
         auto properties = hostVisible ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        if (memory == VulkanMemory::DeviceLocalHostVisible)
+        {
+            properties |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        }
         auto cachedMemoryType = memory == VulkanMemory::HostReadback
             ? tryFindMemoryType(requirements.memoryTypeBits, properties | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
             : std::nullopt;

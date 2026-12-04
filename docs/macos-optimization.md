@@ -11,7 +11,7 @@ smooth large-world GUI rendering or hour-long stability.
 | --- | --- | --- |
 | Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes; full descriptions are materialized on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still refresh the description after each update. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. | Audit dense function proposals, result planes, and neural storage; preserve their per-object indexing until it is explicitly redesigned. |
-| Rendering transfers | Asynchronous snapshots download directly into mapped Vulkan staging memory, removing an intermediate vector and copy for each plane. | Direct shared GPU geometry and removal of the remaining staging-to-device transfer. |
+| Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
 | Hardware lighting | Experimental compute traversal reuses the existing lighting shaders. | Native Metal acceleration structures and hardware ray tracing, with matched image and frame-time comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. | Longer million-object validation, GUI recording stress, and reducing statistics-encoding scratch allocations. |
@@ -84,6 +84,48 @@ kept normal memory pressure and added no swap. Correctness and recording checks
 used Metal API and shader validation; timing comparisons disabled validation.
 Reports are under `build-agent-tools/local-stability/statistics-cache/` and
 `build-agent-tools/local-stability/larger-scenes/`.
+
+## Unified geometry buffers
+
+On supported Apple integrated GPUs, the renderer now allocates geometry from a
+memory type that is device-local, host-visible, and host-coherent. Uploads and
+asynchronous snapshots write directly into the buffers used for vertex, index,
+and storage reads. There is no second Vulkan staging allocation or subsequent
+staging-to-device copy. Other automatic configurations retain the staged or
+external-engine-interop paths. Explicit staged and direct modes support paired
+correctness checks.
+
+The frame renderer waits for its preceding frame before updating geometry;
+offscreen pictures also wait for prior work. This ordering prevents host writes
+from overwriting geometry still being read by the GPU. Submission and an
+explicit host-write-to-geometry-read barrier make the mapped writes visible to
+rendering. The allocation follows the [Vulkan unified-memory guidance](https://docs.vulkan.org/guide/latest/memory_allocation.html)
+and [host-write synchronization rules](https://docs.vulkan.org/guide/latest/synchronization_examples.html).
+
+A guarded check loaded the 806,537-object resource-139 world, advanced eight
+real Metal GPU steps, and extracted 806,523 visible objects. Both allocation
+modes consumed 97,608,720 bytes for their retained geometry buffers. The staged
+mode required another 97,608,720 bytes; the direct mode required zero staging
+bytes. That removes 93.09 MiB of duplicate allocation for this view. GPU copies
+back to host verified 94,085,056 geometry bytes across both modes. The sampled
+process peak, including the paired verification and readbacks, was 4,437.3 MiB;
+pressure stayed normal and no swap was added.
+
+All 17 rendering tests passed with Metal API/shader validation. Tests compare
+staged and mapped triangle-rendering pixels exactly through updates, allocation
+growth, clearing, and reuse, and verify all ten geometry planes through GPU
+readback. A 215,379-object camera-flight recording exported 61 frames at
+1920 x 1080 / 60 FPS and advanced 60 GPU timesteps. The staged and mapped runs
+completed in 8.61 and 7.21 seconds, with sampled peaks of 3,497.9 and 3,392.1 MiB.
+These are single short runs with ordinary timing/allocation variation; the
+allocation figures above are the direct evidence of the removed duplication.
+The independent recordings are not pixel-identical stochastic replays. A
+window resize preserved the output dimensions, framing, and recording state.
+Reports and videos are under `build-agent-tools/local-stability/unified-geometry/`.
+
+CPU extraction and its working geometry remain. This allocation change is not
+GPU geometry generation, Metal/Vulkan buffer interop, or native hardware ray
+tracing.
 
 ## Disk-backed history
 

@@ -94,6 +94,7 @@ enum class VulkanMemory
     DeviceLocal,
     DeviceLocalShareable,
     HostVisible,
+    DeviceLocalHostVisible,
 
     // Host visible memory that is cached on the host if possible, so that reading results back is fast
     HostReadback,
