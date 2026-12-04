@@ -138,7 +138,26 @@ validation and a ten-second video, not a two-minute video or hour-long
 acceptance. Physics advanced throughout, and no biological operators were
 disabled for these runs.
 
-Longer large-world camera flights, sustained million-object validation, and
+After sharing emission scratch, a tiled 1,613,074-object world completed a short
+60-step native recording in 23.86 seconds, with a 9,243.7 MiB sampled process peak.
+The longer check completed 600 real GPU steps in 225.91 seconds and exported
+601 frames at 1920 x 1080 / 60 FPS. Its peak, including the encoder, was
+10,353.7 MiB (10.11 GiB); pressure stayed normal and no swap was added. All 601
+frames decoded successfully. It traced up to 2,935 visible objects, 3,520
+connections, and 1,037 triangles, with 360 bottom-level builds / 852 updates and
+one top-level build / 1,211 updates. The fixed dense camera and a window resize
+retained the recording dimensions. This is about 3.8 minutes of wall time and
+a ten-second video, with a million-object global physics workload and a smaller
+visible ray scene.
+
+A subsequent 2,419,611-object short trial did not complete: the memory-pressure
+guard stopped it after 15.33 seconds at a sampled peak of 11,586.2 MiB
+(11.31 GiB), before the 16 GiB process ceiling. System pressure reached warning;
+swap did not grow. This trial is not a validated 2.42-million-object native
+recording. Both larger trials and their resource reports are under
+`build-agent-tools/local-stability/emission-scratch/`.
+
+Longer large-world camera flights, sustained multi-million-object validation, and
 matching against NVIDIA output remain work to complete. CPU geometry extraction
 and asynchronous snapshot copies also remain. Local reports and recordings are
 in `build-agent-tools/local-stability/ray-refits/`, with earlier native-route

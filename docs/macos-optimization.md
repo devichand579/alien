@@ -210,6 +210,14 @@ with normal pressure and no added swap. The world population differs from the
 visible ray workload. This is two-minute validation, not million-object
 hour-long acceptance.
 
+With the shared emission scratch, native validation subsequently reached a
+1,613,074-object world for 600 real GPU steps over 225.91 seconds. The 601-frame
+1080p/60 FPS export decoded successfully; combined peak memory was 10.11 GiB,
+pressure stayed normal, and swap did not grow. A 2,419,611-object short trial
+then reached warning pressure at 11.31 GiB and the guard stopped it before the
+16 GiB process ceiling. Larger native acceptance remains incomplete; increasing
+the ceiling alone does not address system memory pressure.
+
 ## Disk-backed history
 
 Undo and flashback snapshots stream the existing binary/Zstandard encoding into
