@@ -186,11 +186,51 @@ are under `build-agent-tools/local-stability/cpu-scene-retention/`, with prefix
 The next memory/throughput targets remain dense specialized planes and geometry
 production. Neural-network storage uses 312 bytes per object, about 720 MiB at
 this initial population before growth spare, including default networks for
-non-cell objects. Object compaction also allocates temporary scratch/output
-buffers and moves these dense planes. Reusing completed compaction buffers and
-packing specialized payloads need correctness and timing checks; their benefit
-has not yet been measured. GPU geometry generation and selective inspection
-remain incomplete.
+non-cell objects. The version used for this soak also allocated temporary
+scratch/output buffers during object compaction; the following change bounds
+that workspace. Packing specialized payloads and reducing the dense planes
+moved during compaction still need implementation and measurement. GPU geometry
+generation and selective inspection remain incomplete.
+
+## Bounded object compaction
+
+Object removal now reuses one scratch allocation of at most 16 MiB for both
+per-object planes and particle/connection compaction. It no longer allocates
+whole-capacity replacement particle and connection arrays for each removal
+step. Uploading a different world releases the retained scratch allocation.
+
+The connection pass captures a source chunk before restoring its surviving
+objects and connections. Stable survivor offsets and fixed six-connection
+slots ensure that restoration cannot overwrite the next unread source chunk.
+Connection index remapping, angle accumulation around removed neighbors, and
+zeroed unused connection slots retain the previous behavior. GPU completion
+still precedes publishing the new object count or exposing borrowed views.
+
+The 270,000-object regression crosses both neural-plane and connection scratch
+boundaries, with sparse and large-prefix removal patterns. It checks every
+surviving object's identity, motion, energy, neural network/activity, connection
+index/angle/distance, and unused slots. A subsequent removal consumes the entire
+remaining cohort using the same retained scratch allocation.
+
+All 45 Metal CTest groups passed with API and shader validation enabled,
+including reference capture and comparison against the saved CUDA results.
+The suite peaked at 6,375.5 MiB, with normal pressure and no added swap.
+
+A paired native dense-view recording started with 806,537 objects and advanced
+60 GPU steps while exporting 61 frames at 1080p/60 FPS. The baseline used the
+published worker and 64 MiB scratch plus full particle/connection replacements;
+the new path used the bounded shared scratch. With API/shader validation off
+and profiling on, sampled combined peaks were 5,420.6 versus 4,691.5 MiB.
+Recording phases took 11.29 versus 10.19 seconds, and mean measured physics
+times were 76.72 versus 72.03 ms. Both runs kept normal pressure and added no
+swap. All 61 frames from each export decoded successfully. All 19 native
+rendering tests also passed with API/shader validation, normal pressure, and
+no added swap. These are single short comparisons, not sustained performance
+guarantees or proof of identical independent stochastic trajectories. A subsequent
+2,419,611-object baseline attempt stopped on warning system memory pressure
+before completing its first GPU step, at a sampled 7,618.7 MiB process peak.
+Swap did not increase. No large paired result is claimed for this change. Reports are under
+`build-agent-tools/local-stability/compaction-scratch/`.
 
 ## Shared emission scratch
 

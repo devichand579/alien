@@ -329,21 +329,32 @@ kernel void restoreCompactedObjectPlane(
 kernel void compactObjectConnections(
     device const Particle* inputParticles [[buffer(0)]],
     device const Connection* inputConnections [[buffer(1)]],
-    device Particle* particles [[buffer(2)]],
-    device Connection* connections [[buffer(3)]],
-    device const uint* live [[buffer(4)]],
-    device const uint* offsets [[buffer(5)]],
-    device atomic_uint* counters [[buffer(6)]],
-    constant ObjectCompactionParameters& arguments [[buffer(7)]],
+    device uint* scratch [[buffer(2)]],
+    device const uint* live [[buffer(3)]],
+    device const uint* offsets [[buffer(4)]],
+    device atomic_uint* counters [[buffer(5)]],
+    constant ObjectCompactionParameters& arguments [[buffer(6)]],
     uint index [[thread_position_in_grid]])
 {
-    if (index >= arguments.count || live[index] == 0)
+    if (index >= arguments.count - arguments.sourceStart)
+    {
+        return;
+    }
+    index += arguments.sourceStart;
+    if (live[index] == 0)
     {
         return;
     }
     auto object = inputParticles[index];
     auto destination = offsets[index];
-    auto start = destination * CONNECTION_LIMIT;
+    auto localDestination = destination - offsets[arguments.sourceStart];
+    auto start = localDestination * CONNECTION_LIMIT;
+    auto particles = reinterpret_cast<device Particle*>(scratch);
+    auto connections = reinterpret_cast<device Connection*>(scratch + arguments.strideWords);
+    for (uint i = 0; i < CONNECTION_LIMIT; ++i)
+    {
+        connections[start + i] = {};
+    }
     uint remaining = 0;
     float carried = 0.0f;
     for (uint i = 0; i < object.connectionCount; ++i)
@@ -365,10 +376,35 @@ kernel void compactObjectConnections(
     {
         connections[start].angleFromPrevious += carried;
     }
-    object.connectionStart = start;
+    object.connectionStart = destination * CONNECTION_LIMIT;
     object.connectionCount = remaining;
-    particles[destination] = object;
+    particles[localDestination] = object;
     atomic_fetch_add_explicit(&counters[7], remaining, memory_order_relaxed);
+}
+
+kernel void restoreCompactedObjectConnections(
+    device const uint* scratch [[buffer(0)]],
+    device Particle* particles [[buffer(1)]],
+    device Connection* connections [[buffer(2)]],
+    device const uint* live [[buffer(3)]],
+    device const uint* offsets [[buffer(4)]],
+    constant ObjectCompactionParameters& arguments [[buffer(5)]],
+    uint index [[thread_position_in_grid]])
+{
+    auto destinationStart = offsets[arguments.sourceStart];
+    auto last = arguments.count - 1u;
+    auto count = offsets[last] + live[last] - destinationStart;
+    if (index < count)
+    {
+        auto inputParticles = reinterpret_cast<device const Particle*>(scratch);
+        auto inputConnections = reinterpret_cast<device const Connection*>(scratch + arguments.strideWords);
+        auto destination = destinationStart + index;
+        particles[destination] = inputParticles[index];
+        for (uint i = 0; i < CONNECTION_LIMIT; ++i)
+        {
+            connections[destination * CONNECTION_LIMIT + i] = inputConnections[index * CONNECTION_LIMIT + i];
+        }
+    }
 }
 
 kernel void countCompactedCellFunctions(

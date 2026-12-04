@@ -834,6 +834,7 @@ namespace AlienMetal
         id<MTLBuffer> objectSurvivorFlags;
         id<MTLBuffer> compactedSensorFlags;
         id<MTLBuffer> compactedCounters;
+        id<MTLBuffer> objectCompactionScratch;
         id<MTLBuffer> removalCount;
         id<MTLBuffer> removalRandomStates;
         // Emission proposal stages finish before the next producer starts; packed outputs stay separate until compaction.
@@ -853,6 +854,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> scatterObjectPlanePipeline;
         id<MTLComputePipelineState> restoreCompactedObjectPlanePipeline;
         id<MTLComputePipelineState> compactConnectionsPipeline;
+        id<MTLComputePipelineState> restoreCompactedConnectionsPipeline;
         id<MTLComputePipelineState> countCompactedFunctionsPipeline;
         id<MTLComputePipelineState> indexCompactedSensorsPipeline;
         id<MTLComputePipelineState> invalidateCompactedTagsPipeline;
@@ -1253,6 +1255,7 @@ namespace AlienMetal
             scatterObjectPlanePipeline = makePipeline(library, @"scatterObjectPlane");
             restoreCompactedObjectPlanePipeline = makePipeline(library, @"restoreCompactedObjectPlane");
             compactConnectionsPipeline = makePipeline(library, @"compactObjectConnections");
+            restoreCompactedConnectionsPipeline = makePipeline(library, @"restoreCompactedObjectConnections");
             countCompactedFunctionsPipeline = makePipeline(library, @"countCompactedCellFunctions");
             indexCompactedSensorsPipeline = makePipeline(library, @"indexCompactedSensors");
             invalidateCompactedTagsPipeline = makePipeline(library, @"invalidateCompactedSensorTags");
@@ -2403,6 +2406,7 @@ namespace AlienMetal
             liveConnectionCount = incomingCount;
             parameters.particleCount = UInt(source.size());
             objectCapacity = parameters.particleCount;
+            objectCompactionScratch = nil;
             parameters.connectionCount = UInt(sourceConnections.size());
             parameters.fusionCandidateCapacity = candidateCapacity;
             graphUpdateStats = {};
@@ -4142,8 +4146,14 @@ namespace AlienMetal
                 scratchBytes = std::max(scratchBytes, std::size_t(originalCount) * plane.stride);
                 planeBytes += (*plane.target).length;
             }
-            constexpr std::size_t MAX_COMPACTION_SCRATCH_BYTES = 64 * 1024 * 1024;
-            auto scratch = makeBuffer(std::min(scratchBytes, MAX_COMPACTION_SCRATCH_BYTES));
+            constexpr std::size_t MAX_COMPACTION_SCRATCH_BYTES = 16 * 1024 * 1024;
+            constexpr std::size_t CONNECTION_COMPACTION_STRIDE = sizeof(Particle) + CONNECTION_LIMIT * sizeof(Connection);
+            scratchBytes = std::min(std::max(scratchBytes, std::size_t(originalCount) * CONNECTION_COMPACTION_STRIDE), MAX_COMPACTION_SCRATCH_BYTES);
+            if (objectCompactionScratch.length < scratchBytes)
+            {
+                objectCompactionScratch = makeBuffer(scratchBytes);
+            }
+            auto scratch = objectCompactionScratch;
             if (profileSteps)
             {
                 std::clog << "metal_object_compaction_profile timestep=" << timestep << " removed=" << pendingObjectRemovals
@@ -4171,25 +4181,31 @@ namespace AlienMetal
                     start += count;
                 }
             }
-            auto newParticles = makeBuffer(particles.length);
-            auto newConnections = makeBuffer(connections.length);
-            auto blit = [commands blitCommandEncoder];
-            if (blit == nil)
-            {
-                throw std::runtime_error("Could not create a Metal object compaction encoder");
-            }
-            [blit fillBuffer:newConnections range:NSMakeRange(0, newConnections.length) value:0];
-            [blit endEncoding];
             std::memset(compactedCounters.contents, 0, 8 * sizeof(UInt));
-            encodeArguments(
-                commands,
-                compactConnectionsPipeline,
-                originalCount,
-                {particles, connections, newParticles, newConnections, objectSurvivorFlags, objectOffsets, compactedCounters},
-                arguments);
+            auto connectionChunkCapacity = UInt(scratch.length / CONNECTION_COMPACTION_STRIDE);
+            // Fixed connection slots and stable offsets keep each restored chunk before unread source objects.
+            for (UInt start = 0; start < originalCount && newCount != 0;)
+            {
+                auto count = std::min(connectionChunkCapacity, originalCount - start);
+                auto chunkArguments = arguments;
+                chunkArguments.count = start + count;
+                chunkArguments.sourceStart = start;
+                chunkArguments.strideWords = UInt(std::size_t(connectionChunkCapacity) * sizeof(Particle) / sizeof(UInt));
+                encodeArguments(
+                    commands,
+                    compactConnectionsPipeline,
+                    count,
+                    {particles, connections, scratch, objectSurvivorFlags, objectOffsets, compactedCounters},
+                    chunkArguments);
+                encodeArguments(
+                    commands,
+                    restoreCompactedConnectionsPipeline,
+                    count,
+                    {scratch, particles, connections, objectSurvivorFlags, objectOffsets},
+                    chunkArguments);
+                start += count;
+            }
             complete(commands);
-            particles = newParticles;
-            connections = newConnections;
             parameters.particleCount = newCount;
             parameters.connectionCount = newCount * CONNECTION_LIMIT;
             parameters.fusionCandidateCapacity = enableFusion ? 1000 + newCount / 2 : 0;

@@ -288,7 +288,10 @@ namespace
         config.cellDeathProbability.fill(1);
         std::vector<NeuralNetworkData> networks(COUNT);
         std::vector<NeuralStateData> neural(COUNT);
+        std::vector<Connection> connections;
+        std::vector<UInt> survivorIndices(COUNT, INVALID_INDEX);
         auto removed = [removePrefix](UInt index) { return removePrefix ? index < 220000 : index % 17 == 0; };
+        UInt survivorCount = 0;
         for (UInt i = 0; i < COUNT; ++i)
         {
             scene.particles.at(i).position = {20 + 2 * float(i % 512), 20 + 2 * float(i / 512)};
@@ -298,9 +301,16 @@ namespace
             networks.at(i).biases[0] = float(i % 32) * 0.125f;
             neural.at(i).activity.signals[0] = float(i % 16) * 0.125f;
             neural.at(i).activity.memory[0] = float(i % 8) * 0.25f;
+            scene.particles.at(i).connectionStart = i;
+            scene.particles.at(i).connectionCount = 1;
+            connections.push_back({i ^ 1u, 2.0f, 360.0f});
+            if (!removed(i))
+            {
+                survivorIndices.at(i) = survivorCount++;
+            }
         }
         MetalPhysics physics(config);
-        physics.setParticles(scene.particles, {}, scene.properties, scene.energies, scene.cells, scene.creatures, networks, neural);
+        physics.setParticles(scene.particles, connections, scene.properties, scene.energies, scene.cells, scene.creatures, networks, neural);
         physics.setEnergyParticles({}, {}, COUNT + 1);
         physics.step();
         auto view = physics.getSceneView();
@@ -322,12 +332,34 @@ namespace
                 "Compaction lost a surviving neural network");
             require(std::memcmp(&view.neuralStates[destination], &neural.at(i), sizeof(NeuralStateData)) == 0,
                 "Compaction lost surviving neural activity");
+            auto const& particle = view.particles[destination];
+            require(particle.connectionStart == destination * CONNECTION_LIMIT, "Compaction changed the canonical connection range");
+            require(particle.connectionCount == (removed(i ^ 1u) ? 0u : 1u), "Compaction retained a dead connection or dropped a live one");
+            if (particle.connectionCount != 0)
+            {
+                auto const& connection = view.connections[particle.connectionStart];
+                require(connection.particleIndex == survivorIndices.at(i ^ 1u), "Compaction remapped a connection to the wrong object");
+                near(connection.distance, 2.0f);
+                near(connection.angleFromPrevious, 360.0f);
+            }
+            for (UInt j = particle.connectionCount; j < CONNECTION_LIMIT; ++j)
+            {
+                auto const& unused = view.connections[particle.connectionStart + j];
+                require(unused.particleIndex == 0 && unused.distance == 0 && unused.angleFromPrevious == 0,
+                    "Compaction left stale data in unused connection slots");
+            }
             ++destination;
         }
         require(destination == view.particles.size(), "Compaction retained a dead object or dropped a live object");
         require(view.energies.size() == COUNT - destination, "Compaction lost death energy particles");
         physics.step();
         require(physics.getObjectIds().size() == destination, "Compacted objects did not survive the next timestep");
+        config.minCellEnergy.fill(150);
+        physics.updateSettings(config);
+        physics.step();
+        auto empty = physics.getSceneView();
+        require(empty.particles.empty() && empty.connections.empty(), "Reused compaction scratch did not remove the remaining cohort");
+        require(physics.getEnergyParticles().size() == COUNT, "Repeated compaction lost death energy particles");
     }
 
     void largeCompactionPreservesEverySurvivingPlaneWithSharedScratch()
