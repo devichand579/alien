@@ -7,17 +7,8 @@
 #include <Data/Descs.h>
 
 #include "GeometryBuffers.h"
+#include "GeometrySceneSource.h"
 #include "SettingsForSimulation.h"
-
-struct GeometryObjectState
-{
-    uint8_t selected = 0;
-    CellEvent event = CellEvent_No;
-    uint8_t eventCounter = 0;
-    RealVector2D eventPosition;
-    uint8_t highlightIntensity = 0;
-    float signal = 0;
-};
 
 class SimulationGeometryExtractor
 {
@@ -31,6 +22,12 @@ public:
 
     void reset(ContentDesc const& scene = {});
     void updateScene(ContentDesc const& scene);
+    void copySource(
+        GeometryBuffers const& buffers,
+        GeometrySceneSource const& scene,
+        SettingsForSimulation const& settings,
+        uint64_t timestep,
+        GeometryRequest const& request);
     void copy(
         GeometryBuffers const& buffers,
         ContentDesc const& scene,

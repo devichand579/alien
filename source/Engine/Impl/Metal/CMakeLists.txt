@@ -327,7 +327,7 @@ if(TARGET Data)
     target_compile_options(EngineMetalScene PRIVATE -Werror)
     target_sources(EngineMetalScene PRIVATE MetalConstructorGenome.h MetalCellFunctionConverter.h MetalGenomeConverter.h)
 
-    add_library(EngineMetalWorker MetalSimulationWorker.cpp MetalStatisticsCollector.cpp MetalStatisticsCollector.h)
+    add_library(EngineMetalWorker MetalSimulationWorker.cpp MetalStatisticsCollector.cpp MetalStatisticsCollector.h MetalGeometrySource.cpp MetalGeometrySource.h)
     target_link_libraries(EngineMetalWorker PUBLIC EngineMetalScene EngineFacade)
     target_compile_options(EngineMetalWorker PRIVATE -Werror)
 
@@ -340,7 +340,7 @@ if(TARGET Data)
     target_link_libraries(MetalGeometryTests PRIVATE EngineMetalWorker EngineTestData GTest::GTest GTest::Main)
     add_test(NAME MetalGeometryTests COMMAND MetalGeometryTests)
 
-    add_executable(MetalGeometryTransferTests ../Facade/Tests/GeometryTransferTests.cpp Tests/MetalGeometryCacheTests.cpp Tests/TemporalSnapshotTests.cpp)
+    add_executable(MetalGeometryTransferTests ../Facade/Tests/GeometryTransferTests.cpp Tests/MetalGeometryCacheTests.cpp Tests/MetalGeometrySourceTests.cpp Tests/TemporalSnapshotTests.cpp)
     target_link_libraries(MetalGeometryTransferTests PRIVATE EngineMetalWorker GTest::GTest GTest::Main)
     add_test(NAME MetalGeometryTransferTests COMMAND MetalGeometryTransferTests)
 

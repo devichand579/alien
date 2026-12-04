@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <Engine/Interface/SimulationSelection.h>
 #include <Engine/Interface/StatisticsHistoryService.h>
 
+#include "MetalGeometrySource.h"
 #include "MetalPhysics.h"
 #include "MetalPhysicsSettingsConverter.h"
 #include "MetalSceneConverter.h"
@@ -377,7 +379,17 @@ namespace AlienMetal
                 description._genomes = content._genomes;
             }
             description = readScene(*physics, std::move(description));
+            // Fluid glow is static description metadata, not a Metal simulation plane.
+            std::unordered_map<uint64_t, float> fluidGlow;
+            for (auto const& object : description._objects)
+            {
+                if (object.getObjectType() == ObjectType_Fluid && std::bit_cast<uint32_t>(object.getFluidRef()._glow) != 0)
+                {
+                    fluidGlow.emplace(object._id, object.getFluidRef()._glow);
+                }
+            }
             auto totals = eventTotals();
+            _fluidGlow = std::move(fluidGlow);
             _physics = std::move(physics);
             _description = std::move(description);
             _sceneDirty = false;
@@ -422,6 +434,12 @@ namespace AlienMetal
         void updateHostServices()
         {
             _geometryDirty = true;
+            _geometryEnergyOrder.clear();
+            _geometryEnergyOrder.reserve(_description._energies.size());
+            for (auto const& energy : _description._energies)
+            {
+                _geometryEnergyOrder.push_back(energy._id);
+            }
             _geometryExtractor.updateScene(_description);
             _selection.retainLiveEntities(_description);
             refreshSelection();
@@ -447,10 +465,13 @@ namespace AlienMetal
                 ++steps;
             } while (steps < limit && (!allowPause || !_pauseRequested.load()) && std::chrono::steady_clock::now() - start < HOST_REFRESH_BUDGET);
             auto physicsComplete = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
             if (_selectionShallowData.numClusterCells != 0 || _selectionShallowData.numEnergyParticles != 0)
             {
                 refreshScene();
+            }
+            else
+            {
+                _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
             }
             if (_physics->getTimestep() % 10 == 0)
             {
@@ -480,6 +501,8 @@ namespace AlienMetal
         bool _previewForced = false;
         SettingsForSimulation _settingsForSimulation{};
         ContentDesc _description;
+        std::unordered_map<uint64_t, float> _fluidGlow;
+        std::vector<uint64_t> _geometryEnergyOrder;
         bool _sceneDirty = false;
         SimulationGeometryExtractor _geometryExtractor;
         SimulationSelection _selection;
@@ -520,6 +543,8 @@ namespace AlienMetal
         _settingsForSimulation = _settings;
         _physics = std::move(physics);
         _description = {};
+        _fluidGlow.clear();
+        _geometryEnergyOrder.clear();
         _sceneDirty = false;
         _geometryExtractor.reset();
         _geometryDirty = true;
@@ -583,48 +608,12 @@ namespace AlienMetal
             && previous.shadowGrid.nodeDistance == request.shadowGrid.nodeDistance && previous.shadowGrid.size == request.shadowGrid.size;
         if (_geometryDirty || _renderedBuffers.lock() != geometryBuffers || !sameRequest)
         {
-            refreshScene();
             auto view = _physics->getSceneView();
-            if (view.objectEnergies.size() != view.neuralStates.size() || view.objectEnergies.size() != view.properties.size())
-            {
-                throw std::logic_error("Metal geometry state does not match the live object IDs");
-            }
-            std::unordered_map<uint64_t, GeometryObjectState> states;
-            for (size_t i = 0; i < view.objectEnergies.size(); ++i)
-            {
-                auto id = view.objectEnergies[i].id;
-                auto selected = _selection.getObjectSelection(id);
-                // Cell render state is already synchronized into the description.
-                if (selected == 0 && view.properties[i].type == CELL_PARTICLE)
-                {
-                    continue;
-                }
-                auto const& state = view.neuralStates[i];
-                if (selected == 0 && state.event == CELL_EVENT_NONE && state.eventCounter == 0 && state.highlightIntensity == 0
-                    && state.activity.signals[0] == 0)
-                {
-                    continue;
-                }
-                states.emplace(
-                    id,
-                    GeometryObjectState{
-                        .selected = selected,
-                        .event = CellEvent(state.event),
-                        .eventCounter = static_cast<uint8_t>(state.eventCounter),
-                        .eventPosition = {state.eventPosition.x, state.eventPosition.y},
-                        .highlightIntensity = static_cast<uint8_t>(state.highlightIntensity),
-                        .signal = state.activity.signals[0]});
-            }
-            for (auto const& energy : _description._energies)
-            {
-                if (auto selected = _selection.getEnergySelection(energy._id); selected != 0)
-                {
-                    states.emplace(energy._id, GeometryObjectState{.selected = selected});
-                }
-            }
+            auto energyIds = _physics->getEnergyIds();
+            MetalGeometrySource source(view, energyIds, _selection, _fluidGlow, _geometryEnergyOrder);
             auto settings = _settingsForSimulation;
             settings.simulationParameters = currentParameters();
-            _geometryExtractor.copy(geometryBuffers, _description, settings, _physics->getTimestep(), request, states);
+            _geometryExtractor.copySource(geometryBuffers, source, settings, _physics->getTimestep(), request);
             _renderedBuffers = geometryBuffers;
             _renderedRequest = request;
             _geometryDirty = false;

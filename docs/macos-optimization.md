@@ -9,7 +9,7 @@ smooth large-world GUI rendering or hour-long stability.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Simulation readback | Statistics scan shared Metal planes directly. Full descriptions are materialized on demand for rendering, saving, inspection, and selection. | GPU statistics reduction, selective inspection, and geometry extraction without a full CPU description. Active selections still refresh the description after each update. |
+| Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes; full descriptions are materialized on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still refresh the description after each update. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. | Audit dense function proposals, result planes, and neural storage; preserve their per-object indexing until it is explicitly redesigned. |
 | Rendering transfers | Asynchronous snapshots download directly into mapped Vulkan staging memory, removing an intermediate vector and copy for each plane. | Direct shared GPU geometry and removal of the remaining staging-to-device transfer. |
 | Hardware lighting | Experimental compute traversal reuses the existing lighting shaders. | Native Metal acceleration structures and hardware ray tracing, with matched image and frame-time comparisons. |
@@ -20,7 +20,9 @@ smooth large-world GUI rendering or hour-long stability.
 
 Physics remains authoritative on the GPU. Statistics/history do not require a
 complete `ContentDesc`. The worker marks its CPU description dirty after GPU
-steps and refreshes it before any reader consumes it. History retains its
+steps and refreshes it before a full-scene reader consumes it. Rendering reads
+completed shared Metal planes directly while the worker holds its simulation
+lock; it does not mark the CPU description current. History retains its
 ten-timestep sampling boundaries; pause requests remain checked between steps.
 
 A cell first observed after several GPU steps may belong to a creature whose
@@ -29,6 +31,59 @@ genome can select the wrong node or exceed the new gene length. Full Metal
 readback therefore initializes unseen cells from their live function, neural,
 and constructor planes. Constructor branch counts occupy an existing reserved
 word, preserving the cell-state layout size and physics calculations.
+
+## Compact live rendering and statistics
+
+Live geometry now uses a borrowed source containing only the fields that affect
+rendering: positions, velocities, energies, colors, connection indices and
+weights, creature/lineage IDs, events, activity, and selection. It uses the same
+geometry extraction, smoothing, topology, culling, shadow-grid, and shading math
+as the full-description path. Neural networks and genome descriptions are not
+rebuilt to draw a frame. Static fluid-glow metadata stays in a small ID cache;
+energy-particle draw order is retained across GPU compaction and births.
+
+Statistics cache each creature's lineage accumulator and count its genome once
+per creature, removing repeated per-cell map/hash lookups. Encounter order,
+energy sums, representative-cell selection, signed metadata, and event totals
+remain covered by the independent descriptor-based statistics collector.
+
+A guarded comparison started from the same 806,537-object resource-139 fixture
+and executed 32 real GPU steps. Both rendering-preparation runs used the same
+optimized statistics collector; the baseline worker and geometry extractor were
+compiled from the previously published commit.
+
+| Measurement | Full CPU scene before rendering | Compact live source |
+| --- | ---: | ---: |
+| 32-step wall time including full-world geometry preparation | 20.624 s | 11.275 s |
+| Sampled peak process footprint | 4,196.1 MiB | 4,165.7 MiB |
+
+This is a single short comparison. It measures simulation and geometry
+preparation into host buffers, excluding the graphics draw/presentation. It
+shows a substantial preparation-speed improvement and only a small peak-memory
+change; it does not establish smooth live FPS. CPU geometry work and the cold
+CPU scene retained for future readback still consume memory.
+
+In a separate 32-step headless comparison, the statistics work at the final
+update fell from about 17 ms to 8.6 ms; wall time fell from 3.154 s to 2.730 s.
+Both finished with 806,538 objects and 14,322 energy particles. These are short
+GPU runs, not sustained throughput guarantees.
+
+An independent geometry implementation from the published commit matched
+392,699,648 bytes across all ten geometry planes, eight GPU steps, and 24 camera
+views of the 806,537-object fixture. Padding bytes in detonation records were
+excluded. Small GPU tests also cover all coloring modes, selection weights,
+fluid glow including negative zero, events, activity, camera changes, newborn
+cells, invalid planes/connections, and energy compaction ordering.
+
+A private-window camera-flight check advanced 60 GPU timesteps and exported
+61 frames at 1920 x 1080 / 60 FPS from a 215,379-object starting world. It
+completed in 7.59 seconds and peaked at 3,519.2 MiB, including the encoder. A
+window resize preserved the recording dimensions and framing. This is offline
+60-FPS output, not live 60-FPS simulation. Large-run checks and this recording
+kept normal memory pressure and added no swap. Correctness and recording checks
+used Metal API and shader validation; timing comparisons disabled validation.
+Reports are under `build-agent-tools/local-stability/statistics-cache/` and
+`build-agent-tools/local-stability/larger-scenes/`.
 
 ## Disk-backed history
 

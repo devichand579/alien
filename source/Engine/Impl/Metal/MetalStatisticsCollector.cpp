@@ -176,10 +176,14 @@ namespace AlienMetal
         {
             genomes.emplace(genome.id, &genome);
         }
-        std::vector<bool> countedCreatures(scene.creatureStates.size());
+        struct LineageState
+        {
+            LineageStatisticsEntry statistics;
+            int maxGeneration = 0;
+        };
+        std::vector<LineageState*> creatureLineages(scene.creatureStates.size());
         std::unordered_set<UInt64> countedGenomes;
-        std::map<UInt, LineageStatisticsEntry> lineages;
-        std::unordered_map<UInt, int> maxGenerations;
+        std::map<UInt, LineageState> lineages;
         for (std::size_t i = 0; i < count; ++i)
         {
             auto const& property = scene.properties[i];
@@ -223,39 +227,41 @@ namespace AlienMetal
             }
             auto const& creature = scene.creatureStates[creatureIndex];
             auto generation = std::bit_cast<int>(creature.generation);
-            auto& lineage = lineages[creature.lineageId];
-            lineage.lineageId = creature.lineageId;
-            lineage.sumCreatureEnergy += energy;
-            if (!countedCreatures.at(creatureIndex))
+            auto& state = creatureLineages.at(creatureIndex);
+            if (state == nullptr)
             {
-                countedCreatures.at(creatureIndex) = true;
+                state = &lineages[creature.lineageId];
+                auto& lineage = state->statistics;
+                lineage.lineageId = creature.lineageId;
                 ++lineage.numCreatures;
                 lineage.sumCreatureCells += std::bit_cast<int>(creature.numCells);
                 lineage.sumCreatureGenerations += generation;
-            }
-            if (lineage.representativeCellId == 0 || generation > maxGenerations[creature.lineageId])
-            {
-                maxGenerations[creature.lineageId] = generation;
-                lineage.representativeCellId = objectEnergy.id;
-            }
-            if (countedGenomes.insert(creature.genomeId).second)
-            {
-                auto const& genome = *genomes.at(creature.genomeId);
-                if (std::uint64_t(genome.nodeStart) + genome.nodeCount > scene.genomeNodes.size())
+                if (countedGenomes.insert(creature.genomeId).second)
                 {
-                    throw std::invalid_argument("Metal statistics genome nodes exceed live storage");
-                }
-                ++lineage.numGenomes;
-                lineage.sumMutationRates += meanMutationRate(genome.rates);
-                lineage.sumGenomeNodes += genome.nodeCount;
-                for (auto const& node : scene.genomeNodes.subspan(genome.nodeStart, genome.nodeCount))
-                {
-                    if (node.color >= COLOR_COUNT)
+                    auto const& genome = *genomes.at(creature.genomeId);
+                    if (std::uint64_t(genome.nodeStart) + genome.nodeCount > scene.genomeNodes.size())
                     {
-                        throw std::invalid_argument("Invalid Metal genome color during statistics collection");
+                        throw std::invalid_argument("Metal statistics genome nodes exceed live storage");
                     }
-                    lineage.colorBitset |= 1u << node.color;
+                    ++lineage.numGenomes;
+                    lineage.sumMutationRates += meanMutationRate(genome.rates);
+                    lineage.sumGenomeNodes += genome.nodeCount;
+                    for (auto const& node : scene.genomeNodes.subspan(genome.nodeStart, genome.nodeCount))
+                    {
+                        if (node.color >= COLOR_COUNT)
+                        {
+                            throw std::invalid_argument("Invalid Metal genome color during statistics collection");
+                        }
+                        lineage.colorBitset |= 1u << node.color;
+                    }
                 }
+            }
+            auto& lineage = state->statistics;
+            lineage.sumCreatureEnergy += energy;
+            if (lineage.representativeCellId == 0 || generation > state->maxGeneration)
+            {
+                state->maxGeneration = generation;
+                lineage.representativeCellId = objectEnergy.id;
             }
         }
         objects.numEnergyParticles = static_cast<uint32_t>(scene.energies.size());
@@ -267,16 +273,16 @@ namespace AlienMetal
         {
             if (auto it = lineages.find(event.lineageId); it != lineages.end())
             {
-                auto& lineage = it->second;
+                auto& lineage = it->second.statistics;
                 lineage.numCreatedCreatures += event.numCreatedCreatures;
                 lineage.totalMutations += event.totalMutations;
                 lineage.totalAttackedEnergy += event.totalAttackedEnergy;
                 lineage.totalMuscleActivity += event.totalMuscleActivity;
             }
         }
-        for (auto const& [id, lineage] : lineages)
+        for (auto const& [id, state] : lineages)
         {
-            result.lineageEntries.push_back(lineage);
+            result.lineageEntries.push_back(state.statistics);
         }
         return result;
     }

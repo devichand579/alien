@@ -614,6 +614,38 @@ TEST(MetalSimulationWorkerTests, sharedStatisticsPreserveSignedCreatureMetadata)
     expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(physics.getSceneView(), {}));
 }
 
+TEST(MetalSimulationWorkerTests, cachedStatisticsPreserveRepeatedCreaturesSharedGenomesAndZeroIds)
+{
+    using namespace AlienMetal;
+    auto content = scene();
+    content._objects.resize(3);
+    auto original = content._creatures.at(0);
+    content._creatures.clear();
+    for (int creatureIndex = 0; creatureIndex < 3; ++creatureIndex)
+    {
+        auto creature = original;
+        creature._id += 1000 * creatureIndex;
+        creature._numCells = 3;
+        creature._lineageId = creatureIndex == 1 ? 9 : 7;
+        creature._generation = creatureIndex == 0 ? -1 : 8;
+        content._creatures.push_back(creature);
+        for (int cellIndex = 0; cellIndex < 3; ++cellIndex)
+        {
+            auto index = creatureIndex * 3 + cellIndex;
+            content._objects.push_back(ObjectDesc().id(100 + index).pos({float(10 + index * 5), 80})
+                .type(CellDesc().creatureId(creature._id).usableEnergy(10 + index).cellType(DepotDesc().storedUsableEnergy(3))));
+        }
+    }
+    MetalPhysics physics(PhysicsSettings{});
+    upload(physics, content);
+    auto view = physics.getSceneView();
+    auto energies = physics.getObjectEnergies();
+    energies.at(3).id = 0;
+    content._objects.at(3)._id = 0;
+    view.objectEnergies = energies;
+    expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(view, {}));
+}
+
 TEST(MetalSimulationWorkerTests, countsMutationsForTheNewLineageAndOnlyConstructorBirths)
 {
     using namespace AlienMetal;
