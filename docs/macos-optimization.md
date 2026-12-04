@@ -270,6 +270,44 @@ capacity growth. This short result does not replace the longer camera-flight
 acceptance check above or establish hour-long stability.
 Both scaled exports decoded all 61 frames successfully.
 
+### Sustained camera flight with packed storage
+
+The subsequent check used commit `0386ad78c`, native ray queries, the same
+2,419,611-object input and 8x/12x/10x camera flight as the earlier soak, and the
+launcher allocator policy. It completed 1,800 GPU steps in 720.59 seconds
+(12 minutes 1 second). All 1,801 frames of the 1080p/60 FPS export decoded,
+producing a 30.02-second video. This verifies twelve minutes of processing,
+not twelve minutes of video or live 60 FPS.
+
+Peak combined footprint was 9,058.3 MiB (8.85 GiB), below the 16 GiB test
+ceiling. Pressure stayed normal and swap did not increase. From minutes five
+through twelve, samples ranged from 8.22 to 8.85 GiB, including brief peaks.
+The previous build's same camera-flight check took 801.72 seconds and peaked
+at 12.15 GiB. These runs occurred at different times and follow independent
+stochastic trajectories; they are bounded observations, not general throughput
+or backend-equivalence guarantees.
+
+| Streamed measurement | Initial | After 1,800 steps |
+| --- | ---: | ---: |
+| Total objects | 2,419,611 | 2,415,552 |
+| Cell objects | 1,222,173 | 1,218,114 |
+| Energy particles | 42,603 | 67,004 |
+| Lineages present | 2,165 | 2,263 |
+
+The recording streamed 31 summary snapshots and 69,050 per-lineage records.
+Sample boundaries, lineage counts/unique keys, and finite recorded energies
+were checked. Stored creature cell totals exceeded physical cells by 32 at the
+end; the existing injector metadata caveat above still applies. Internal energy
+excludes the external pool, so this is not a full energy-conservation audit.
+Native tracing used 1,767 bottom-level builds / 1,845 updates and one top-level
+build / 3,611 updates. Maximum visible ray geometry was 4,566 objects, 5,604
+connections, and 1,724 triangles; global physics population is larger.
+
+The MP4, summary/per-lineage CSVs, resource trace, summary JSON, and inspected
+PNG/SVG analysis plots use prefix `native-2419k-camera-1800steps` under
+`build-agent-tools/local-stability/packed-neural/`. Hour-long stability and
+matched NVIDIA quality remain unverified.
+
 ## macOS allocator retention
 
 The Mac launchers default `MallocLargeCache=0` before starting ALIEN and its
