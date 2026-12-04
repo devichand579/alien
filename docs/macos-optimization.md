@@ -75,6 +75,31 @@ entire removed allocation: loading and other retained workspace dominate these
 peaks. Reports and independent prior-library probes are under
 `build-agent-tools/local-stability/geometry-views/`.
 
+## Visible outline smoothing
+
+Outline smoothing now keeps positions for extracted vertices only. Offscreen
+neighbors retain their original corrected positions, matching the previous
+per-pass behavior. A compact source-index map is built only when culling leaves
+gaps; an identity prefix needs no map. All smoothing passes, outline decisions,
+and final vertex calculations remain unchanged.
+
+An independent extractor compiled from the prior implementation matched
+392,699,648 geometry bytes across eight GPU steps and 24 full-world, close-up,
+and wrapped/shadow-grid views of resource 139. Detonation-record padding was
+excluded. The full Mac build and five focused regression groups passed; an
+additional regression covers visible-index gaps, empty views, and workspace reuse.
+
+Private live GPU profiles started with 806,537 objects and drew roughly 5,400
+visible objects. Median smoothing time fell from 10.49 ms to 0.194 ms per
+extraction. Retained preparation-vector capacity fell from 142,242,784 to
+129,497,216 bytes, about 12.16 MiB less. Both short runs advanced 32 GPU steps,
+kept normal pressure, and added no swap. Their sampled process peaks were
+3,141.1 and 3,164.3 MiB: the workspace reduction did not translate to a lower
+sampled overall peak in these runs. These are phase measurements, not a general
+live-FPS or whole-application speedup guarantee. The remaining gather and object
+passes each took about 20--23 ms, so whole-world preparation remains a larger
+target. Profiles and the independent comparison are in the same artifact folder.
+
 ## Readback correctness
 
 Physics remains authoritative on the GPU. Statistics/history do not require a

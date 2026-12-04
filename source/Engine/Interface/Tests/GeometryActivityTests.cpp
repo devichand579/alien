@@ -119,3 +119,30 @@ TEST_F(GeometryActivityTests, CopiesAndMovesKeepIndependentActivityHistory)
     extractor.reset(scene);
     EXPECT_FLOAT_EQ(0, activity(1));
 }
+
+TEST_F(GeometryActivityTests, VisiblePositionsRemainCorrectAcrossSourceIndexGapsAndEmptyViews)
+{
+    scene = {};
+    for (int i = 0; i < 4; ++i)
+    {
+        scene._objects.push_back(ObjectDesc().id(i + 1).pos({20.0f + 25.0f * i, 50}).type(SolidDesc()));
+    }
+    for (auto const& [rect, expected] : std::vector<std::pair<RealRect, std::vector<float>>>{
+             {{{0, 0}, {128, 128}}, {20, 45, 70, 95}},
+             {{{40, 40}, {50, 60}}, {45}},
+             {{{0, 40}, {50, 60}}, {20, 45}},
+             {{{0, 0}, {5, 5}}, {}},
+             {{{60, 40}, {100, 60}}, {70, 95}},
+             {{{0, 0}, {128, 128}}, {20, 45, 70, 95}}})
+    {
+        request.visibleWorldRect = rect;
+        extractor.copy(buffers, scene, settings, 0, request);
+        auto vertices = buffers->getCellData();
+        ASSERT_EQ(expected.size(), vertices.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            EXPECT_FLOAT_EQ(expected.at(i), vertices.at(i).pos[0]);
+            EXPECT_FLOAT_EQ(50, vertices.at(i).pos[1]);
+        }
+    }
+}

@@ -260,6 +260,7 @@ namespace
         std::shared_ptr<GeometryData> data = std::make_shared<GeometryData>();
         std::vector<RealVector2D> positions;
         std::vector<RealVector2D> nextPositions;
+        std::vector<size_t> visibleIndices;
         std::vector<FluidParticleVertexData> orderedFluids;
 
         GeometryData& writableData()
@@ -280,6 +281,7 @@ namespace
             data->clear();
             positions.clear();
             nextPositions.clear();
+            visibleIndices.clear();
             orderedFluids.clear();
         }
     };
@@ -304,6 +306,7 @@ namespace
             , data(workspace.writableData())
             , positions(workspace.positions)
             , nextPositions(workspace.nextPositions)
+            , visibleIndices(workspace.visibleIndices)
             , orderedFluids(workspace.orderedFluids)
         {
             if (worldSize.x <= 0 || worldSize.y <= 0 || request.visibleWorldRect.topLeft.x > request.visibleWorldRect.bottomRight.x
@@ -493,7 +496,13 @@ namespace
                 && object.connections.size() < MAX_OBJECT_CONNECTIONS;
         }
 
-        std::optional<Outline> outline(size_t index, std::vector<RealVector2D> const& positions) const
+        RealVector2D smoothedPosition(size_t index) const
+        {
+            auto const& object = objects.at(index);
+            return object.vertex ? positions.at(*object.vertex) : object.position;
+        }
+
+        std::optional<Outline> outline(size_t index) const
         {
             if (!movable(index))
             {
@@ -511,8 +520,8 @@ namespace
                     ++numUncovered;
                     continue;
                 }
-                auto previous = direction(positions.at(connected(index, i - 1)) - positions.at(index));
-                auto next = direction(positions.at(connected(index, i)) - positions.at(index));
+                auto previous = direction(smoothedPosition(connected(index, i - 1)) - smoothedPosition(index));
+                auto next = direction(smoothedPosition(connected(index, i)) - smoothedPosition(index));
                 coveredAngle += std::atan2(std::abs(previous.x * next.y - previous.y * next.x), previous.x * next.x + previous.y * next.y);
             }
             if (numUncovered != 1)
@@ -530,52 +539,51 @@ namespace
 
         void smooth()
         {
-            positions.reserve(objects.size());
-            for (auto const& object : objects)
+            positions.reserve(data.objects.size());
+            for (size_t vertex = 0; vertex < data.objects.size(); ++vertex)
             {
-                positions.emplace_back(object.position);
+                auto index = visibleIndices.empty() ? vertex : visibleIndices.at(vertex);
+                positions.emplace_back(objects.at(index).position);
             }
             for (int pass = 0; pass < SOLID_OUTLINE_PASSES; ++pass)
             {
                 nextPositions = positions;
-                for (size_t i = 0; i < objects.size(); ++i)
+                for (size_t vertex = 0; vertex < data.objects.size(); ++vertex)
                 {
+                    auto i = visibleIndices.empty() ? vertex : visibleIndices.at(vertex);
                     auto const& object = objects.at(i);
-                    if (!object.vertex || !movable(i))
+                    if (!movable(i))
                     {
                         continue;
                     }
-                    auto edge = outline(i, positions);
+                    auto edge = outline(i);
                     if (!edge || edge->bend == 0 || objects.at(edge->previous).description.type != ObjectType_Solid
                         || objects.at(edge->next).description.type != ObjectType_Solid)
                     {
                         continue;
                     }
-                    auto previous = outline(edge->previous, positions);
-                    auto following = outline(edge->next, positions);
+                    auto previous = outline(edge->previous);
+                    auto following = outline(edge->next);
                     if ((previous ? previous->bend : 0) == edge->bend && (following ? following->bend : 0) == edge->bend)
                     {
                         continue;
                     }
-                    auto toPrevious = direction(positions.at(edge->previous) - positions.at(i));
-                    auto toNext = direction(positions.at(edge->next) - positions.at(i));
-                    auto shift = direction(positions.at(i) + (toPrevious + toNext) * (SOLID_OUTLINE_SMOOTHING / 2) - object.position);
+                    auto toPrevious = direction(smoothedPosition(edge->previous) - smoothedPosition(i));
+                    auto toNext = direction(smoothedPosition(edge->next) - smoothedPosition(i));
+                    auto shift = direction(smoothedPosition(i) + (toPrevious + toNext) * (SOLID_OUTLINE_SMOOTHING / 2) - object.position);
                     auto shiftLength = length(shift);
                     if (shiftLength > MAX_SOLID_OUTLINE_SHIFT)
                     {
                         shift *= MAX_SOLID_OUTLINE_SHIFT / shiftLength;
                     }
-                    nextPositions.at(i) = object.position + shift;
+                    nextPositions.at(vertex) = object.position + shift;
                 }
                 positions.swap(nextPositions);
             }
-            for (size_t i = 0; i < objects.size(); ++i)
+            for (size_t vertex = 0; vertex < data.objects.size(); ++vertex)
             {
-                if (auto vertex = objects.at(i).vertex)
-                {
-                    data.objects.at(*vertex).pos[0] = positions.at(i).x;
-                    data.objects.at(*vertex).pos[1] = positions.at(i).y;
-                }
+                data.objects.at(vertex).pos[0] = positions.at(vertex).x;
+                data.objects.at(vertex).pos[1] = positions.at(vertex).y;
             }
         }
 
@@ -845,6 +853,7 @@ namespace
         GeometryData& data;
         std::vector<RealVector2D>& positions;
         std::vector<RealVector2D>& nextPositions;
+        std::vector<size_t>& visibleIndices;
         std::vector<FluidParticleVertexData>& orderedFluids;
     };
 }
@@ -957,6 +966,18 @@ void SimulationGeometryExtractor::copySource(
             throw std::overflow_error("Geometry vertex index capacity exceeded");
         }
         object.vertex = static_cast<unsigned int>(output.objects.size());
+        auto& visibleIndices = extraction.visibleIndices;
+        if (!visibleIndices.empty() || index != output.objects.size())
+        {
+            if (visibleIndices.empty())
+            {
+                for (size_t previous = 0; previous < output.objects.size(); ++previous)
+                {
+                    visibleIndices.emplace_back(previous);
+                }
+            }
+            visibleIndices.emplace_back(index);
+        }
         uint64_t hash = description.id * 2654435761u;
         hash = (hash ^ (hash >> 16)) * 0x85ebca6b;
         hash = (hash ^ (hash >> 13)) * 0xc2b2ae35;
