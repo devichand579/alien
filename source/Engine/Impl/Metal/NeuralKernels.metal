@@ -35,7 +35,8 @@ kernel void calculateNeuralSignals(
     device const NeuralNetworkData* networks [[buffer(5)]],
     device const NeuralStateData* states [[buffer(6)]],
     device NeuralActivityData* future [[buffer(7)]],
-    constant CellFunctionParameters& arguments [[buffer(8)]],
+    device const uint* networkIndices [[buffer(8)]],
+    constant CellFunctionParameters& arguments [[buffer(9)]],
     uint index [[thread_position_in_grid]])
 {
     if (index >= arguments.physics.particleCount || properties[index].type != CELL_PARTICLE || cells[index].state == BIOLOGY_UNDER_CONSTRUCTION)
@@ -43,6 +44,7 @@ kernel void calculateNeuralSignals(
         return;
     }
     auto object = particles[index];
+    device const auto& network = networks[networkIndices[index]];
     float inputs[NEURAL_INPUT_COUNT];
     for (uint channel = 0; channel < NEURAL_SIGNAL_COUNT; ++channel)
     {
@@ -52,7 +54,7 @@ kernel void calculateNeuralSignals(
             auto other = connections[object.connectionStart + i].particleIndex;
             if (properties[other].type == CELL_PARTICLE && cells[other].state != BIOLOGY_UNDER_CONSTRUCTION)
             {
-                accumulated = fma(states[other].activity.signals[channel], networks[index].connectionWeights[i], accumulated);
+                accumulated = fma(states[other].activity.signals[channel], network.connectionWeights[i], accumulated);
             }
         }
         inputs[channel] = accumulated;
@@ -79,12 +81,12 @@ kernel void calculateNeuralSignals(
         {
             if (!memoryRow || column != 0)
             {
-                auto weight = float(networks[index].weights[row * NEURAL_INPUT_COUNT + column]) / 32.0f;
+                auto weight = float(network.weights[row * NEURAL_INPUT_COUNT + column]) / 32.0f;
                 result = fma(weight, inputs[column], result);
             }
         }
-        result += networks[index].biases[row];
-        result = max(-2.0f, min(2.0f, activateNeuron(networks[index].activationFunctions[row], result)));
+        result += network.biases[row];
+        result = max(-2.0f, min(2.0f, activateNeuron(network.activationFunctions[row], result)));
         if (memoryRow)
         {
             future[index].memory[row - NEURAL_SIGNAL_COUNT] = result;

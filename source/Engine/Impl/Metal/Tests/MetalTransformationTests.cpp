@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -66,6 +67,30 @@ namespace
         physics.step();
         near(physics.getParticles().at(0).velocity.x, 0.2f);
         require(physics.getObjectEnergies().at(0).age == 1, "The converted cell did not join the next timestep");
+    }
+
+    void convertedCellsDoNotInheritRemovedNeuralSlots()
+    {
+        auto config = settings();
+        config.enableCellDecay = true;
+        config.minCellEnergy.fill(1);
+        config.cellDeathProbability.fill(1);
+        MetalPhysics physics(config);
+        NeuralNetworkData custom;
+        custom.biases[0] = 0.75f;
+        physics.setParticles(std::array{Particle{{20, 20}, {}, 0, 0, 0, 0}}, {},
+            std::array{ParticleProperties{FREE_CELL_PARTICLE, 0, 0, 0}}, std::array{ObjectEnergy{0, 0, 0, 0, 1}}, {}, {}, std::array{custom});
+        physics.setEnergyParticles({}, {}, 100);
+        require(physics.getSceneView().neuralNetworkIndices[0] != 0, "The custom network did not receive a private slot");
+        physics.step();
+        require(physics.getParticles().empty(), "The old free cell did not decay");
+        physics.setEnergyParticles(std::array{EnergyParticle{{40, 40}, {}, 100, 0}}, std::array<UInt64, 1>{200});
+        physics.step();
+        auto view = physics.getSceneView();
+        require(view.particles.size() == 1 && view.properties[0].type == FREE_CELL_PARTICLE, "Conversion did not reuse the empty object storage");
+        require(view.neuralNetworkIndices[0] == 0, "The converted cell inherited a removed private network slot");
+        NeuralNetworkData expected;
+        require(std::memcmp(&view.getNeuralNetwork(0), &expected, sizeof(expected)) == 0, "Conversion did not preserve the default neural payload");
     }
 
     void thresholdsAreInclusivePerColorAndOptional()
@@ -178,7 +203,7 @@ namespace
         std::array<NeuralNetworkData, 3> networks;
         {
             auto view = physics.getSceneView();
-            networks = {view.neuralNetworks[0], view.neuralNetworks[ORIGINAL_COUNT / 2], view.neuralNetworks[ORIGINAL_COUNT - 1]};
+            networks = {view.getNeuralNetwork(0), view.getNeuralNetwork(ORIGINAL_COUNT / 2), view.getNeuralNetwork(ORIGINAL_COUNT - 1)};
         }
         physics.setEnergyParticles(std::array{EnergyParticle{{1800, 1800}, {}, 100, 3}}, std::array<UInt64, 1>{4000000});
         for (int step = 1; step <= 2; ++step)
@@ -204,7 +229,7 @@ namespace
             for (UInt i = 0; i < networks.size(); ++i)
             {
                 auto index = i == 0 ? 0u : i == 1 ? ORIGINAL_COUNT / 2 : ORIGINAL_COUNT - 1;
-                auto const& actual = view.neuralNetworks[index];
+                auto const& actual = view.getNeuralNetwork(index);
                 require(std::equal(std::begin(actual.weights), std::end(actual.weights), std::begin(networks.at(i).weights)),
                     "Large growth changed an existing neural network");
             }
@@ -395,6 +420,7 @@ int main()
 {
     std::vector<std::pair<std::string, std::function<void()>>> tests{
         {"conversion and newborn defaults", conversionPreservesEnergyMotionColorAndInitializesTheCell},
+        {"conversion after private-network removal", convertedCellsDoNotInheritRemovedNeuralSlots},
         {"optional inclusive color thresholds", thresholdsAreInclusivePerColorAndOptional},
         {"converted split parent and retained child", convertedSplitParentDoesNotDeleteItsNewbornChild},
         {"source newborn exclusion", newbornSourceParticlesWaitUntilTheNextTimestep},

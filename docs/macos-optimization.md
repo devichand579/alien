@@ -10,7 +10,7 @@ smooth large-world GUI rendering or hour-long stability.
 | Area | Implemented | Remaining |
 | --- | --- | --- |
 | Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes. Unselected running worlds release their CPU object cache and reconstruct it on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still retain and refresh the full description after each update. |
-| Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share flags, proposals, and budget-index scratch. | Audit result planes and neural storage; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
+| Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads use packed slots, a shared exact default, and recycled birth slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
@@ -183,14 +183,108 @@ The video, resource samples, statistics, summary JSON, and PNG/SVG analysis plot
 are under `build-agent-tools/local-stability/cpu-scene-retention/`, with prefix
 `native-2419k-camera-1800steps`.
 
-The next memory/throughput targets remain dense specialized planes and geometry
-production. Neural-network storage uses 312 bytes per object, about 720 MiB at
-this initial population before growth spare, including default networks for
-non-cell objects. The version used for this soak also allocated temporary
-scratch/output buffers during object compaction; the following change bounds
-that workspace. Packing specialized payloads and reducing the dense planes
-moved during compaction still need implementation and measurement. GPU geometry
-generation and selective inspection remain incomplete.
+The version used for this soak kept a 312-byte neural-network record per object,
+about 720 MiB at the initial population before growth spare, including default
+networks for non-cell objects. It also allocated temporary scratch/output
+buffers during compaction. The following changes pack neural payloads and bound
+that workspace. Other dense specialized planes, GPU geometry generation, and
+selective inspection remain memory/throughput targets.
+
+## Packed neural payloads
+
+Each object now carries a four-byte neural-network index instead of a dense
+312-byte payload. Slot zero is an immutable exact default. Non-default networks
+have separate slots, including custom data on solids, fluids, and free cells.
+Sharing compares all bytes, so a signed zero does not silently become positive
+zero. Neural execution and rendering read the indexed payload without changing
+weights, connection weights, activation functions, or shading calculations.
+
+Constructors reserve private slots for their possible births. After GPU
+completion, unsuccessful reservations return to a free list. Removal collects
+only the removed objects' slot indices, and those private slots can be reused
+by later births. Object compaction moves the four-byte indices while neural
+payloads stay in place. Pool capacity follows its high-water demand with at
+most 65,536 spare slots on growth, rather than total world object capacity;
+uploading a different world releases the previous pool and free list.
+
+Explicit `getNeuralNetworks()` calls still materialize one network per object.
+Borrowed `SceneView` readers use `getNeuralNetwork(objectIndex)`, which supports
+both indexed GPU storage and legacy dense input. Saving, object reconstruction,
+and geometry extraction use that accessor; they do not expand the pool just to
+read one cell. The uploaded CPU description and other dense state planes remain
+separate memory costs.
+
+A guarded 806,537-object real-scene readback check compared cached and
+reconstructed descriptions from identical GPU snapshots. Their complete encoded
+bytes matched: 719,217,323 bytes at upload and 719,220,060 bytes for 806,523
+objects after eight GPU steps. The check used API/shader validation and the
+launcher allocator policy, peaked at 3,406.5 MiB, kept normal pressure, and
+added no swap. It validates readback from the same snapshots, not bit-identical
+independent stochastic runs.
+
+GPU regressions cover exact defaults and custom networks on every object type,
+signed zero, malformed indices, neural arithmetic, object growth/removal, and
+newborns overwriting recycled slots without changing surviving networks. The
+existing scene, worker, and geometry tests cover owned upload, complete save
+readback, selection, and reconstruction through the indexed view.
+All 45 final Metal CTest groups passed with API/shader validation and the
+launcher allocator policy, including saved CUDA reference capture/comparison.
+The guarded suite peaked at 6,359.9 MiB, with normal pressure and no added swap.
+
+A paired native dense-view recording used 806,537 starting objects, 60 actual
+GPU steps, and 61 exported frames at 1080p/60 FPS. Both sides used
+`MallocLargeCache=0`, disabled API/shader validation, and enabled profiling.
+
+| Measurement | Dense neural plane | Packed neural pool |
+| --- | ---: | ---: |
+| Sampled combined process peak | 4,087.7 MiB | 3,814.8 MiB |
+| Recording-phase wall time | 9.575 s | 9.264 s |
+| Mean measured physics time | 67.60 ms | 62.32 ms |
+| Retained neural payload/index buffers after growth | 259.48 MiB | 87.93 MiB |
+
+The packed run retained a 284,351-slot payload buffer (84.61 MiB) and a
+3.33 MiB object-index plane. Pool high-water count reached 227,620;
+41 private slots were free at the end. All 61 frames from each export decoded successfully. The native scene had the same maximum
+2,672 visible objects, 3,010 connections, and 690 triangles, with 23 bottom-level
+builds / 109 updates in both runs. Both kept normal pressure and added no swap.
+These are single short comparisons, not sustained throughput guarantees or
+proof of identical independent stochastic trajectories. The 60-FPS value is
+export cadence, not live simulation FPS. Reports are under
+`build-agent-tools/local-stability/packed-neural/`.
+
+All 19 native rendering tests passed with API/shader validation and the launcher
+allocator policy, at a 791.5 MiB peak, with normal pressure and no added swap.
+
+The following short scale check started with 1,613,074 objects and completed
+60 native-recorded GPU steps in 17.43 seconds. Peak combined footprint was
+5,871.1 MiB (5.73 GiB), with normal pressure and no added swap. It exported
+61 frames at 1080p/60 FPS. This check uses the packed pool and launcher allocator
+policy; it is not a matched old/new scale comparison or a sustained test.
+
+The next check started with 2,419,611 objects and completed 60 native-recorded
+GPU steps in 25.43 seconds. Peak combined footprint was 8,397.9 MiB (8.20 GiB),
+with normal pressure and no added swap. It exported 61 frames at 1080p/60 FPS;
+maximum ray geometry was 3,099 visible objects, 3,825 connections, and 1,176
+triangles. Neural payload and index storage were 222.56 and 9.48 MiB after
+capacity growth. This short result does not replace the longer camera-flight
+acceptance check above or establish hour-long stability.
+Both scaled exports decoded all 61 frames successfully.
+
+## macOS allocator retention
+
+The Mac launchers default `MallocLargeCache=0` before starting ALIEN and its
+children. An explicit caller value is preserved. On the tested macOS 26.5.1
+system this reduces retention of freed allocator storage, which otherwise hid
+some of the packed-payload savings in the process footprint. This is an
+implementation-specific allocator option, not a change to physics or rendering.
+Apple's [allocator implementation](https://github.com/apple-oss-distributions/libmalloc/blob/main/src/xzone_malloc/xzone_malloc.c)
+reads this option during initialization; other OS versions need validation.
+Use `MallocLargeCache=1` with either launcher to restore caching. For a direct
+binary launch, pass `MallocLargeCache=0` explicitly to use the measured policy.
+A diagnostic run with system-default caching retained more freed large heap
+storage: its packed recording peaked at 5,194.1 MiB despite smaller live
+Metal buffers. Process peak reductions therefore depend on the launch policy;
+they are not established for direct launches with the system default.
 
 ## Bounded object compaction
 

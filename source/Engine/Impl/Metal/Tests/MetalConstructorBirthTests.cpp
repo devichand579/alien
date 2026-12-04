@@ -2,6 +2,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <string>
@@ -703,6 +704,45 @@ TEST(MetalConstructorBirthTests, offspringCacheSurvivesSourceIndexCompaction)
     EXPECT_EQ(3, physics.getCreatureStates().at(1).numCells);
     EXPECT_EQ(1, physics.getCellStates().at(0).constructorCurrentOffspring);
     EXPECT_EQ(INVALID_INDEX, physics.getCellStates().at(0).constructorOffspringIndex);
+    checkGraph(physics);
+}
+
+TEST(MetalConstructorBirthTests, newbornNetworksReuseRemovedSlotsWithoutChangingSurvivors)
+{
+    auto input = rootScene({NodeDesc(), NodeDesc(), NodeDesc()});
+    auto& nodes = input._genomes.at(0)._genes.at(0)._nodes;
+    for (UInt i = 0; i < nodes.size(); ++i)
+    {
+        nodes.at(i)._neuralNetwork.bias(0, float(i + 1) * 0.125f);
+    }
+    auto doomed = input._objects.at(1);
+    doomed._id = 99;
+    doomed._pos = {10, 10};
+    doomed._connections.clear();
+    doomed.getCellRef()._cellState = CellState_InstantDying;
+    doomed.getCellRef()._neuralNetwork.bias(0, 0.875f);
+    input._objects.insert(input._objects.begin(), doomed);
+    ++input._creatures.at(0)._numCells;
+    MetalPhysics physics(offspringSettings());
+    upload(physics, MetalSceneConverter::toBuffers(input));
+    auto before = physics.getSceneView();
+    auto removedSlot = before.neuralNetworkIndices[0];
+    auto parentNetwork = before.getNeuralNetwork(1);
+    auto neighborNetwork = before.getNeuralNetwork(2);
+    ASSERT_NE(0, removedSlot);
+    physics.step();
+    ASSERT_EQ(3, physics.getParticles().size());
+    auto firstSlot = physics.getSceneView().neuralNetworkIndices[2];
+    ASSERT_NE(removedSlot, firstSlot);
+    physics.step(CELL_FUNCTION_INTERVAL);
+    auto after = physics.getSceneView();
+    ASSERT_EQ(4, after.particles.size());
+    EXPECT_EQ(removedSlot, after.neuralNetworkIndices[3]);
+    EXPECT_FLOAT_EQ(0.25f, after.getNeuralNetwork(3).biases[0]);
+    EXPECT_FLOAT_EQ(0.125f, after.getNeuralNetwork(2).biases[0]);
+    EXPECT_EQ(firstSlot, after.neuralNetworkIndices[2]);
+    EXPECT_EQ(0, std::memcmp(&parentNetwork, &after.getNeuralNetwork(0), sizeof(NeuralNetworkData)));
+    EXPECT_EQ(0, std::memcmp(&neighborNetwork, &after.getNeuralNetwork(1), sizeof(NeuralNetworkData)));
     checkGraph(physics);
 }
 

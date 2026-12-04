@@ -256,7 +256,12 @@ TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterS
         compare(view.muscleCells, physics.getMuscleCells());
         compare(view.genomeStates, physics.getGenomeStates());
         compare(view.genomeNodes, physics.getGenomeNodes());
-        compare(view.neuralNetworks, physics.getNeuralNetworks());
+        auto networks = physics.getNeuralNetworks();
+        ASSERT_EQ(view.particles.size(), networks.size());
+        for (std::size_t index = 0; index < networks.size(); ++index)
+        {
+            EXPECT_EQ(0, std::memcmp(&view.getNeuralNetwork(index), &networks.at(index), sizeof(NeuralNetworkData)));
+        }
         compare(view.genomeGenes, physics.getGenomeGenes());
         compare(view.genomeEntries, physics.getGenomeEntries());
         physics.step();

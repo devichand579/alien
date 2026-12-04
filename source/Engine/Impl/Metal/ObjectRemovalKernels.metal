@@ -283,6 +283,20 @@ kernel void makeObjectSurvivorFlags(
     }
 }
 
+kernel void collectRemovedNeuralNetworks(
+    device const uint* networkIndices [[buffer(0)]],
+    device const uint* live [[buffer(1)]],
+    device const uint* offsets [[buffer(2)]],
+    device uint* released [[buffer(3)]],
+    constant ObjectCompactionParameters& arguments [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index < arguments.count && live[index] == 0)
+    {
+        released[index - offsets[index]] = networkIndices[index];
+    }
+}
+
 kernel void scatterObjectPlane(
     device const uint* input [[buffer(0)]],
     device uint* output [[buffer(1)]],

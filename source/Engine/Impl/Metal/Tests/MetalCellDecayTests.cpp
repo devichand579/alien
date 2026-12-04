@@ -328,7 +328,7 @@ namespace
             near(view.particles[destination].position.y, scene.particles.at(i).position.y + config.timestepSize * 0.25f);
             near(view.particles[destination].velocity.x, 0.125f);
             near(view.particles[destination].velocity.y, 0.25f);
-            require(std::memcmp(&view.neuralNetworks[destination], &networks.at(i), sizeof(NeuralNetworkData)) == 0,
+            require(std::memcmp(&view.getNeuralNetwork(destination), &networks.at(i), sizeof(NeuralNetworkData)) == 0,
                 "Compaction lost a surviving neural network");
             require(std::memcmp(&view.neuralStates[destination], &neural.at(i), sizeof(NeuralStateData)) == 0,
                 "Compaction lost surviving neural activity");

@@ -670,7 +670,7 @@ namespace AlienMetal
         auto genomeEntries = view.genomeEntries;
         auto reconstructObjects = objectMetadata != nullptr;
         if (reconstructObjects && (!updated._objects.empty() || cellStates.size() != particles.size()
-            || neuralStates.size() != particles.size() || neuralNetworks.size() != particles.size() || signalCells.size() != particles.size()
+            || neuralStates.size() != particles.size() || !view.hasCompleteNeuralNetworks() || signalCells.size() != particles.size()
             || sensorCells.size() != particles.size() || muscleCells.size() != particles.size()))
         {
             throw std::invalid_argument("Metal object reconstruction requires an empty object cache and complete live planes");
@@ -718,7 +718,7 @@ namespace AlienMetal
         if (particles.size() != properties.size() || particles.size() != objectEnergies.size() || (!cellStates.empty() && cellStates.size() != particles.size())
             || (!neuralStates.empty() && neuralStates.size() != particles.size()) || (!signalCells.empty() && signalCells.size() != particles.size())
             || (!sensorCells.empty() && sensorCells.size() != particles.size()) || (!muscleCells.empty() && muscleCells.size() != particles.size())
-            || (!neuralNetworks.empty() && neuralNetworks.size() != particles.size()))
+            || ((!neuralNetworks.empty() || !view.neuralNetworkIndices.empty()) && !view.hasCompleteNeuralNetworks()))
         {
             throw std::invalid_argument("Metal scene planes must contain the same number of objects");
         }
@@ -1140,7 +1140,7 @@ namespace AlienMetal
             }
             if (!neuralNetworks.empty())
             {
-                applyNeuralNetworkData(cell._neuralNetwork, neuralNetworks[i]);
+                applyNeuralNetworkData(cell._neuralNetwork, view.getNeuralNetwork(i));
             }
             if (!neuralStates.empty())
             {

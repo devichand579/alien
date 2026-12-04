@@ -51,6 +51,14 @@ A forced stop may prevent the final save. The most recent completed periodic
 checkpoint remains useful. This command is an example configuration, not proof
 that every million-object world can finish 15 minutes within that budget.
 
+The Mac guard defaults `MallocLargeCache=0` for its child processes before they
+start. This reduces retention of freed allocator storage on the tested macOS
+26.5.1 system. An explicit caller value is preserved; use
+`MallocLargeCache=1 python3 tools/run_macos_guarded.py ...` to restore caching.
+Direct binary launches retain the caller's allocator policy. Current
+measurements and the OS-specific scope are in
+[scale and memory optimization](macos-optimization.md#packed-neural-payloads).
+
 ## Output and analysis
 
 `statistics.jsonl` includes device/version/world metadata, exact sampled

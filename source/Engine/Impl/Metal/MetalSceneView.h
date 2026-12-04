@@ -1,6 +1,7 @@
 #pragma once
 
 #include <span>
+#include <stdexcept>
 
 #include "MetalTypes.h"
 
@@ -23,8 +24,29 @@ namespace AlienMetal
         std::span<GenomeStateData const> genomeStates;
         std::span<GenomeNodeTemplate const> genomeNodes;
         std::span<NeuralNetworkData const> neuralNetworks;
+        std::span<UInt const> neuralNetworkIndices;
         std::span<GenomeGeneData const> genomeGenes;
         std::span<SignalEntryData const> genomeEntries;
         std::span<ConstructorNodeData const> genomeConstructors;
+
+        bool hasCompleteNeuralNetworks() const
+        {
+            return neuralNetworkIndices.empty() ? neuralNetworks.size() == particles.size()
+                                               : neuralNetworkIndices.size() == particles.size() && !neuralNetworks.empty();
+        }
+
+        NeuralNetworkData const& getNeuralNetwork(std::size_t objectIndex) const
+        {
+            if (objectIndex >= particles.size() || (!neuralNetworkIndices.empty() && objectIndex >= neuralNetworkIndices.size()))
+            {
+                throw std::invalid_argument("Metal neural object index exceeds live storage");
+            }
+            auto index = neuralNetworkIndices.empty() ? objectIndex : neuralNetworkIndices[objectIndex];
+            if (index >= neuralNetworks.size())
+            {
+                throw std::invalid_argument("Metal neural network index exceeds live storage");
+            }
+            return neuralNetworks[index];
+        }
     };
 }

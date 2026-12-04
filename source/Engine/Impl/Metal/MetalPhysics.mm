@@ -945,6 +945,14 @@ namespace AlienMetal
         id<MTLComputePipelineState> processGeneratorsPipeline;
         id<MTLComputePipelineState> processMemoryCellsPipeline;
         id<MTLBuffer> neuralNetworks;
+        id<MTLBuffer> neuralNetworkIndices;
+        id<MTLBuffer> birthNeuralNetworkIndices;
+        id<MTLBuffer> releasedNeuralNetworkIndices;
+        UInt neuralNetworkCount = 0;
+        UInt neuralNetworkCapacity = 0;
+        // Slot zero is an immutable default; every other slot has at most one live owner.
+        std::vector<UInt> freeNeuralNetworkIndices;
+        id<MTLComputePipelineState> collectRemovedNeuralNetworksPipeline;
         id<MTLBuffer> neuralStates;
         id<MTLBuffer> futureNeuralActivity;
         id<MTLComputePipelineState> calculateNeuralSignalsPipeline;
@@ -1255,6 +1263,7 @@ namespace AlienMetal
             scatterObjectPlanePipeline = makePipeline(library, @"scatterObjectPlane");
             restoreCompactedObjectPlanePipeline = makePipeline(library, @"restoreCompactedObjectPlane");
             compactConnectionsPipeline = makePipeline(library, @"compactObjectConnections");
+            collectRemovedNeuralNetworksPipeline = makePipeline(library, @"collectRemovedNeuralNetworks");
             restoreCompactedConnectionsPipeline = makePipeline(library, @"restoreCompactedObjectConnections");
             countCompactedFunctionsPipeline = makePipeline(library, @"countCompactedCellFunctions");
             indexCompactedSensorsPipeline = makePipeline(library, @"indexCompactedSensors");
@@ -1957,8 +1966,14 @@ namespace AlienMetal
             auto newCreatureStates = makeBuffer(newCreatureData.size() * sizeof(CreatureStateData));
             auto newFutureCellStates = makeBuffer(enableCellStates ? source.size() * sizeof(FutureCellState) : 0);
             auto newCellEnergyFlowProposals = makeBuffer(enableCellEnergyFlow ? source.size() * sizeof(EnergyFlowProposal) : 0);
-            auto newNeuralNetworks =
-                uploadPlane(sourceNeuralNetworks, owned != nullptr ? &owned->neuralNetworks : nullptr, source.size() * sizeof(NeuralNetworkData));
+            NeuralNetworkData defaultNetwork;
+            UInt newNeuralNetworkCount = 1;
+            for (auto const& network : sourceNeuralNetworks)
+            {
+                newNeuralNetworkCount += std::memcmp(&network, &defaultNetwork, sizeof(network)) != 0 ? 1u : 0u;
+            }
+            auto newNeuralNetworks = makeBuffer(std::size_t(newNeuralNetworkCount) * sizeof(NeuralNetworkData));
+            auto newNeuralNetworkIndices = makeBuffer(source.size() * sizeof(UInt));
             auto newNeuralStates = uploadPlane(sourceNeuralStates, owned != nullptr ? &owned->neuralStates : nullptr, source.size() * sizeof(NeuralStateData));
             auto newFutureNeuralActivity = makeBuffer(enableNeuralSignals ? source.size() * sizeof(NeuralActivityData) : 0);
             auto newSignalCells = uploadPlane(sourceSignalCells, owned != nullptr ? &owned->signalCells : nullptr, source.size() * sizeof(SignalCellData));
@@ -2131,13 +2146,25 @@ namespace AlienMetal
                 static_cast<RandomState*>(newInjectorRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0x589965cc75374cc3ull, id);
             }
             auto networkDestination = static_cast<NeuralNetworkData*>(newNeuralNetworks.contents);
+            auto networkIndexDestination = static_cast<UInt*>(newNeuralNetworkIndices.contents);
+            std::memcpy(networkDestination, &defaultNetwork, sizeof(defaultNetwork));
+            UInt nextNetwork = 1;
             auto neuralDestination = static_cast<NeuralStateData*>(newNeuralStates.contents);
             for (std::size_t i = 0; i < source.size(); ++i)
             {
                 auto network = sourceNeuralNetworks.empty() ? NeuralNetworkData{} : sourceNeuralNetworks[i];
                 auto state = sourceNeuralStates.empty() ? NeuralStateData{} : sourceNeuralStates[i];
-                std::memcpy(networkDestination + i, &network, sizeof(network));
+                networkIndexDestination[i] = 0;
+                if (std::memcmp(&network, &defaultNetwork, sizeof(network)) != 0)
+                {
+                    networkIndexDestination[i] = nextNetwork;
+                    std::memcpy(networkDestination + nextNetwork++, &network, sizeof(network));
+                }
                 std::memcpy(neuralDestination + i, &state, sizeof(state));
+            }
+            if (owned != nullptr)
+            {
+                UploadVector<NeuralNetworkData>().swap(owned->neuralNetworks);
             }
             if (!newCellData.empty())
             {
@@ -2283,6 +2310,12 @@ namespace AlienMetal
             futureCellStates = newFutureCellStates;
             cellEnergyFlowProposals = newCellEnergyFlowProposals;
             neuralNetworks = newNeuralNetworks;
+            neuralNetworkIndices = newNeuralNetworkIndices;
+            neuralNetworkCount = newNeuralNetworkCount;
+            neuralNetworkCapacity = newNeuralNetworkCount;
+            std::vector<UInt>().swap(freeNeuralNetworkIndices);
+            birthNeuralNetworkIndices = nil;
+            releasedNeuralNetworkIndices = nil;
             neuralStates = newNeuralStates;
             futureNeuralActivity = newFutureNeuralActivity;
             signalCells = newSignalCells;
@@ -2735,7 +2768,7 @@ namespace AlienMetal
             {
                 grow(constructorCompleted, count * sizeof(UInt));
             }
-            grow(neuralNetworks, count * sizeof(NeuralNetworkData));
+            grow(neuralNetworkIndices, count * sizeof(UInt));
             grow(neuralStates, count * sizeof(NeuralStateData));
             grow(signalCells, count * sizeof(SignalCellData));
             grow(attackerResults, count * sizeof(AttackerResult));
@@ -3698,6 +3731,8 @@ namespace AlienMetal
             {
                 maxObjectId = std::max(maxObjectId, nextEntityId + births - 1);
                 parameters.particleCount += transformed.at(0);
+                std::memset(static_cast<UInt*>(neuralNetworkIndices.contents) + parameters.particleCount - transformed.at(0),
+                    0, std::size_t(transformed.at(0)) * sizeof(UInt));
                 scanLevels = makeScanLevels(parameters.particleCount);
                 if (usesConnectionSlots())
                 {
@@ -4086,6 +4121,13 @@ namespace AlienMetal
             encodeArguments(commands, survivorFlagsPipeline, originalCount, {objectRemovalFlags, objectSurvivorFlags}, arguments);
             encodePrefixScan(commands, objectSurvivorFlags);
             auto objectOffsets = scanLevels.front().offsets;
+            auto releasedBytes = std::size_t(pendingObjectRemovals) * sizeof(UInt);
+            if (releasedNeuralNetworkIndices.length < releasedBytes)
+            {
+                releasedNeuralNetworkIndices = makeBuffer(releasedBytes);
+            }
+            encodeArguments(commands, collectRemovedNeuralNetworksPipeline, originalCount,
+                {neuralNetworkIndices, objectSurvivorFlags, objectOffsets, releasedNeuralNetworkIndices}, arguments);
             struct CompactionPlane
             {
                 id<MTLBuffer> __strong* target;
@@ -4103,7 +4145,7 @@ namespace AlienMetal
             scatter(properties, sizeof(ParticleProperties));
             scatter(objectEnergies, sizeof(ObjectEnergy));
             scatter(cellStates, sizeof(CellStateData));
-            scatter(neuralNetworks, sizeof(NeuralNetworkData));
+            scatter(neuralNetworkIndices, sizeof(UInt));
             scatter(neuralStates, sizeof(NeuralStateData));
             scatter(signalCells, sizeof(SignalCellData));
             scatter(sensorCells, sizeof(SensorCellData));
@@ -4206,6 +4248,19 @@ namespace AlienMetal
                 start += count;
             }
             complete(commands);
+            auto releasedNetworks = static_cast<UInt const*>(releasedNeuralNetworkIndices.contents);
+            for (UInt i = 0; i < pendingObjectRemovals; ++i)
+            {
+                auto index = releasedNetworks[i];
+                if (index >= neuralNetworkCount)
+                {
+                    throw std::runtime_error("Metal removal released an invalid neural network slot");
+                }
+                if (index != 0)
+                {
+                    freeNeuralNetworkIndices.push_back(index);
+                }
+            }
             parameters.particleCount = newCount;
             parameters.connectionCount = newCount * CONNECTION_LIMIT;
             parameters.fusionCandidateCapacity = enableFusion ? 1000 + newCount / 2 : 0;
@@ -4766,6 +4821,51 @@ namespace AlienMetal
             }
         }
 
+        void reserveBirthNeuralNetworks(UInt count)
+        {
+            auto additional = std::size_t(count) > freeNeuralNetworkIndices.size() ? std::size_t(count) - freeNeuralNetworkIndices.size() : 0;
+            auto required = std::uint64_t(neuralNetworkCount) + additional;
+            if (required >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal neural network growth exceeds the index limit");
+            }
+            if (required > neuralNetworkCapacity)
+            {
+                auto spare = std::max(std::uint64_t(1), std::min(std::uint64_t(neuralNetworkCapacity) / 4, std::uint64_t(65536)));
+                auto capacity = UInt(std::min(std::uint64_t(INVALID_INDEX - 1), std::max(required, std::uint64_t(neuralNetworkCapacity) + spare)));
+                auto replacement = makeBuffer(std::size_t(capacity) * sizeof(NeuralNetworkData));
+                auto commands = makeCommandBuffer();
+                auto blit = [commands blitCommandEncoder];
+                if (blit == nil)
+                {
+                    throw std::runtime_error("Could not create a Metal neural network growth encoder");
+                }
+                [blit copyFromBuffer:neuralNetworks sourceOffset:0 toBuffer:replacement destinationOffset:0
+                               size:std::size_t(neuralNetworkCount) * sizeof(NeuralNetworkData)];
+                [blit endEncoding];
+                complete(commands);
+                neuralNetworks = replacement;
+                neuralNetworkCapacity = capacity;
+            }
+            if (birthNeuralNetworkIndices.length < std::size_t(count) * sizeof(UInt))
+            {
+                birthNeuralNetworkIndices = makeBuffer(std::size_t(count) * sizeof(UInt));
+            }
+            auto indices = static_cast<UInt*>(birthNeuralNetworkIndices.contents);
+            for (UInt i = 0; i < count; ++i)
+            {
+                if (freeNeuralNetworkIndices.empty())
+                {
+                    indices[i] = neuralNetworkCount++;
+                }
+                else
+                {
+                    indices[i] = freeNeuralNetworkIndices.back();
+                    freeNeuralNetworkIndices.pop_back();
+                }
+            }
+        }
+
         void constructCells(UInt ready, UInt memoryCount)
         {
             if (ready == 0)
@@ -4821,6 +4921,7 @@ namespace AlienMetal
                 | (enableInstantCellRemoval ? UInt(BIRTH_REMOVAL) : 0u) | (enableVoids ? UInt(BIRTH_VOIDS) : 0u)
                 | (enableReconnectors && uploadedReconnectors ? UInt(BIRTH_RECONNECTORS) : 0u);
             std::memset(constructorBirthResult.contents, 0, sizeof(constructorBirthCounts));
+            reserveBirthNeuralNetworks(ready);
             auto commands = makeCommandBuffer();
             encodeArguments(
                 commands,
@@ -4851,10 +4952,21 @@ namespace AlienMetal
                  sensorIndices,
                  sensorDetections,
                  constructorRequests,
-                 constructorReadyIndices},
+                 constructorReadyIndices,
+                 neuralNetworkIndices,
+                 birthNeuralNetworkIndices},
                 arguments);
             complete(commands);
             std::memcpy(constructorBirthCounts.data(), constructorBirthResult.contents, sizeof(constructorBirthCounts));
+            if (constructorBirthCounts.at(0) > ready)
+            {
+                throw std::runtime_error("Metal construction exceeds reserved neural network slots");
+            }
+            auto birthNetworks = static_cast<UInt const*>(birthNeuralNetworkIndices.contents);
+            for (UInt i = constructorBirthCounts.at(0); i < ready; ++i)
+            {
+                freeNeuralNetworkIndices.push_back(birthNetworks[i]);
+            }
             constructorBirthError = constructorBirthCounts.at(2);
             auto consumed = constructorBirthCounts.at(13);
             if (consumed != 0)
@@ -5030,7 +5142,7 @@ namespace AlienMetal
                     commands,
                     calculateNeuralSignalsPipeline,
                     parameters.particleCount,
-                    {particles, properties, connections, cellStates, objectEnergies, neuralNetworks, neuralStates, futureNeuralActivity},
+                    {particles, properties, connections, cellStates, objectEnergies, neuralNetworks, neuralStates, futureNeuralActivity, neuralNetworkIndices},
                     cellFunctionParameters);
                 encodeArguments(
                     commands,
@@ -5672,6 +5784,10 @@ namespace AlienMetal
                               << " objects=" << state.parameters.particleCount << " energies=" << state.energyCount << " energy_capacity=" << state.energyCapacity
                               << " energy_scan_count=" << (state.energyScanLevels.empty() ? 0 : state.energyScanLevels.front().count) << " genomes=" << state.genomeCount
                               << " genome_nodes=" << state.genomeNodeCount
+                              << " neural_slots=" << state.neuralNetworkCount << " neural_capacity=" << state.neuralNetworkCapacity
+                              << " neural_free_slots=" << state.freeNeuralNetworkIndices.size()
+                              << " neural_payload_mib=" << double(state.neuralNetworks.length) / (1024 * 1024)
+                              << " neural_index_mib=" << double(state.neuralNetworkIndices.length) / (1024 * 1024)
                               << " metal_allocated_mib=" << double(state.device.currentAllocatedSize) / (1024 * 1024) << '\n';
                 }
             }
@@ -5740,7 +5856,8 @@ namespace AlienMetal
             .muscleCells = sharedBufferView<MuscleCellData>(_impl->muscleCells, count),
             .genomeStates = sharedBufferView<GenomeStateData>(_impl->genomeStates, _impl->genomeCount),
             .genomeNodes = sharedBufferView<GenomeNodeTemplate>(_impl->genomeNodes, _impl->genomeNodeCount),
-            .neuralNetworks = sharedBufferView<NeuralNetworkData>(_impl->neuralNetworks, count),
+            .neuralNetworks = sharedBufferView<NeuralNetworkData>(_impl->neuralNetworks, count == 0 ? 0 : _impl->neuralNetworkCount),
+            .neuralNetworkIndices = sharedBufferView<UInt>(_impl->neuralNetworkIndices, count),
             .genomeGenes = sharedBufferView<GenomeGeneData>(_impl->genomeGenes, _impl->genomeGeneCount),
             .genomeEntries = sharedBufferView<SignalEntryData>(_impl->genomeEntries, _impl->genomeEntryCount),
             .genomeConstructors = sharedBufferView<ConstructorNodeData>(_impl->constructorNodes, _impl->genomeNodeCount)};
@@ -5852,7 +5969,11 @@ namespace AlienMetal
         std::vector<NeuralNetworkData> result(_impl->parameters.particleCount);
         if (!result.empty())
         {
-            std::memcpy(result.data(), sharedBufferContents(_impl->neuralNetworks), result.size() * sizeof(NeuralNetworkData));
+            auto view = getSceneView();
+            for (std::size_t i = 0; i < result.size(); ++i)
+            {
+                std::memcpy(&result.at(i), &view.getNeuralNetwork(i), sizeof(NeuralNetworkData));
+            }
         }
         return result;
     }

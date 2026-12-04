@@ -1490,7 +1490,9 @@ kernel void constructSameCreatureCells(
     device SensorDetectionData* detections [[buffer(23)]],
     device atomic_uint* requests [[buffer(24)]],
     device const uint* readyIndices [[buffer(25)]],
-    constant ConstructorBirthParameters& arguments [[buffer(26)]],
+    device uint* networkIndices [[buffer(26)]],
+    device const uint* birthNetworkIndices [[buffer(27)]],
+    constant ConstructorBirthParameters& arguments [[buffer(28)]],
     uint index [[thread_position_in_grid]])
 {
     if (index != 0)
@@ -1732,7 +1734,9 @@ kernel void constructSameCreatureCells(
             normal,
             0,
             id};
-        networks[destination] = node.network;
+        auto networkIndex = birthNetworkIndices[result[0]];
+        networkIndices[destination] = networkIndex;
+        networks[networkIndex] = node.network;
         neural[destination] = NeuralStateData{};
         signals[destination] = node.signal;
         sensors[destination] = node.sensor;

@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <numbers>
 
@@ -163,6 +164,55 @@ TEST(MetalSceneTests, ownedUploadRetainsDefaultsForAbsentOptionalPlanes)
     physics.step();
     EXPECT_NEAR(10.02f, physics.getParticles().at(0).position.x, 0.0001f);
     EXPECT_NEAR(20.01f, physics.getParticles().at(0).position.y, 0.0001f);
+}
+
+TEST(MetalSceneTests, packedNetworksShareOnlyBitIdenticalDefaultsAndPreserveEveryObjectType)
+{
+    constexpr UInt COUNT = 1024;
+    SceneBuffers buffers;
+    buffers.particles.resize(COUNT);
+    buffers.properties.resize(COUNT);
+    buffers.objectEnergies.resize(COUNT);
+    buffers.neuralNetworks.resize(COUNT);
+    for (UInt i = 0; i < COUNT; ++i)
+    {
+        buffers.particles.at(i).position = {float(i % 32) * 3 + 2, float(i / 32) * 3 + 2};
+        auto type = i % 4;
+        buffers.properties.at(i) = {type, type == CELL_PARTICLE ? 42u : 0u, 0, 0};
+        buffers.objectEnergies.at(i).id = 1000 + i;
+        buffers.objectEnergies.at(i).usableEnergy = 100;
+    }
+    buffers.neuralNetworks.at(0).biases[0] = -0.0f;
+    buffers.neuralNetworks.at(1).weights[17] = -13;
+    buffers.neuralNetworks.at(3).weights[1] = 5;
+    std::vector<NeuralNetworkData> expected(buffers.neuralNetworks.begin(), buffers.neuralNetworks.end());
+    buffers.nextEntityId = 1000 + COUNT;
+    PhysicsSettings config;
+    config.enableNeuralSignals = true;
+    MetalPhysics physics(config);
+    physics.setScene(std::move(buffers));
+    for (int frame = 0; frame < 2; ++frame)
+    {
+        auto view = physics.getSceneView();
+        ASSERT_EQ(COUNT, view.neuralNetworkIndices.size());
+        ASSERT_EQ(4, view.neuralNetworks.size());
+        ASSERT_TRUE(view.hasCompleteNeuralNetworks());
+        auto dense = physics.getNeuralNetworks();
+        ASSERT_EQ(COUNT, dense.size());
+        for (UInt i = 0; i < COUNT; ++i)
+        {
+            EXPECT_EQ(0, std::memcmp(&expected.at(i), &dense.at(i), sizeof(NeuralNetworkData))) << i;
+            EXPECT_EQ(0, std::memcmp(&expected.at(i), &view.getNeuralNetwork(i), sizeof(NeuralNetworkData))) << i;
+        }
+        auto invalid = view;
+        std::vector<UInt> badIndices(view.neuralNetworkIndices.begin(), view.neuralNetworkIndices.end());
+        badIndices.at(0) = UInt(view.neuralNetworks.size());
+        invalid.neuralNetworkIndices = badIndices;
+        EXPECT_THROW(invalid.getNeuralNetwork(0), std::invalid_argument);
+        invalid.neuralNetworkIndices = view.neuralNetworkIndices.first(COUNT - 1);
+        EXPECT_FALSE(invalid.hasCompleteNeuralNetworks());
+        physics.step();
+    }
 }
 
 TEST(MetalSceneTests, largeOwnedPlanesPreserveEveryObjectAndNeuralPayloadAfterGpuUpload)

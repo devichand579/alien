@@ -51,6 +51,7 @@ def main():
         return 1
     initialSwap = swapUsed()
     environment = os.environ.copy()
+    environment.setdefault("MallocLargeCache", "0")
     root = Path(__file__).resolve().parent.parent
     buildDir = Path(environment.get("ALIEN_MACOS_BUILD_DIR", root / "build-agent-macos"))
     loaderDir = buildDir / "vcpkg_installed/arm64-macos15/lib"

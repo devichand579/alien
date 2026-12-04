@@ -9,6 +9,8 @@ if [[ "$(uname -s)" != Darwin ]]; then
     exit 1
 fi
 
+export MallocLargeCache="${MallocLargeCache:-0}"
+
 if [[ ! -x "$buildDir/alien" || ! -x "$buildDir/RenderingTests" ]]; then
     printf '%s\n' 'Build the experimental desktop targets first:' \
         '  cmake --preset macos-desktop-agent' \

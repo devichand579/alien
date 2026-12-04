@@ -17,7 +17,7 @@ namespace AlienMetal
     {
         auto count = scene.particles.size();
         if (scene.properties.size() != count || scene.objectEnergies.size() != count || scene.cellStates.size() != count || scene.neuralStates.size() != count
-            || scene.signalCells.size() != count || scene.neuralNetworks.size() != count || scene.energies.size() != energyIds.size())
+            || scene.signalCells.size() != count || !scene.hasCompleteNeuralNetworks() || scene.energies.size() != energyIds.size())
         {
             throw std::logic_error("Metal geometry planes do not match the live scene");
         }
@@ -110,7 +110,7 @@ namespace AlienMetal
             result.hasCreature = true;
             result.lineageId = _scene.creatureStates[state.creatureIndex].lineageId;
             result.cellType = CellType(signal.type);
-            result.connectionWeights = _scene.neuralNetworks[index].connectionWeights;
+            result.connectionWeights = _scene.getNeuralNetwork(index).connectionWeights;
             result.energy = energy.usableEnergy + energy.energy;
             if ((state.flags & BIOLOGY_CONSTRUCTOR) != 0)
             {
