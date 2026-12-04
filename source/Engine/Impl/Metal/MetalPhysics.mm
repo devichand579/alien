@@ -836,12 +836,13 @@ namespace AlienMetal
         id<MTLBuffer> compactedCounters;
         id<MTLBuffer> removalCount;
         id<MTLBuffer> removalRandomStates;
-        id<MTLBuffer> removalEmissionFlags;
-        id<MTLBuffer> removalProposals;
+        // Emission proposal stages finish before the next producer starts; packed outputs stay separate until compaction.
+        id<MTLBuffer> emissionFlags;
+        id<MTLBuffer> emissionProposals;
+        id<MTLBuffer> emissionBudgetIndices;
         id<MTLBuffer> removalParticles;
         id<MTLBuffer> removalMetadata;
         id<MTLBuffer> removalRandomOutput;
-        id<MTLBuffer> removalBudgetIndices;
         id<MTLBuffer> removalResult;
         id<MTLBuffer> removalFinalCount;
         id<MTLComputePipelineState> processVoidsPipeline;
@@ -859,12 +860,9 @@ namespace AlienMetal
         UInt muscleOutputCapacity = 0;
         id<MTLBuffer> muscleResults;
         id<MTLBuffer> muscleRandomStates;
-        id<MTLBuffer> muscleCostFlags;
-        id<MTLBuffer> muscleCostProposals;
         id<MTLBuffer> muscleCostParticles;
         id<MTLBuffer> muscleCostMetadata;
         id<MTLBuffer> muscleCostRandomOutput;
-        id<MTLBuffer> muscleCostBudgetIndices;
         id<MTLBuffer> muscleCostResult;
         id<MTLBuffer> muscleFinalCount;
         id<MTLComputePipelineState> processMusclesPipeline;
@@ -877,12 +875,9 @@ namespace AlienMetal
         id<MTLBuffer> injectorOwners;
         id<MTLBuffer> injectorCloneFlags;
         id<MTLBuffer> injectorBirthFlags;
-        id<MTLBuffer> injectorCostFlags;
-        id<MTLBuffer> injectorCostProposals;
         id<MTLBuffer> injectorCostParticles;
         id<MTLBuffer> injectorCostMetadata;
         id<MTLBuffer> injectorCostRandomOutput;
-        id<MTLBuffer> injectorCostBudgetIndices;
         id<MTLBuffer> injectorRandomStates;
         id<MTLBuffer> injectorResult;
         id<MTLBuffer> injectorFinalCount;
@@ -896,12 +891,9 @@ namespace AlienMetal
         id<MTLBuffer> attackerEvents;
         id<MTLBuffer> attackerResults;
         id<MTLBuffer> attackerRandomStates;
-        id<MTLBuffer> attackerCostFlags;
-        id<MTLBuffer> attackerCostProposals;
         id<MTLBuffer> attackerCostParticles;
         id<MTLBuffer> attackerCostMetadata;
         id<MTLBuffer> attackerCostRandomOutput;
-        id<MTLBuffer> attackerCostBudgetIndices;
         id<MTLBuffer> attackerCostResult;
         id<MTLBuffer> attackerFinalCount;
         id<MTLComputePipelineState> resetAttackerEventsPipeline;
@@ -1096,9 +1088,7 @@ namespace AlienMetal
         std::uint64_t frameFirstId = 1;
         std::uint64_t maxObjectId = 0;
         id<MTLBuffer> radiationRandomStates;
-        id<MTLBuffer> radiationFlags;
         id<MTLBuffer> radiationLosses;
-        id<MTLBuffer> radiationProposals;
         id<MTLBuffer> radiationParticles;
         id<MTLBuffer> radiationMetadata;
         id<MTLBuffer> radiationRandomOutput;
@@ -1107,7 +1097,6 @@ namespace AlienMetal
         id<MTLBuffer> sources;
         id<MTLBuffer> activeSources;
         id<MTLBuffer> budgetState;
-        id<MTLBuffer> radiationBudgetIndices;
         id<MTLComputePipelineState> radiationBudgetGatherPipeline;
         id<MTLComputePipelineState> radiationBackflowPipeline;
         id<MTLComputePipelineState> radiationBudgetRollbackPipeline;
@@ -1454,14 +1443,9 @@ namespace AlienMetal
                 growScratch(rigidMembers, count * sizeof(UInt));
                 growScratch(rigidTasks, count * sizeof(UInt));
             }
-            if (candidate.enableBackflow)
+            if (candidate.enableBackflow && usesEmissionScratch())
             {
-                auto size = std::size_t(objectCapacity) * sizeof(UInt);
-                growScratch(radiationBudgetIndices, size);
-                growScratch(attackerCostBudgetIndices, size);
-                growScratch(injectorCostBudgetIndices, size);
-                growScratch(muscleCostBudgetIndices, size);
-                growScratch(removalBudgetIndices, size);
+                growScratch(emissionBudgetIndices, std::size_t(objectCapacity) * sizeof(UInt));
             }
             if (candidate.enableEnergyTransformation)
             {
@@ -2022,6 +2006,13 @@ namespace AlienMetal
                     }
                 }
             }
+            auto prepareAttackers = enableAttackers && (newAttackerCount != 0 || enableSameCreatureConstruction);
+            auto prepareInjectors = enableInjectors && (newInjectorCount != 0 || enableSameCreatureConstruction);
+            auto muscleSize = enableMuscles && (newMuscleCount != 0 || enableSameCreatureConstruction) ? source.size() : 0;
+            auto emissionSize = enableRadiation || enableInstantCellRemoval || prepareAttackers || prepareInjectors || muscleSize != 0 ? source.size() : 0;
+            auto newEmissionFlags = makeBuffer(emissionSize * sizeof(UInt));
+            auto newEmissionProposals = makeBuffer(emissionSize * sizeof(EnergyParticle));
+            auto newEmissionBudgetIndices = makeBuffer(enableBackflow ? emissionSize * sizeof(UInt) : 0);
             auto removalSize = enableInstantCellRemoval ? source.size() : 0;
             auto newVoidExecuted = makeBuffer(enableVoids ? source.size() * sizeof(UInt) : 0);
             auto detonatorSize = enableDetonators && newDetonators ? source.size() : 0;
@@ -2034,12 +2025,9 @@ namespace AlienMetal
             auto newRemovalFlags = makeBuffer(removalSize * sizeof(UInt));
             auto newSurvivorFlags = makeBuffer(removalSize * sizeof(UInt));
             auto newCompactedSensorFlags = makeBuffer(removalSize * sizeof(UInt));
-            auto newRemovalEmissionFlags = makeBuffer(removalSize * sizeof(UInt));
-            auto newRemovalProposals = makeBuffer(removalSize * sizeof(EnergyParticle));
             auto newRemovalParticles = makeBuffer(removalSize * sizeof(EnergyParticle));
             auto newRemovalMetadata = makeBuffer(removalSize * sizeof(EnergyMetadata));
             auto newRemovalRandomOutput = makeBuffer(removalSize * sizeof(RandomState));
-            auto newRemovalBudgetIndices = makeBuffer(enableBackflow ? removalSize * sizeof(UInt) : 0);
             auto newRemovalRandomStates = makeBuffer(removalSize * sizeof(RandomState));
             for (std::size_t i = 0; i < removalSize; ++i)
             {
@@ -2090,8 +2078,6 @@ namespace AlienMetal
             auto densityCount = std::size_t(parameters.gridWidth / 8) * (parameters.gridHeight / 8);
             auto tileWordCount = std::size_t((parameters.gridWidth + 24) / 8) * ((parameters.gridHeight + 24) / 8) * 2;
             auto blockCount = std::size_t((parameters.gridWidth + 31) / 32) * ((parameters.gridHeight + 31) / 32);
-            auto prepareAttackers = enableAttackers && (newAttackerCount != 0 || enableSameCreatureConstruction);
-            auto prepareInjectors = enableInjectors && (newInjectorCount != 0 || enableSameCreatureConstruction);
             auto prepareSensorGrid = (enableSensors && (!newSensorIndices.empty() || enableSameCreatureConstruction)) || prepareAttackers || prepareInjectors;
             auto newSensorDensities = makeBuffer(prepareSensorGrid ? densityCount * sizeof(SensorDensitySlot) : 0);
             auto newSensorTiles = makeBuffer(prepareSensorGrid ? tileWordCount * sizeof(UInt) : 0);
@@ -2109,14 +2095,10 @@ namespace AlienMetal
                 auto id = randomObjectId(i);
                 static_cast<RandomState*>(newAttackerRandom.contents)[i] = makeRandom(randomSeed ^ id ^ 0x8cb92ba72f3d8dd7ull, id);
             }
-            auto newAttackerFlags = makeBuffer(attackerSize * sizeof(UInt));
-            auto newAttackerProposals = makeBuffer(attackerSize * sizeof(EnergyParticle));
             auto attackerOutputSize = prepareAttackers ? newAttackerCount : UInt(0);
             auto newAttackerParticles = makeBuffer(attackerOutputSize * sizeof(EnergyParticle));
             auto newAttackerMetadata = makeBuffer(attackerOutputSize * sizeof(EnergyMetadata));
             auto newAttackerRandomOutput = makeBuffer(attackerOutputSize * sizeof(RandomState));
-            auto newAttackerBudgetIndices = makeBuffer(enableBackflow ? attackerSize * sizeof(UInt) : 0);
-            auto muscleSize = enableMuscles && (newMuscleCount != 0 || enableSameCreatureConstruction) ? source.size() : 0;
             auto newMuscleResults = makeBuffer(source.size() * sizeof(MuscleResult));
             std::memset(newMuscleResults.contents, 0, newMuscleResults.length);
             auto newMuscleRandom = makeBuffer(muscleSize * sizeof(RandomState));
@@ -2125,25 +2107,19 @@ namespace AlienMetal
                 auto id = randomObjectId(i);
                 static_cast<RandomState*>(newMuscleRandom.contents)[i] = makeRandom(randomSeed ^ id ^ 0xa24baed4963ee407ull, id);
             }
-            auto newMuscleFlags = makeBuffer(muscleSize * sizeof(UInt));
-            auto newMuscleProposals = makeBuffer(muscleSize * sizeof(EnergyParticle));
             auto muscleOutputSize = enableMuscles ? newMuscleCount : UInt(0);
             auto newMuscleParticles = makeBuffer(muscleOutputSize * sizeof(EnergyParticle));
             auto newMuscleMetadata = makeBuffer(muscleOutputSize * sizeof(EnergyMetadata));
             auto newMuscleRandomOutput = makeBuffer(muscleOutputSize * sizeof(RandomState));
-            auto newMuscleBudgetIndices = makeBuffer(enableBackflow ? muscleSize * sizeof(UInt) : 0);
             auto injectorSize = prepareInjectors ? source.size() : 0;
             auto newInjectorResults = makeBuffer(source.size() * sizeof(InjectorResult));
             auto newInjectorOwners = makeBuffer(injectorSize * sizeof(UInt));
             auto newInjectorCloneFlags = makeBuffer(injectorSize * sizeof(UInt));
             auto newInjectorBirthFlags = makeBuffer(injectorSize * sizeof(UInt));
-            auto newInjectorCostFlags = makeBuffer(injectorSize * sizeof(UInt));
-            auto newInjectorCostProposals = makeBuffer(injectorSize * sizeof(EnergyParticle));
             auto injectorOutputSize = prepareInjectors ? newInjectorCount : UInt(0);
             auto newInjectorCostParticles = makeBuffer(injectorOutputSize * sizeof(EnergyParticle));
             auto newInjectorCostMetadata = makeBuffer(injectorOutputSize * sizeof(EnergyMetadata));
             auto newInjectorCostRandomOutput = makeBuffer(injectorOutputSize * sizeof(RandomState));
-            auto newInjectorCostBudgetIndices = makeBuffer(injectorSize * sizeof(UInt));
             auto newInjectorRandomStates = makeBuffer(injectorSize * sizeof(RandomState));
             std::memset(newInjectorResults.contents, 0, newInjectorResults.length);
             for (std::size_t i = 0; i < injectorSize; ++i)
@@ -2171,13 +2147,10 @@ namespace AlienMetal
             auto newObjectEnergyLocks = makeBuffer(enableEnergyAbsorption ? source.size() * sizeof(UInt) : 0);
             auto radiationSize = enableRadiation ? source.size() : 0;
             auto newRadiationRandom = makeBuffer(radiationSize * sizeof(RandomState));
-            auto newRadiationFlags = makeBuffer(radiationSize * sizeof(UInt));
             auto newRadiationLosses = makeBuffer(radiationSize * sizeof(Float2));
-            auto newRadiationProposals = makeBuffer(radiationSize * sizeof(EnergyParticle));
             auto newRadiationParticles = makeBuffer(radiationSize * sizeof(EnergyParticle));
             auto newRadiationMetadata = makeBuffer(radiationSize * sizeof(EnergyMetadata));
             auto newRadiationRandomOutput = makeBuffer(radiationSize * sizeof(RandomState));
-            auto newRadiationBudgetIndices = makeBuffer(enableBackflow ? radiationSize * sizeof(UInt) : 0);
             auto newDensities = makeBuffer(source.size() * sizeof(float));
             auto newSphResults = makeBuffer(source.size() * sizeof(SphResult));
             auto newBoundaryForces = makeBuffer(source.size() * sizeof(Float2));
@@ -2324,13 +2297,13 @@ namespace AlienMetal
             objectRemovalFlags = newRemovalFlags;
             objectSurvivorFlags = newSurvivorFlags;
             compactedSensorFlags = newCompactedSensorFlags;
-            removalEmissionFlags = newRemovalEmissionFlags;
-            removalProposals = newRemovalProposals;
             removalParticles = newRemovalParticles;
             removalMetadata = newRemovalMetadata;
             removalRandomOutput = newRemovalRandomOutput;
-            removalBudgetIndices = newRemovalBudgetIndices;
             removalRandomStates = newRemovalRandomStates;
+            emissionFlags = newEmissionFlags;
+            emissionProposals = newEmissionProposals;
+            emissionBudgetIndices = newEmissionBudgetIndices;
             sensorIndices = newSensorIndexBuffer;
             sensorRandomStates = newSensorRandomStates;
             sensorDetections = newSensorDetections;
@@ -2352,23 +2325,17 @@ namespace AlienMetal
             muscleOutputCapacity = muscleOutputSize;
             muscleResults = newMuscleResults;
             muscleRandomStates = newMuscleRandom;
-            muscleCostFlags = newMuscleFlags;
-            muscleCostProposals = newMuscleProposals;
             muscleCostParticles = newMuscleParticles;
             muscleCostMetadata = newMuscleMetadata;
             muscleCostRandomOutput = newMuscleRandomOutput;
-            muscleCostBudgetIndices = newMuscleBudgetIndices;
             attackerCount = newAttackerCount;
             attackerOutputCapacity = attackerOutputSize;
             attackerEvents = newAttackerEvents;
             attackerResults = newAttackerResults;
             attackerRandomStates = newAttackerRandom;
-            attackerCostFlags = newAttackerFlags;
-            attackerCostProposals = newAttackerProposals;
             attackerCostParticles = newAttackerParticles;
             attackerCostMetadata = newAttackerMetadata;
             attackerCostRandomOutput = newAttackerRandomOutput;
-            attackerCostBudgetIndices = newAttackerBudgetIndices;
             communicationSenders = newSenders;
             communicationReceivers = newReceivers;
             communicationRange = newCommunicationRange;
@@ -2394,23 +2361,17 @@ namespace AlienMetal
             injectorOwners = newInjectorOwners;
             injectorCloneFlags = newInjectorCloneFlags;
             injectorBirthFlags = newInjectorBirthFlags;
-            injectorCostFlags = newInjectorCostFlags;
-            injectorCostProposals = newInjectorCostProposals;
             injectorCostParticles = newInjectorCostParticles;
             injectorCostMetadata = newInjectorCostMetadata;
             injectorCostRandomOutput = newInjectorCostRandomOutput;
-            injectorCostBudgetIndices = newInjectorCostBudgetIndices;
             injectorRandomStates = newInjectorRandomStates;
             creatureCount = UInt(newCreatureData.size());
             objectEnergyLocks = newObjectEnergyLocks;
             radiationRandomStates = newRadiationRandom;
-            radiationFlags = newRadiationFlags;
             radiationLosses = newRadiationLosses;
-            radiationProposals = newRadiationProposals;
             radiationParticles = newRadiationParticles;
             radiationMetadata = newRadiationMetadata;
             radiationRandomOutput = newRadiationRandomOutput;
-            radiationBudgetIndices = newRadiationBudgetIndices;
             for (auto const& creature : newCreatureData)
             {
                 newMaxObjectId = std::max({newMaxObjectId, creature.id, creature.genomeId});
@@ -2445,6 +2406,7 @@ namespace AlienMetal
             parameters.connectionCount = UInt(sourceConnections.size());
             parameters.fusionCandidateCapacity = candidateCapacity;
             graphUpdateStats = {};
+            profileEmissionScratch();
         }
 
         void uploadEnergies(std::span<EnergyParticle const> source, std::span<std::uint64_t const> ids, std::optional<std::uint64_t> firstId = {})
@@ -2752,6 +2714,15 @@ namespace AlienMetal
                 }
             };
             auto count = std::size_t(capacity);
+            if (usesEmissionScratch())
+            {
+                grow(emissionFlags, count * sizeof(UInt));
+                grow(emissionProposals, count * sizeof(EnergyParticle));
+                if (enableBackflow)
+                {
+                    grow(emissionBudgetIndices, count * sizeof(UInt));
+                }
+            }
             grow(particles, count * sizeof(Particle));
             grow(properties, count * sizeof(ParticleProperties));
             grow(objectEnergies, count * sizeof(ObjectEnergy));
@@ -2768,23 +2739,11 @@ namespace AlienMetal
             {
                 grow(attackerEvents, count * sizeof(UInt));
                 grow(attackerRandomStates, count * sizeof(RandomState));
-                grow(attackerCostFlags, count * sizeof(UInt));
-                grow(attackerCostProposals, count * sizeof(EnergyParticle));
-                if (enableBackflow)
-                {
-                    grow(attackerCostBudgetIndices, count * sizeof(UInt));
-                }
             }
             grow(muscleResults, count * sizeof(MuscleResult));
             if (hasMuscles())
             {
                 grow(muscleRandomStates, count * sizeof(RandomState));
-                grow(muscleCostFlags, count * sizeof(UInt));
-                grow(muscleCostProposals, count * sizeof(EnergyParticle));
-                if (enableBackflow)
-                {
-                    grow(muscleCostBudgetIndices, count * sizeof(UInt));
-                }
             }
             grow(injectorResults, count * sizeof(InjectorResult));
             if (hasInjectors())
@@ -2792,9 +2751,6 @@ namespace AlienMetal
                 grow(injectorOwners, count * sizeof(UInt));
                 grow(injectorCloneFlags, count * sizeof(UInt));
                 grow(injectorBirthFlags, count * sizeof(UInt));
-                grow(injectorCostFlags, count * sizeof(UInt));
-                grow(injectorCostProposals, count * sizeof(EnergyParticle));
-                grow(injectorCostBudgetIndices, count * sizeof(UInt));
                 grow(injectorRandomStates, count * sizeof(RandomState));
             }
             grow(sensorCells, count * sizeof(SensorCellData));
@@ -2809,15 +2765,9 @@ namespace AlienMetal
                 grow(objectSurvivorFlags, count * sizeof(UInt));
                 grow(compactedSensorFlags, count * sizeof(UInt));
                 grow(removalRandomStates, count * sizeof(RandomState));
-                grow(removalEmissionFlags, count * sizeof(UInt));
-                grow(removalProposals, count * sizeof(EnergyParticle));
                 grow(removalParticles, count * sizeof(EnergyParticle));
                 grow(removalMetadata, count * sizeof(EnergyMetadata));
                 grow(removalRandomOutput, count * sizeof(RandomState));
-                if (enableBackflow)
-                {
-                    grow(removalBudgetIndices, count * sizeof(UInt));
-                }
             }
             if (enableSensors)
             {
@@ -2873,16 +2823,10 @@ namespace AlienMetal
             if (enableRadiation)
             {
                 grow(radiationRandomStates, count * sizeof(RandomState));
-                grow(radiationFlags, count * sizeof(UInt));
                 grow(radiationLosses, count * sizeof(Float2));
-                grow(radiationProposals, count * sizeof(EnergyParticle));
                 grow(radiationParticles, count * sizeof(EnergyParticle));
                 grow(radiationMetadata, count * sizeof(EnergyMetadata));
                 grow(radiationRandomOutput, count * sizeof(RandomState));
-                if (enableBackflow)
-                {
-                    grow(radiationBudgetIndices, count * sizeof(UInt));
-                }
             }
             if (usesConnectionSlots())
             {
@@ -2964,6 +2908,7 @@ namespace AlienMetal
                 }
             }
             objectCapacity = capacity;
+            profileEmissionScratch();
         }
 
         struct CompactPlane
@@ -3514,6 +3459,21 @@ namespace AlienMetal
             }
         }
 
+        bool usesEmissionScratch() const
+        {
+            return enableRadiation || enableInstantCellRemoval || hasAttackers() || hasInjectors() || hasMuscles();
+        }
+
+        void profileEmissionScratch() const
+        {
+            if (profileSteps)
+            {
+                std::clog << "metal_emission_scratch_profile timestep=" << timestep << " object_capacity=" << objectCapacity
+                          << " flags_bytes=" << emissionFlags.length << " proposals_bytes=" << emissionProposals.length
+                          << " budget_indices_bytes=" << emissionBudgetIndices.length << std::endl;
+            }
+        }
+
         void encodeRadiation(id<MTLCommandBuffer> commands)
         {
             if (!enableRadiation || parameters.particleCount == 0)
@@ -3532,34 +3492,34 @@ namespace AlienMetal
                  objectEnergies,
                  radiationRandomStates,
                  layers,
-                 radiationFlags,
+                 emissionFlags,
                  radiationLosses,
-                 radiationProposals,
+                 emissionProposals,
                  sources,
                  activeSources},
                 radiationParameters);
-            encodePrefixScan(commands, radiationFlags);
+            encodePrefixScan(commands, emissionFlags);
             if (enableBackflow)
             {
-                encode(commands, radiationBudgetGatherPipeline, parameters.particleCount, {radiationFlags, scanLevels.front().offsets, radiationBudgetIndices});
+                encode(commands, radiationBudgetGatherPipeline, parameters.particleCount, {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices});
                 budgetParameters.objectCount = parameters.particleCount;
                 encodeArguments(
                     commands,
                     radiationBackflowPipeline,
                     1,
-                    {radiationFlags, scanLevels.front().offsets, radiationBudgetIndices, radiationProposals, budgetState},
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices, emissionProposals, budgetState},
                     budgetParameters);
-                encodePrefixScan(commands, radiationFlags);
+                encodePrefixScan(commands, emissionFlags);
             }
             encodeArguments(
                 commands,
                 radiationCommitPipeline,
                 parameters.particleCount,
                 {objectEnergies,
-                 radiationFlags,
+                 emissionFlags,
                  scanLevels.front().offsets,
                  radiationLosses,
-                 radiationProposals,
+                 emissionProposals,
                  radiationParticles,
                  radiationMetadata,
                  radiationRandomOutput,
@@ -3912,28 +3872,28 @@ namespace AlienMetal
                  attackerEvents,
                  attackerResults,
                  attackerRandomStates,
-                 attackerCostFlags,
-                 attackerCostProposals,
+                 emissionFlags,
+                 emissionProposals,
                  sources,
                  activeSources},
                 attackerParameters);
             encode(commands, applyAttackerEventsPipeline, parameters.particleCount, {particles, attackerEvents, attackerResults, neuralStates});
-            encodePrefixScan(commands, attackerCostFlags);
+            encodePrefixScan(commands, emissionFlags);
             if (enableBackflow)
             {
                 encode(
                     commands,
                     radiationBudgetGatherPipeline,
                     parameters.particleCount,
-                    {attackerCostFlags, scanLevels.front().offsets, attackerCostBudgetIndices});
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices});
                 budgetParameters.objectCount = parameters.particleCount;
                 encodeArguments(
                     commands,
                     radiationBackflowPipeline,
                     1,
-                    {attackerCostFlags, scanLevels.front().offsets, attackerCostBudgetIndices, attackerCostProposals, budgetState},
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices, emissionProposals, budgetState},
                     budgetParameters);
-                encodePrefixScan(commands, attackerCostFlags);
+                encodePrefixScan(commands, emissionFlags);
             }
             radiationParameters.physics = parameters;
             radiationParameters.objectCount = parameters.particleCount;
@@ -3942,8 +3902,8 @@ namespace AlienMetal
                 commands,
                 commitAttackerRadiationPipeline,
                 parameters.particleCount,
-                {attackerCostProposals,
-                 attackerCostFlags,
+                {emissionProposals,
+                 emissionFlags,
                  scanLevels.front().offsets,
                  radiationResult,
                  energySplitResult,
@@ -3986,31 +3946,31 @@ namespace AlienMetal
                  muscleCells,
                  muscleResults,
                  muscleRandomStates,
-                 muscleCostFlags,
-                 muscleCostProposals,
+                 emissionFlags,
+                 emissionProposals,
                  sources,
                  activeSources},
                 muscleParameters);
-            encodePrefixScan(commands, muscleCostFlags);
+            encodePrefixScan(commands, emissionFlags);
             if (enableBackflow)
             {
                 encode(
-                    commands, radiationBudgetGatherPipeline, parameters.particleCount, {muscleCostFlags, scanLevels.front().offsets, muscleCostBudgetIndices});
+                    commands, radiationBudgetGatherPipeline, parameters.particleCount, {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices});
                 budgetParameters.objectCount = parameters.particleCount;
                 encodeArguments(
                     commands,
                     radiationBackflowPipeline,
                     1,
-                    {muscleCostFlags, scanLevels.front().offsets, muscleCostBudgetIndices, muscleCostProposals, budgetState},
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices, emissionProposals, budgetState},
                     budgetParameters);
-                encodePrefixScan(commands, muscleCostFlags);
+                encodePrefixScan(commands, emissionFlags);
             }
             encodeArguments(
                 commands,
                 commitMuscleRadiationPipeline,
                 parameters.particleCount,
-                {muscleCostProposals,
-                 muscleCostFlags,
+                {emissionProposals,
+                 emissionFlags,
                  scanLevels.front().offsets,
                  radiationResult,
                  energySplitResult,
@@ -4052,36 +4012,36 @@ namespace AlienMetal
                  objectEnergies,
                  removalRandomStates,
                  objectRemovalFlags,
-                 removalEmissionFlags,
-                 removalProposals,
+                 emissionFlags,
+                 emissionProposals,
                  sources,
                  activeSources,
                  removalCount,
                  layers},
                 cellDecayParameters);
-            encodePrefixScan(commands, removalEmissionFlags);
+            encodePrefixScan(commands, emissionFlags);
             if (enableBackflow)
             {
                 encode(
                     commands,
                     radiationBudgetGatherPipeline,
                     parameters.particleCount,
-                    {removalEmissionFlags, scanLevels.front().offsets, removalBudgetIndices});
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices});
                 budgetParameters.objectCount = parameters.particleCount;
                 encodeArguments(
                     commands,
                     radiationBackflowPipeline,
                     1,
-                    {removalEmissionFlags, scanLevels.front().offsets, removalBudgetIndices, removalProposals, budgetState},
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices, emissionProposals, budgetState},
                     budgetParameters);
-                encodePrefixScan(commands, removalEmissionFlags);
+                encodePrefixScan(commands, emissionFlags);
             }
             encodeArguments(
                 commands,
                 commitRemovalPipeline,
                 parameters.particleCount,
-                {removalProposals,
-                 removalEmissionFlags,
+                {emissionProposals,
+                 emissionFlags,
                  scanLevels.front().offsets,
                  radiationResult,
                  energySplitResult,
@@ -4308,8 +4268,8 @@ namespace AlienMetal
                  injectorRandomStates,
                  injectorResults,
                  injectorCloneFlags,
-                 injectorCostFlags,
-                 injectorCostProposals,
+                 emissionFlags,
+                 emissionProposals,
                  sources,
                  activeSources},
                 injectorParameters);
@@ -4320,28 +4280,28 @@ namespace AlienMetal
                 parameters.particleCount,
                 {injectorCloneFlags, scanLevels.front().offsets, injectorResults, injectorResult},
                 injectorParameters);
-            encodePrefixScan(commands, injectorCostFlags);
+            encodePrefixScan(commands, emissionFlags);
             if (enableBackflow)
             {
                 encode(
                     commands,
                     radiationBudgetGatherPipeline,
                     parameters.particleCount,
-                    {injectorCostFlags, scanLevels.front().offsets, injectorCostBudgetIndices});
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices});
                 budgetParameters.objectCount = parameters.particleCount;
                 encodeArguments(
                     commands,
                     radiationBackflowPipeline,
                     1,
-                    {injectorCostFlags, scanLevels.front().offsets, injectorCostBudgetIndices, injectorCostProposals, budgetState},
+                    {emissionFlags, scanLevels.front().offsets, emissionBudgetIndices, emissionProposals, budgetState},
                     budgetParameters);
-                encodePrefixScan(commands, injectorCostFlags);
+                encodePrefixScan(commands, emissionFlags);
             }
             encode(
                 commands,
                 indexInjectorBirthsPipeline,
                 parameters.particleCount,
-                {injectorCostFlags, scanLevels.front().offsets, injectorResults, injectorBirthFlags});
+                {emissionFlags, scanLevels.front().offsets, injectorResults, injectorBirthFlags});
             encodePrefixScan(commands, injectorBirthFlags);
             encodeArguments(
                 commands,
@@ -4357,7 +4317,7 @@ namespace AlienMetal
                  objectEnergies,
                  neuralStates,
                  creatureStates,
-                 injectorCostProposals,
+                 emissionProposals,
                  injectorCostParticles,
                  injectorCostMetadata,
                  injectorCostRandomOutput,

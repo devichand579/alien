@@ -10,7 +10,7 @@ smooth large-world GUI rendering or hour-long stability.
 | Area | Implemented | Remaining |
 | --- | --- | --- |
 | Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes; full descriptions are materialized on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still refresh the description after each update. |
-| Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. | Audit dense function proposals, result planes, and neural storage; preserve their per-object indexing until it is explicitly redesigned. |
+| Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share flags, proposals, and budget-index scratch. | Audit result planes and neural storage; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. The duplicate staging allocations and staging-to-device copies are removed. | GPU geometry generation and removal of the remaining CPU working buffers and asynchronous host snapshot copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
@@ -84,6 +84,63 @@ kept normal memory pressure and added no swap. Correctness and recording checks
 used Metal API and shader validation; timing comparisons disabled validation.
 Reports are under `build-agent-tools/local-stability/statistics-cache/` and
 `build-agent-tools/local-stability/larger-scenes/`.
+
+## Shared emission scratch
+
+Radiation, injection costs, attacker costs, muscle costs, and cell removal each
+finish their proposal, scan, backflow, and commit operations before the next
+emission producer starts. They now reuse one flags buffer, one proposal buffer,
+and one backflow-index buffer. Each proposal kernel initializes its flags across
+the dispatched object population. Metal compute encoders retain their sequential
+ordering and tracked resource dependencies.
+
+The buffers grow with object capacity, including transformation and constructor
+births. Enabling backflow through a live settings update grows the shared index
+buffer before it is used. Uploads prepare scratch when constructors can introduce
+new function participants, even if no such participants exist initially.
+Profiling reports the retained lengths as `metal_emission_scratch_profile` when
+`ALIEN_METAL_PROFILE=1`.
+
+Packed emission outputs remain separate until energy compaction consumes them;
+early radiation also contributes to sensor density. Sharing those live outputs
+would overwrite data still needed by later stages. Persistent random streams,
+results, emitted particles, and the simulation operators are unchanged.
+
+A GPU regression exercises all five emission kinds in the same timestep, with
+an injected creature, a transformed newborn object, and a removed cell. It checks
+the exact birth IDs, emitted costs, and total energy through subsequent live
+backflow changes. The wider operator, constructor, mutation, settings, and CLI
+tests provide coverage for growth and state reconstruction.
+
+In the 806,537-object resource-139 world, instrumentation measured retained
+emission scratch at 129,045,920 bytes before sharing and 25,809,184 bytes after
+sharing: 123.07 MiB to 24.61 MiB, saving 98.45 MiB at upload. All five producers
+and backflow were enabled. Eight-step GPU runs, including final save, sampled
+process peaks of 4,235.8 and 4,123.8 MiB. Their simulation phases took 893 and
+891 ms; this change targets memory, without a measured throughput improvement.
+The shared scratch also grew correctly to 872,073 object slots during births.
+
+A native dense-view recording of the same world advanced 60 GPU steps and
+exported 61 frames at 1920 x 1080 / 60 FPS. Sampled process peaks, including the
+encoder, fell from 5,926.9 to 5,802.1 MiB; elapsed recording times were 13.95 and
+13.78 seconds. Both used 23 bottom-level builds / 109 updates and one top-level
+build / 131 updates. These are short single comparisons, with normal timing and
+allocation variation; they do not establish sustained live 60 FPS.
+
+All 45 Metal CTest groups passed across guarded runs with API/shader validation,
+including the saved CUDA-reference comparison. Its Python comparison needed a
+higher process budget than the small GPU tests: the first run stopped at the
+4 GiB guard, and the required capture/comparison pair passed under an 8 GiB guard.
+Memory pressure stayed normal and no swap was added in these checks.
+
+The large-world independent replays are not bit-identical. After eight steps,
+both builds had 806,523 objects, 14,229 energy particles, and identical creature
+and genome descriptions. An additional replay of the unchanged baseline also
+diverged in per-object floating-point state, with comparable or larger maximum
+position/velocity differences. The independent native videos measured 53.27 dB
+decoded PSNR; this is a comparison of evolving simulations, not a pixel-equality
+claim or a rendering-quality adjustment. Reports and videos are under
+`build-agent-tools/local-stability/emission-scratch/`.
 
 ## Unified geometry buffers
 

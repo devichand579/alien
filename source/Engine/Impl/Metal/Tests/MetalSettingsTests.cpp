@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <vector>
@@ -171,6 +172,99 @@ TEST(MetalSettingsTests, enablesBackflowAfterUploadWithoutLosingExistingEnergy)
         after += energy.energy + energy.usableEnergy;
     }
     EXPECT_NEAR(before, after, 0.02);
+}
+
+TEST(MetalSettingsTests, concurrentEmissionKindsPreserveEnergyThroughGrowthRemovalAndBackflowChanges)
+{
+    PhysicsSettings config;
+    config.enableAngularForces = false;
+    config.enableRadiation = true;
+    config.radiationProbability = 1;
+    config.radiationType1Strength.fill(0.01f);
+    config.enableMuscles = true;
+    config.enableAttackers = true;
+    config.enableInjectors = true;
+    config.enableInstantCellRemoval = true;
+    config.enableCellDecay = true;
+    config.cellDeathProbability.fill(1);
+    config.minCellEnergy.fill(0);
+    config.muscleEnergyCost.fill(2);
+    config.attackerEnergyCost.fill(3);
+    config.injectorEnergyCost.fill(4);
+    config.enableEnergyTransformation = true;
+    config.normalCellEnergy.fill(50);
+    std::array positions{Float2{10, 10}, Float2{20, 20}, Float2{40, 40}, Float2{41, 40}, Float2{80, 80}};
+    std::vector<Particle> particles;
+    std::vector<ParticleProperties> properties;
+    std::vector<ObjectEnergy> energies;
+    std::vector<CellStateData> cells(positions.size());
+    std::vector<NeuralStateData> neural(positions.size());
+    std::vector<SignalCellData> signals(positions.size());
+    std::vector<MuscleCellData> muscles(positions.size());
+    std::array creatures{CreatureStateData{500, 0, 1, 0, 0, 7, 3},
+        CreatureStateData{600, 0, 1, 0, 0, 8, 1}, CreatureStateData{700, 0, 1, 0, 0, 9, 1}};
+    for (size_t i = 0; i < positions.size(); ++i)
+    {
+        auto creature = i < 3 ? 0u : UInt(i - 2);
+        particles.push_back({positions.at(i), {}, 0, 0, 0, 0});
+        properties.push_back({CELL_PARTICLE, UInt(creatures.at(creature).id), 0, 0, UInt(i)});
+        energies.push_back({60, 0, 100, 5, UInt64(i + 1)});
+        cells.at(i).creatureIndex = creature;
+        cells.at(i).frontAngle = 0;
+        neural.at(i).activity.signals[0] = 1;
+    }
+    energies.at(1).energy = 0;
+    signals.at(0).type = SIGNAL_MUSCLE_CELL;
+    muscles.at(0).mode = MUSCLE_DIRECT_MOVEMENT;
+    signals.at(1).type = SIGNAL_ATTACKER_CELL;
+    signals.at(1).mode = ATTACK_FREE_CELL;
+    signals.at(2).type = SIGNAL_INJECTOR_CELL;
+    cells.at(3).flags = BIOLOGY_CONSTRUCTOR | BIOLOGY_CONSTRUCTOR_GENE_AVAILABLE;
+    cells.at(4).state = BIOLOGY_DYING;
+    creatures.at(0).genomeId = 800;
+    creatures.at(1).genomeId = 900;
+    MetalPhysics physics(config);
+    physics.setParticles(particles, {}, properties, energies, cells, creatures, {}, neural, signals, {}, {}, std::array<UInt, 1>{1}, muscles);
+    physics.setEnergyParticles(std::array{EnergyParticle{{110, 110}, {}, 150, 5}}, std::array<UInt64, 1>{10000});
+    auto totalEnergy = [&]
+    {
+        double result = physics.getExternalEnergy();
+        for (auto const& energy : physics.getObjectEnergies())
+        {
+            result += double(energy.energy) + energy.usableEnergy;
+        }
+        for (auto const& energy : physics.getEnergyParticles())
+        {
+            result += energy.energy;
+        }
+        return result;
+    };
+    auto initialEnergy = totalEnergy();
+    physics.step();
+    EXPECT_EQ(5, physics.getParticles().size());
+    EXPECT_EQ(4, physics.getCreatureStates().size());
+    EXPECT_EQ(9, physics.getEnergyParticles().size());
+    EXPECT_EQ(1, physics.getInjectorResults().at(2).succeeded);
+    EXPECT_EQ(1, physics.getMuscleResults().at(0).processed);
+    EXPECT_GT(physics.getInjectorResults().at(2).radiatedEnergy, 0);
+    EXPECT_GT(physics.getAttackerResults().at(1).radiatedEnergy, 0);
+    EXPECT_GT(physics.getMuscleResults().at(0).radiatedEnergy, 0);
+    EXPECT_EQ((std::vector<UInt64>{10001, 10002, 10003, 10004, 10005, 10007, 10008, 10009, 10010}), physics.getEnergyIds());
+    EXPECT_EQ(10011, physics.getObjectIds().back());
+    EXPECT_NEAR(initialEnergy, totalEnergy(), 0.01);
+    for (float factor : {0.25f, 0.0f, 1.0f})
+    {
+        config.externalEnergy = physics.getExternalEnergy();
+        config.externalEnergyBackflowFactor.fill(factor);
+        physics.updateSettings(config);
+        physics.step(10);
+        EXPECT_NEAR(initialEnergy, totalEnergy(), 0.02);
+        auto ids = physics.getObjectIds();
+        auto energyIds = physics.getEnergyIds();
+        ids.insert(ids.end(), energyIds.begin(), energyIds.end());
+        std::ranges::sort(ids);
+        EXPECT_EQ(ids.end(), std::adjacent_find(ids.begin(), ids.end()));
+    }
 }
 
 TEST(MetalSettingsTests, enablesTransformationWithAnExistingEnergyPopulation)
