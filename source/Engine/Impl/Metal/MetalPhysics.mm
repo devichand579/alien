@@ -999,6 +999,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> commitDeletionPipeline;
         id<MTLComputePipelineState> clearIncomingPipeline;
         id<MTLComputePipelineState> countIncomingPipeline;
+        id<MTLComputePipelineState> inspectionPipeline;
         id<MTLComputePipelineState> scanPipeline;
         id<MTLComputePipelineState> scanAddPipeline;
         id<MTLComputePipelineState> incomingRangePipeline;
@@ -1191,6 +1192,7 @@ namespace AlienMetal
             commitDeletionPipeline = makePipeline(library, @"commitConnectionDeletions");
             clearIncomingPipeline = makePipeline(library, @"clearIncomingCounts");
             countIncomingPipeline = makePipeline(library, @"countIncomingConnections");
+            inspectionPipeline = makePipeline(library, @"findInspectionObjects");
             scanPipeline = makePipeline(library, @"scanConnectionCounts");
             scanAddPipeline = makePipeline(library, @"addConnectionBlockOffsets");
             incomingRangePipeline = makePipeline(library, @"buildIncomingRanges");
@@ -5811,6 +5813,50 @@ namespace AlienMetal
             result.push_back(metadata[i].id);
         }
         return result;
+    }
+
+    std::vector<UInt> MetalPhysics::getInspectionObjectIndices(std::span<std::uint64_t const> requestedIds) const
+    {
+        if (requestedIds.size() >= INVALID_INDEX)
+        {
+            throw std::length_error("Too many Metal inspection IDs");
+        }
+        if (requestedIds.empty() || _impl->parameters.particleCount == 0)
+        {
+            return {};
+        }
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto requests = state.makeBuffer(requestedIds.size_bytes());
+            std::memcpy(sharedBufferContents(requests), requestedIds.data(), requestedIds.size_bytes());
+            auto status = state.makeBuffer(2 * sizeof(UInt));
+            auto capacity = UInt(std::min(std::uint64_t(state.parameters.particleCount), std::max(std::uint64_t(64), std::uint64_t(requestedIds.size()) * 8)));
+            while (true)
+            {
+                auto output = state.makeBuffer(std::size_t(capacity) * sizeof(UInt));
+                std::memset(sharedBufferContents(status), 0, 2 * sizeof(UInt));
+                std::array<UInt, 4> arguments{state.parameters.particleCount, state.parameters.connectionCount, UInt(requestedIds.size()), capacity};
+                auto commands = state.makeCommandBuffer();
+                state.encodeArguments(commands, state.inspectionPipeline, state.parameters.particleCount,
+                    {state.particles, state.objectEnergies, state.connections, requests, status, output}, arguments);
+                state.complete(commands);
+                auto counts = static_cast<UInt const*>(sharedBufferContents(status));
+                if (counts[1] != 0 || counts[0] > state.parameters.particleCount)
+                {
+                    throw std::invalid_argument("Metal inspection encountered an invalid live graph");
+                }
+                if (counts[0] > capacity)
+                {
+                    capacity = counts[0];
+                    continue;
+                }
+                auto indices = sharedBufferView<UInt>(output, counts[0]);
+                std::vector<UInt> result(indices.begin(), indices.end());
+                std::ranges::sort(result);
+                return result;
+            }
+        }
     }
 
     std::vector<EnergyParticle> MetalPhysics::getEnergyParticles() const

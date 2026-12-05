@@ -41,6 +41,13 @@ namespace AlienMetal
         static ObjectMetadata captureObjectMetadata(ContentDesc const& description);
         static LiveSceneMetadata selectLiveMetadata(ContentDesc const& description);
         static ContentDesc getLiveScene(ContentDesc description);
+        static ContentDesc getInspectedScene(
+            ContentDesc const& cachedDescription,
+            ObjectMetadata const& objectMetadata,
+            SceneView const& view,
+            std::span<std::uint64_t const> energyIds,
+            std::span<std::uint64_t const> requestedIds,
+            std::optional<std::span<UInt const>> objectIndices = std::nullopt);
         // Passing an rvalue transfers storage; callers must discard that source if conversion fails.
         // Captured object metadata reconstructs an empty object cache from complete live planes.
         static ContentDesc updateOwnedScene(

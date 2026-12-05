@@ -322,7 +322,7 @@ if(TARGET Data)
     target_compile_options(MetalObjectIdentityTests PRIVATE -Wall -Wextra -Werror)
     add_test(NAME MetalObjectIdentityTests COMMAND MetalObjectIdentityTests)
 
-    add_library(EngineMetalScene MetalSceneConverter.h MetalSceneConverter.cpp MetalPhysicsSettingsConverter.h MetalPhysicsSettingsConverter.cpp)
+    add_library(EngineMetalScene MetalSceneConverter.h MetalSceneConverter.cpp MetalInspection.cpp MetalPhysicsSettingsConverter.h MetalPhysicsSettingsConverter.cpp)
     target_link_libraries(EngineMetalScene PUBLIC EngineMetal Data)
     target_compile_options(EngineMetalScene PRIVATE -Werror)
     target_sources(EngineMetalScene PRIVATE MetalConstructorGenome.h MetalCellFunctionConverter.h MetalGenomeConverter.h)

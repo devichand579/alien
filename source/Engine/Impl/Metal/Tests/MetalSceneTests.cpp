@@ -2182,6 +2182,7 @@ TEST(MetalSceneTests, clonedCreatureReadbackRetainsTheSharedGenomeAndResetsOnlyC
 TEST(MetalSceneTests, cloneReadbackSupportsAncestryChainsWithoutDuplicatingGenomes)
 {
     auto scene = createInjectorMetadataScene();
+    auto original = scene;
     auto buffers = prepareInjectorCloneReadback(scene);
     auto descendant = buffers.creatureStates.at(2);
     descendant.id = 1001;
@@ -2197,6 +2198,38 @@ TEST(MetalSceneTests, cloneReadbackSupportsAncestryChainsWithoutDuplicatingGenom
     EXPECT_EQ(9, scene._creatures.at(3)._generation);
     EXPECT_EQ(60, scene._creatures.at(3)._genomeId);
     EXPECT_EQ(1001, scene._objects.at(1).getCellRef()._creatureId);
+    SceneView view{
+        .particles = buffers.particles,
+        .connections = buffers.connections,
+        .properties = buffers.properties,
+        .objectEnergies = buffers.objectEnergies,
+        .energies = buffers.energies,
+        .cellStates = buffers.cellStates,
+        .creatureStates = buffers.creatureStates,
+        .neuralStates = buffers.neuralStates,
+        .signalCells = buffers.signalCells,
+        .signalEntries = buffers.signalEntries,
+        .sensorCells = buffers.sensorCells,
+        .muscleCells = buffers.muscleCells,
+        .genomeStates = buffers.genomeStates,
+        .genomeNodes = buffers.genomeNodes,
+        .neuralNetworks = buffers.neuralNetworks,
+        .genomeGenes = buffers.genomeGenes,
+        .genomeEntries = buffers.genomeEntries,
+        .genomeConstructors = buffers.constructorNodes};
+    auto objectMetadata = MetalSceneConverter::captureObjectMetadata(original);
+    std::vector<uint64_t> requested{2};
+    std::vector<UInt> indices{1};
+    auto inspected = MetalSceneConverter::getInspectedScene(original, objectMetadata, view, buffers.energyIds, requested, std::span<UInt const>(indices));
+    ASSERT_EQ(1, inspected._objects.size());
+    ASSERT_EQ(1, inspected._creatures.size());
+    ASSERT_EQ(1, inspected._genomes.size());
+    EXPECT_EQ(scene._objects.at(1), inspected._objects.at(0));
+    EXPECT_EQ(scene._creatures.at(3), inspected._creatures.at(0));
+    EXPECT_EQ(scene._genomes.at(0), inspected._genomes.at(0));
+    buffers.creatureStates.at(2).ancestorId = 1001;
+    EXPECT_THROW(MetalSceneConverter::getInspectedScene(original, objectMetadata, view, buffers.energyIds, requested, std::span<UInt const>(indices)),
+        std::invalid_argument);
 }
 
 TEST(MetalSceneTests, invalidCloneReadbackRejectsMetadataAndIdentityChangesAtomically)

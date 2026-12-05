@@ -9,12 +9,77 @@ smooth large-world GUI rendering or hour-long stability.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes. Unselected running worlds release their CPU object cache and reconstruct it on demand for saving, inspection, and selection. | GPU statistics reduction, selective inspection, and GPU geometry generation. Active selections still retain and refresh the full description after each update. |
+| Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes. Unselected running worlds release their CPU object cache. Inspection finds requested objects and neighbors on the GPU and reconstructs only that neighborhood and its required metadata. | GPU statistics reduction, compact active selection, and GPU geometry generation. Saving and region queries still reconstruct the full description; active selections retain and refresh it after each update. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads use packed slots, a shared exact default, and recycled birth slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. Duplicate staging allocations and staging-to-device copies are removed. Asynchronous frames retain immutable extraction vectors instead of copying them to another host allocation. | GPU geometry generation and removal of the remaining CPU working buffers and final host-to-Vulkan copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
+
+## Selective GPU inspection
+
+Inspection of an evicted CPU object cache no longer rebuilds the whole world.
+A read-only Metal kernel finds requested IDs and incoming neighbors, returning
+an ordered index list. Its small result buffer grows and repeats the query if
+necessary, including asymmetric graphs with unusually many incoming neighbors.
+The CPU converts only those objects, their retained connections, requested
+energy particles, and the creature/genome ancestry needed to reconstruct them.
+It leaves the full object cache evicted. Queued inspection requests get access
+between background physics batches, including when physics exceeds a TPS limit.
+Requested memory-cell storage is copied and rebased locally, so validation does
+not scan the global signal-entry pool. Overlapping selected source regions still
+fail explicitly. GPU-updated energy-only worlds also use the selective reader.
+
+The existing limit of 20 requested IDs, stop sentinel, duplicate handling,
+immediate-neighbor semantics, connection-angle trimming, cell functions, custom
+neural payloads, runtime state, and optional/signed metadata remain covered.
+Tests also cover GPU-born mutated creatures, injector ancestry chains, complete
+64-bit IDs, result-buffer growth, malformed graph ranges/targets, and subsequent
+full readback. Inspection does not advance the simulation or change selection.
+Metadata vectors are accessed by ID; the large byte comparison canonicalizes
+creature/genome ordering before encoding.
+
+A same-GPU-snapshot comparison after eight steps of the 806,537-object fixture
+matched 37 inspection results against full readback, including 263,553 encoded
+bytes. The full Mac build passed, as did all 45 Metal CTest groups, the interface
+group, and 19 native rendering cases. The CUDA-reference comparison passed all
+572 captured cases. Its first run reached a conservative 6 GiB test guard; the
+remaining comparison passed alone at a 6,361.1 MiB peak under the approved
+16 GiB ceiling, with normal pressure and no added swap. This reference corpus
+does not establish complete CUDA/Metal equivalence.
+
+A paired GPU check started with 806,537 objects and advanced 16 steps, inspecting
+after each step. Both runs used the same input and enabled production operators;
+API/shader validation was disabled for this timing comparison.
+
+| Measurement | Previous full readback | Selective inspection |
+| --- | ---: | ---: |
+| Total time in 16 inspection calls | 14,496.1 ms | 27.3 ms |
+| Median inspection call | 903.24 ms | 1.80 ms |
+| Wall time for physics and inspection | 16.601 s | 1.255 s |
+| Sampled peak process footprint | 2,977.5 MiB | 2,358.3 MiB |
+| Full CPU scene refreshes during inspection | 16 | 0 |
+
+The observed peak reduction was 619.2 MiB. Both kept normal memory pressure and
+added no swap. These are short single comparisons, not general throughput or
+bit-identical stochastic-trajectory guarantees. A separate guarded check with
+2,419,611 starting objects, API/shader validation, 16 GPU steps, and 16 inspections
+also completed. Inspection averaged 3.32 ms; process footprint peaked at
+6,708.0 MiB (6.55 GiB), with normal pressure and no added swap.
+
+A subsequent 120.15-second GPU run on that larger world completed 576 steps and
+576 inspection calls without a full CPU scene refresh. Inspection averaged
+2.96 ms. The sampled process peak was 6,876.5 MiB (6.72 GiB); pressure remained
+normal and swap did not grow. Late-run samples before shutdown ranged
+from 6,267.8 to 6,876.5 MiB, including transient peaks. This is a two-minute
+inspection-stability check, not an hour-scale memory bound or live GUI benchmark.
+
+Active selection still uses the full CPU cache, so opening an inspector through
+a retained selection does not yet avoid that cost. Energy IDs are still copied
+as a compact list, and required genome ancestry is decoded on the CPU. GPU
+statistics reduction, selection, and longer large-world validation remain open.
+Reports, independent prior-library probes, and the large exact comparison are
+under `build-agent-tools/local-stability/selective-inspection/`.
 
 ## Save-time statistics scratch
 
@@ -208,7 +273,8 @@ Before stepping an unselected world, the Metal worker releases the cached
 rendering continue from completed shared Metal planes. Creature/genome records,
 energy descriptions/order, and compact non-GPU object metadata remain available.
 The cache is reconstructed only when a full reader needs it. Selected worlds
-retain the existing full-cache path; selective inspection remains work to do.
+retain the existing full-cache path. Direct inspection uses the selective path
+described above.
 
 The non-GPU metadata preserves fluid glow, including negative zero, and optional
 sensor/reconnector cell-count bounds and constructor trigger intervals. An unset
@@ -303,7 +369,7 @@ about 720 MiB at the initial population before growth spare, including default
 networks for non-cell objects. It also allocated temporary scratch/output
 buffers during compaction. The following changes pack neural payloads and bound
 that workspace. Other dense specialized planes, GPU geometry generation, and
-selective inspection remain memory/throughput targets.
+active selection remain memory/throughput targets.
 
 ## Packed neural payloads
 

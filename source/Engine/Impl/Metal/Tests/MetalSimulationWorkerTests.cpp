@@ -10,6 +10,8 @@
 #include <gtest/gtest.h>
 
 #include <Engine/Interface/GeometryBuffers.h>
+#include <Engine/Interface/InspectedEntityIds.h>
+#include <Engine/Interface/SimulationSelection.h>
 #include <Engine/Interface/StatisticsHistoryService.h>
 #include <Engine/Impl/SimulationFacadeImpl.h>
 #include <Engine/Impl/Metal/MetalPhysicsSettingsConverter.h>
@@ -143,7 +145,9 @@ TEST(MetalSimulationWorkerTests, reconstructedObjectCacheMatchesCompleteGpuReadb
         MemoryDesc().mode(SignalStorageDesc().readOnly(true)).signalEntries({SignalEntryDesc(), SignalEntryDesc()}),
         CommunicatorDesc(), VoidDesc(), SensorDesc(),
         SensorDesc().mode(DetectCreatureDesc().minNumCells(0).maxNumCells(0)),
-        ReconnectorDesc().mode(ReconnectCreatureDesc())};
+        ReconnectorDesc().mode(ReconnectCreatureDesc()),
+        MemoryDesc().mode(SignalDelayDesc().numSignalEntriesInitialized(2).ringBufferIndex(1))
+            .signalEntries({SignalEntryDesc(), SignalEntryDesc()})};
     auto content = scene();
     for (size_t i = 0; i < types.size(); ++i)
     {
@@ -170,12 +174,21 @@ TEST(MetalSimulationWorkerTests, reconstructedObjectCacheMatchesCompleteGpuReadb
         auto reconstructed = MetalSceneConverter::updateOwnedScene(
             metadata, view, ids, true, &objectMetadata);
         EXPECT_EQ(expected, reconstructed) << "GPU frame " << frame;
+        for (auto const& object : expected._objects)
+        {
+            std::vector<uint64_t> requested{object._id};
+            auto inspected = MetalSceneConverter::getInspectedScene(metadata, objectMetadata, view, ids, requested);
+            EXPECT_EQ(SimulationSelection::getInspectedData(expected, requested), inspected) << "inspected object " << object._id;
+            auto indices = physics.getInspectionObjectIndices(requested);
+            EXPECT_EQ(inspected, MetalSceneConverter::getInspectedScene(metadata, objectMetadata, view, ids, requested, std::span<UInt const>(indices)));
+        }
         auto partial = view;
         partial.neuralNetworks = {};
         EXPECT_THROW(MetalSceneConverter::updateOwnedScene(metadata, partial, ids, true, &objectMetadata),
             std::invalid_argument);
         EXPECT_THROW(MetalSceneConverter::updateOwnedScene(content, view, ids, true, &objectMetadata),
             std::invalid_argument);
+        EXPECT_EQ(expected, MetalSceneConverter::updateOwnedScene(content, physics.getSceneView(), ids, true));
         content = std::move(expected);
         physics.step();
     }
@@ -194,6 +207,84 @@ TEST(MetalSimulationWorkerTests, objectReconstructionRejectsIncompleteCreatureMe
     content._objects.clear();
     EXPECT_THROW(MetalSceneConverter::updateOwnedScene(
         content, physics.getSceneView(), physics.getEnergyIds(), true, &objectMetadata), std::invalid_argument);
+    EXPECT_THROW(MetalSceneConverter::getInspectedScene(content, objectMetadata, physics.getSceneView(), physics.getEnergyIds(), std::vector<uint64_t>{1}),
+        std::invalid_argument);
+}
+
+TEST(MetalSimulationWorkerTests, GpuInspectionGrowsForIncomingNeighborsAndRejectsMalformedGraphs)
+{
+    using namespace AlienMetal;
+    ContentDesc content;
+    constexpr UInt COUNT = 193;
+    constexpr uint64_t ROOT_ID = (uint64_t(1) << 63) + 1000;
+    for (UInt i = 0; i < COUNT; ++i)
+    {
+        auto object = ObjectDesc().id(ROOT_ID + i).pos({10 + float(i % 10), 10 + float(i / 10)}).type(SolidDesc());
+        if (i != 0)
+        {
+            object._connections.push_back(ConnectionDesc().objectId(ROOT_ID).distance(1).angleFromPrevious(360));
+        }
+        content._objects.push_back(object);
+    }
+    MetalPhysics physics(PhysicsSettings{});
+    physics.setScene(MetalSceneConverter::toBuffers(content));
+    std::vector<uint64_t> requested{ROOT_ID};
+    auto indices = physics.getInspectionObjectIndices(requested);
+    ASSERT_EQ(COUNT, indices.size());
+    for (UInt i = 0; i < COUNT; ++i)
+    {
+        EXPECT_EQ(i, indices.at(i));
+    }
+    auto metadata = content;
+    metadata._objects.clear();
+    auto objectMetadata = MetalSceneConverter::captureObjectMetadata(content);
+    auto view = physics.getSceneView();
+    EXPECT_EQ(SimulationSelection::getInspectedData(content, requested),
+        MetalSceneConverter::getInspectedScene(metadata, objectMetadata, view, {}, requested, std::span<UInt const>(indices)));
+    EXPECT_TRUE(physics.getInspectionObjectIndices({}).empty());
+    EXPECT_TRUE(physics.getInspectionObjectIndices(std::vector<uint64_t>{999999}).empty());
+    auto* connections = const_cast<Connection*>(view.connections.data());
+    auto target = connections[0].particleIndex;
+    connections[0].particleIndex = INVALID_INDEX;
+    EXPECT_THROW(physics.getInspectionObjectIndices(requested), std::invalid_argument);
+    connections[0].particleIndex = target;
+    auto* particles = const_cast<Particle*>(view.particles.data());
+    auto count = particles[0].connectionCount;
+    particles[0].connectionCount = INVALID_INDEX;
+    EXPECT_THROW(physics.getInspectionObjectIndices(requested), std::invalid_argument);
+    particles[0].connectionCount = count;
+    EXPECT_EQ(indices, physics.getInspectionObjectIndices(requested));
+}
+
+TEST(MetalSimulationWorkerTests, InspectionReadsOnlyRequestedMemorySlotsAndPreservesStorageValidation)
+{
+    using namespace AlienMetal;
+    auto cell = CellDesc().cellType(MemoryDesc().signalEntries({SignalEntryDesc().channels({0.25f, 0, 0, 0, 0, 0, 0, 0})}));
+    auto input = ContentDesc().addCreature({ObjectDesc().id(1).pos({20, 20}).type(cell)});
+    input.addCreature({ObjectDesc().id(2).pos({40, 40}).type(cell)});
+    MetalPhysics physics(PhysicsSettings{});
+    physics.setScene(MetalSceneConverter::toBuffers(input));
+    auto view = physics.getSceneView();
+    auto complete = MetalSceneConverter::updateOwnedScene(input, view, {}, true);
+    auto objectMetadata = MetalSceneConverter::captureObjectMetadata(input);
+    std::vector<uint64_t> requested{1};
+    auto indices = physics.getInspectionObjectIndices(requested);
+    auto* entries = const_cast<SignalEntryData*>(view.signalEntries.data());
+    auto otherStart = view.signalCells[1].entryStart;
+    auto value = entries[otherStart].channels[0];
+    entries[otherStart].channels[0] = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(SimulationSelection::getInspectedData(complete, requested),
+        MetalSceneConverter::getInspectedScene(input, objectMetadata, view, {}, requested, std::span<UInt const>(indices)));
+    entries[otherStart].channels[0] = value;
+    requested = {1, 2};
+    indices = physics.getInspectionObjectIndices(requested);
+    EXPECT_EQ(SimulationSelection::getInspectedData(complete, requested),
+        MetalSceneConverter::getInspectedScene(input, objectMetadata, view, {}, requested, std::span<UInt const>(indices)));
+    auto signals = physics.getSignalCells();
+    signals.at(1).entryStart = signals.at(0).entryStart;
+    view.signalCells = signals;
+    EXPECT_THROW(MetalSceneConverter::getInspectedScene(input, objectMetadata, view, {}, requested, std::span<UInt const>(indices)),
+        std::invalid_argument);
 }
 
 TEST(MetalSimulationWorkerTests, objectEvictionPreservesFluidGlowAndRepeatedSaveInspectionAndSelection)
@@ -220,6 +311,78 @@ TEST(MetalSimulationWorkerTests, objectEvictionPreservesFluidGlowAndRepeatedSave
     facade.calcTimesteps(2);
     EXPECT_EQ(1, facade.getSelectionShallowData().numObjects);
     EXPECT_EQ(1, facade.getSelectedSimulationData(false)._objects.size());
+}
+
+TEST(MetalSimulationWorkerTests, InspectsEvictedObjectsNeighborsAndEnergiesBeforeFullReadback)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    auto input = scene();
+    input._objects.push_back(ObjectDesc().id(18).pos({40, 40}).type(FluidDesc().glow(-0.0f)));
+    input._objects.at(2)._pos = {11, 10};
+    input._objects.at(3)._pos = {12, 10};
+    input._energies = {EnergyDesc().id(80).pos({35, 45}).energy(17), EnergyDesc().id(70).pos({60, 70}).energy(19)};
+    input.addConnection(1, 3).addConnection(3, 4);
+    facade.setSimulationData(input);
+    for (int cycle = 0; cycle < 3; ++cycle)
+    {
+        facade.calcTimesteps(2);
+        auto timestep = facade.getCurrentTimestep();
+        std::vector<std::vector<uint64_t>> requests{{4}, {1}, {18}, {80, 70}, {4, 80, 4}, {}, {99999},
+            {4, Const::MaxInspectedObjects_Break, 1}, std::vector<uint64_t>(Const::MaxInspectedObjects, 4),
+            std::vector<uint64_t>(Const::MaxInspectedObjects + 1, 4)};
+        std::vector<ContentDesc> results;
+        for (auto const& ids : requests)
+        {
+            results.push_back(facade.getInspectedSimulationData(ids));
+        }
+        auto complete = facade.getSimulationData();
+        EXPECT_EQ(2, results.at(0)._objects.size());
+        for (size_t i = 0; i < requests.size(); ++i)
+        {
+            EXPECT_EQ(SimulationSelection::getInspectedData(complete, requests.at(i)), results.at(i));
+        }
+        auto glow = results.at(2)._objects.at(0).getFluidRef()._glow;
+        EXPECT_EQ(std::bit_cast<uint32_t>(-0.0f), std::bit_cast<uint32_t>(glow));
+        EXPECT_EQ(timestep, facade.getCurrentTimestep());
+        EXPECT_EQ(0, facade.getSelectionShallowData().numObjects);
+        EXPECT_FALSE(facade.isSimulationRunning());
+    }
+}
+
+TEST(MetalSimulationWorkerTests, QueuedInspectionGetsAccessWhenPhysicsExceedsItsTpsInterval)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters());
+    facade.setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).type(SolidDesc())}));
+    facade.setTpsRestriction(1000000);
+    facade.runSimulation();
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (facade.getCurrentTimestep() < 2 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    auto result = std::async(std::launch::async, [&] { return facade.getInspectedSimulationData({1}); });
+    auto status = result.wait_for(std::chrono::seconds(2));
+    facade.pauseSimulation();
+    EXPECT_EQ(std::future_status::ready, status);
+    EXPECT_EQ(1, result.get()._objects.size());
+}
+
+TEST(MetalSimulationWorkerTests, InspectsGpuUpdatedEnergyOnlyWorldsWithoutObjectMetadata)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters());
+    ContentDesc input;
+    input._energies = {EnergyDesc().id(800).pos({20, 20}).vel({0.1f, -0.1f}).energy(11),
+        EnergyDesc().id(700).pos({40, 40}).vel({-0.1f, 0.1f}).energy(13)};
+    facade.setSimulationDataOwned(std::move(input));
+    facade.calcTimesteps(2);
+    auto inspected = facade.getInspectedSimulationData({800, 700});
+    EXPECT_TRUE(inspected._objects.empty());
+    ASSERT_EQ(2, inspected._energies.size());
+    EXPECT_EQ(SimulationSelection::getInspectedData(facade.getSimulationData(), {800, 700}), inspected);
+    EXPECT_EQ(2, facade.getCurrentTimestep());
 }
 
 TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterStepping)
@@ -775,6 +938,24 @@ TEST(MetalSimulationWorkerTests, countsMutationsForTheNewLineageAndOnlyConstruct
     totals = physics.getLineageEventTotals();
     EXPECT_EQ(1, totals.at(0).numCreatedCreatures);
     EXPECT_NEAR(2, totals.at(0).totalMutations, 1e-5);
+    auto objectMetadata = MetalSceneConverter::captureObjectMetadata(content);
+    auto metadata = content;
+    metadata._objects.clear();
+    auto view = physics.getSceneView();
+    auto ids = physics.getEnergyIds();
+    auto complete = MetalSceneConverter::updateOwnedScene(content, view, ids, true);
+    auto canonical = [](ContentDesc result)
+    {
+        std::ranges::sort(result._creatures, {}, &CreatureDesc::_id);
+        std::ranges::sort(result._genomes, {}, &GenomeDesc::_id);
+        return result;
+    };
+    for (auto const& object : complete._objects)
+    {
+        std::vector<uint64_t> requested{object._id};
+        auto inspected = MetalSceneConverter::getInspectedScene(metadata, objectMetadata, view, ids, requested);
+        EXPECT_EQ(canonical(SimulationSelection::getInspectedData(complete, requested)), canonical(inspected));
+    }
 }
 
 TEST(MetalSimulationWorkerTests, retainsAttackEventsAfterTheAttackerDiesAndIsCompacted)

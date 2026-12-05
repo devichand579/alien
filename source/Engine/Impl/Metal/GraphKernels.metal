@@ -1,5 +1,56 @@
 #include "MetalMath.h"
 
+kernel void findInspectionObjects(
+    device const Particle* particles [[buffer(0)]],
+    device const ObjectEnergy* energies [[buffer(1)]],
+    device const Connection* connections [[buffer(2)]],
+    device const ulong* requestedIds [[buffer(3)]],
+    device atomic_uint* status [[buffer(4)]],
+    device uint* output [[buffer(5)]],
+    constant uint* arguments [[buffer(6)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index >= arguments[0])
+    {
+        return;
+    }
+    auto particle = particles[index];
+    if (particle.connectionStart > arguments[1] || particle.connectionCount > arguments[1] - particle.connectionStart)
+    {
+        atomic_store_explicit(&status[1], 1u, memory_order_relaxed);
+        return;
+    }
+    bool include = false;
+    for (uint i = 0; i < arguments[2]; ++i)
+    {
+        include |= energies[index].id == requestedIds[i];
+    }
+    for (uint j = 0; j < particle.connectionCount; ++j)
+    {
+        auto target = connections[particle.connectionStart + j].particleIndex;
+        if (target >= arguments[0])
+        {
+            atomic_store_explicit(&status[1], 1u, memory_order_relaxed);
+            return;
+        }
+        if (!include)
+        {
+            for (uint i = 0; i < arguments[2]; ++i)
+            {
+                include |= energies[target].id == requestedIds[i];
+            }
+        }
+    }
+    if (include)
+    {
+        auto destination = atomic_fetch_add_explicit(&status[0], 1u, memory_order_relaxed);
+        if (destination < arguments[3])
+        {
+            output[destination] = index;
+        }
+    }
+}
+
 kernel void detectForceDecay(
     device const Particle* particles [[buffer(0)]],
     device const ParticleProperties* properties [[buffer(1)]],

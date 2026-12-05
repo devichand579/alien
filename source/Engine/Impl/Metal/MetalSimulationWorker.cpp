@@ -20,6 +20,7 @@
 #include <Base/GlobalSettings.h>
 #include <Base/ExitScopeGuard.h>
 #include <Engine/Interface/PreviewSimulationSettings.h>
+#include <Engine/Interface/InspectedEntityIds.h>
 #include <Engine/Interface/SimulationGeometryExtractor.h>
 #include <Engine/Interface/SimulationParameterChanges.h>
 #include <Engine/Interface/SimulationSelection.h>
@@ -531,7 +532,7 @@ namespace AlienMetal
         bool _shutdown = false;
         bool _running = false;
         std::atomic<bool> _pauseRequested = false;
-        std::atomic<unsigned int> _geometryRequests = 0;
+        std::atomic<unsigned int> _stateReadRequests = 0;
         bool _syncRendering = false;
         int _tpsRestriction = 0;
         int _renderRatio = 1;
@@ -609,10 +610,10 @@ namespace AlienMetal
     {
         ExitScopeGuard requestComplete([this]
         {
-            _geometryRequests.fetch_sub(1);
-            _geometryRequests.notify_all();
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
         });
-        _geometryRequests.fetch_add(1);
+        _stateReadRequests.fetch_add(1);
         std::unique_lock lock(_mutex, std::defer_lock);
         if (!lock.try_lock_for(std::chrono::milliseconds(500)))
         {
@@ -805,8 +806,30 @@ namespace AlienMetal
 
     ContentDesc MetalSimulationWorker::getInspectedSimulationData(std::vector<uint64_t> objectsIds)
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
+        if (_sceneObjectsDiscarded || (_sceneDirty && _description._objects.empty()))
+        {
+            if (objectsIds.size() > Const::MaxInspectedObjects)
+            {
+                return {};
+            }
+            auto end = std::ranges::find(objectsIds, Const::MaxInspectedObjects_Break);
+            auto requested = std::span<uint64_t const>(objectsIds.begin(), end);
+            if (requested.empty())
+            {
+                return {};
+            }
+            auto indices = _physics->getInspectionObjectIndices(requested);
+            return MetalSceneConverter::getInspectedScene(_description, _objectMetadata, _physics->getSceneView(), _physics->getEnergyIds(), objectsIds,
+                std::span<UInt const>(indices));
+        }
         refreshScene();
         return SimulationSelection::getInspectedData(_description, objectsIds);
     }
@@ -1161,15 +1184,15 @@ namespace AlienMetal
             }
             measureTps(steps);
             publishReadState();
-            auto pendingGeometry = _geometryRequests.load();
-            if (pendingGeometry != 0)
+            auto pendingReads = _stateReadRequests.load();
+            if (pendingReads != 0)
             {
                 lock.unlock();
                 do
                 {
-                    _geometryRequests.wait(pendingGeometry);
-                    pendingGeometry = _geometryRequests.load();
-                } while (pendingGeometry != 0);
+                    _stateReadRequests.wait(pendingReads);
+                    pendingReads = _stateReadRequests.load();
+                } while (pendingReads != 0);
                 lock.lock();
             }
             if (_tpsRestriction > 0)
