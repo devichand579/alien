@@ -16,6 +16,43 @@ smooth large-world GUI rendering or hour-long stability.
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. macOS FFmpeg also limits conversion to one thread and video encoding to two threads. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, larger recording headroom, GUI recording stress, and bounded statistics-encoding scratch. |
 
+## Compact rendering workspace
+
+Geometry extraction caches only the fields needed for topology, activity, and
+shadows for every object. Velocity, connection weights, glow, and event fields
+are retained only for visible objects. Object colors are computed once per
+extraction. Visibility, smoothing, lighting, and simulation operators retain
+their previous behavior; geometry generation still runs on the CPU.
+
+Paired native ray-traced recordings used the same starting world, camera flight,
+bounded encoder settings, and validation settings:
+
+| Starting objects | Previous combined peak | Compact workspace peak | Recording wall time, before / after |
+| --- | ---: | ---: | ---: |
+| 806,537 | 4,063.0 MiB | 3,862.2 MiB | 24.78 / 24.53 s |
+| 1,613,074 | 6,328.6 MiB | 5,811.2 MiB | 40.83 / 40.06 s |
+
+Each recording advanced 120 real GPU steps and exported 121 frames at 1920 x
+1080 / 60 FPS; every frame decoded. All stayed at normal memory pressure with
+no added swap. These single short comparisons include allocator and stochastic
+trajectory variation. They demonstrate lower sampled memory, not an established
+speedup, live 60 FPS, or long-duration acceptance.
+
+An independent comparison against the previous extraction implementation used
+the same 806,000-object GPU snapshot across 120 views, including wrapped bounds,
+shadows, five coloring modes, and selection, signal, highlight, and event
+overlays. All ten geometry planes matched across 1,963,618,240 meaningful bytes;
+undefined detonation-record padding was excluded. The Mac build and all 47
+regression groups passed, including the 572-case CUDA reference comparison and
+native rendering, with Metal API/shader validation, normal pressure, and no
+added swap. Reports are under
+`build-agent-tools/local-stability/compact-geometry/`.
+
+The NVIDIA host separately passed 2,294 CUDA engine tests, with two skipped and
+two disabled, on commit `382d149c`. That confirms that earlier shared changes
+build and pass those tests; it is not a matched rendering comparison or a test
+of the subsequent compact workspace change.
+
 ## Bounded recording encoder memory
 
 The macOS FFmpeg command now uses one filter thread and two video-encoder

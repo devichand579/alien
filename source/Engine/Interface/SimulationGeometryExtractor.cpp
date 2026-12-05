@@ -89,13 +89,13 @@ namespace
             object._type);
     }
 
-    float connectionWeight(GeometryObjectData const& object, size_t index)
+    float connectionWeight(std::span<float const> weights, size_t index)
     {
-        if (index >= object.connectionWeights.size())
+        if (index >= weights.size())
         {
             throw std::out_of_range("Missing geometry connection weight");
         }
-        return object.connectionWeights[index];
+        return weights[index];
     }
 
     class ContentGeometrySource : public GeometrySceneSource
@@ -246,16 +246,37 @@ namespace
 
     struct RenderObject
     {
-        GeometryObjectData description;
+        uint64_t id;
         RealVector2D position;
         std::span<size_t const> connections;
         std::optional<unsigned int> vertex;
+        float energy;
+        uint32_t rgb;
+        int colorIndex;
+        ObjectType type;
+        CellType cellType;
+        uint32_t connectionCount;
+        uint16_t creatureDepthSeed;
+        uint8_t selected;
+        uint8_t targetActivity;
+        uint8_t highlightIntensity;
+    };
+
+    struct VisibleObjectData
+    {
+        std::span<float const> connectionWeights;
+        RealVector2D velocity;
+        RealVector2D eventPosition;
+        float glow;
+        CellEvent event;
+        uint8_t eventCounter;
     };
 
     struct GeometryWorkspace
     {
         std::vector<std::shared_ptr<GeometryData>> spareData;
         std::vector<RenderObject> objects;
+        GeometryStorageVector<VisibleObjectData> visibleObjects;
         std::vector<size_t> connectionIndices;
         boost::unordered_flat_map<uint64_t, size_t> indices;
         boost::unordered_flat_map<uint64_t, CreatureDesc const*> creatures;
@@ -290,6 +311,7 @@ namespace
         void clear()
         {
             objects.clear();
+            visibleObjects.clear();
             connectionIndices.clear();
             indices.clear();
             creatures.clear();
@@ -316,6 +338,7 @@ namespace
             , timestep(timestep)
             , request(request)
             , objects(workspace.objects)
+            , visibleObjects(workspace.visibleObjects)
             , connectionIndices(workspace.connectionIndices)
             , indices(workspace.indices)
             , data(workspace.writableData())
@@ -343,6 +366,7 @@ namespace
                 indices.reserve(scene.getNumObjects());
             }
             objects.reserve(scene.getNumObjects());
+            visibleObjects.reserve(scene.getNumObjects());
             size_t connectionCount = 0;
             for (size_t i = 0; i < scene.getNumObjects(); ++i)
             {
@@ -351,11 +375,40 @@ namespace
                 {
                     throw std::invalid_argument("Duplicate object ID during geometry extraction");
                 }
-                objects.push_back({object, correctedPosition(object.position)});
-                if (object.connectionCount > connectionIndices.max_size() - connectionCount)
+                if (object.connectionCount > connectionIndices.max_size() - connectionCount
+                    || object.connectionCount > std::numeric_limits<uint32_t>::max())
                 {
                     throw std::length_error("Geometry connection storage exceeds the index limit");
                 }
+                RenderObject cached{
+                    .id = object.id,
+                    .position = correctedPosition(object.position),
+                    .energy = object.energy,
+                    .rgb = 0,
+                    .colorIndex = object.color,
+                    .type = object.type,
+                    .cellType = object.cellType,
+                    .connectionCount = static_cast<uint32_t>(object.connectionCount),
+                    .creatureDepthSeed = static_cast<uint16_t>(object.creatureId % 1000),
+                    .selected = object.state.selected,
+                    .targetActivity = object.type == ObjectType_Cell ? activityTarget(object.state) : uint8_t(0),
+                    .highlightIntensity = object.state.highlightIntensity};
+                auto isVisible = visible(cached.position);
+                if (isVisible || request.shadowGrid.getNumNodes() != 0)
+                {
+                    cached.rgb = objectColor(object);
+                }
+                if (isVisible)
+                {
+                    if (visibleObjects.size() >= std::numeric_limits<unsigned int>::max())
+                    {
+                        throw std::overflow_error("Geometry vertex index capacity exceeded");
+                    }
+                    cached.vertex = static_cast<unsigned int>(visibleObjects.size());
+                    visibleObjects.push_back({object.connectionWeights, object.velocity, object.state.eventPosition,
+                        object.glow, object.state.event, object.state.eventCounter});
+                }
+                objects.push_back(cached);
                 connectionCount += object.connectionCount;
             }
             connectionIndices.reserve(connectionCount);
@@ -363,7 +416,7 @@ namespace
             {
                 auto& object = objects.at(i);
                 auto start = connectionIndices.size();
-                for (size_t j = 0; j < object.description.connectionCount; ++j)
+                for (size_t j = 0; j < object.connectionCount; ++j)
                 {
                     auto target = scene.getConnectionTarget(i, j);
                     auto index = scene.hasIndexedConnections() ? size_t(target) : indices.at(target);
@@ -373,7 +426,7 @@ namespace
                     }
                     connectionIndices.emplace_back(index);
                 }
-                object.connections = std::span<size_t const>(connectionIndices).subspan(start, object.description.connectionCount);
+                object.connections = std::span<size_t const>(connectionIndices).subspan(start, object.connectionCount);
             }
         }
 
@@ -397,9 +450,18 @@ namespace
                 && position.y <= rect.bottomRight.y + margin;
         }
 
+        VisibleObjectData const& visibleObject(size_t index) const
+        {
+            return visibleObjects.at(objects.at(index).vertex.value());
+        }
+
         uint32_t color(size_t index) const
         {
-            auto const& object = objects.at(index).description;
+            return objects.at(index).rgb;
+        }
+
+        uint32_t objectColor(GeometryObjectData const& object) const
+        {
             auto colorIndex = (object.color % MAX_COLORS + MAX_COLORS) % MAX_COLORS;
             auto coloring = parameters.objectColoring.value[colorIndex];
             if (coloring == CellColoring_None)
@@ -440,14 +502,14 @@ namespace
         {
             auto const& object = objects.at(index);
             auto rgb = color(index);
-            auto luminance = object.description.energy / (object.description.type == ObjectType_Cell ? 350.0f : 300.0f);
+            auto luminance = object.energy / (object.type == ObjectType_Cell ? 350.0f : 300.0f);
             auto white = luminance / 10.0f;
-            if (object.description.state.selected == 1)
+            if (object.selected == 1)
             {
                 luminance = (luminance + 0.05f) * 1.15f;
                 white = 0.1f;
             }
-            else if (object.description.state.selected == 2)
+            else if (object.selected == 2)
             {
                 luminance *= 1.15f;
             }
@@ -507,7 +569,7 @@ namespace
         bool movable(size_t index) const
         {
             auto const& object = objects.at(index);
-            return object.description.type == ObjectType_Solid && object.connections.size() >= 2
+            return object.type == ObjectType_Solid && object.connections.size() >= 2
                 && object.connections.size() < MAX_OBJECT_CONNECTIONS;
         }
 
@@ -572,8 +634,8 @@ namespace
                         continue;
                     }
                     auto edge = outline(i);
-                    if (!edge || edge->bend == 0 || objects.at(edge->previous).description.type != ObjectType_Solid
-                        || objects.at(edge->next).description.type != ObjectType_Solid)
+                    if (!edge || edge->bend == 0 || objects.at(edge->previous).type != ObjectType_Solid
+                        || objects.at(edge->next).type != ObjectType_Solid)
                     {
                         continue;
                     }
@@ -606,8 +668,8 @@ namespace
         {
             auto near = [&](size_t first, size_t second)
             {
-                auto const& object = objects.at(first).description;
-                return length(objects.at(first).position - objects.at(second).position) <= parameters.maxBindingDistance.value[object.color];
+                auto const& object = objects.at(first);
+                return length(objects.at(first).position - objects.at(second).position) <= parameters.maxBindingDistance.value[object.colorIndex];
             };
             auto triangle = [&](size_t a, size_t b, size_t c)
             {
@@ -627,16 +689,16 @@ namespace
                 {
                     auto neighborIndex = object.connections[j];
                     auto const& neighbor = objects.at(neighborIndex);
-                    if (neighbor.vertex && object.description.id < neighbor.description.id && near(i, neighborIndex))
+                    if (neighbor.vertex && object.id < neighbor.id && near(i, neighborIndex))
                     {
                         data.lines.insert(data.lines.end(), {*object.vertex, *neighbor.vertex});
-                        if (object.description.state.selected != 0)
+                        if (object.selected != 0)
                         {
-                            auto firstWeight = object.description.type == ObjectType_Cell
-                                ? connectionWeight(object.description, j)
+                            auto firstWeight = object.type == ObjectType_Cell
+                                ? connectionWeight(visibleObject(i).connectionWeights, j)
                                 : 0.0f;
-                            auto secondWeight = neighbor.description.type == ObjectType_Cell
-                                ? connectionWeight(neighbor.description, backIndex(neighborIndex, i))
+                            auto secondWeight = neighbor.type == ObjectType_Cell
+                                ? connectionWeight(visibleObject(neighborIndex).connectionWeights, backIndex(neighborIndex, i))
                                 : 0.0f;
                             for (auto index : {i, neighborIndex})
                             {
@@ -655,7 +717,7 @@ namespace
                         continue;
                     }
                     auto previous = connected(i, static_cast<int>(j) - 1);
-                    if (object.description.id > neighbor.description.id || object.description.id > objects.at(previous).description.id)
+                    if (object.id > neighbor.id || object.id > objects.at(previous).id)
                     {
                         continue;
                     }
@@ -664,7 +726,7 @@ namespace
                     {
                         triangle(i, previous, neighborIndex);
                     }
-                    if (polygon.quad && object.description.id < objects.at(*polygon.quad).description.id)
+                    if (polygon.quad && object.id < objects.at(*polygon.quad).id)
                     {
                         triangle(i, neighborIndex, *polygon.quad);
                         triangle(i, *polygon.quad, previous);
@@ -804,8 +866,8 @@ namespace
                 };
                 auto [firstX, lastX] = range(object.position.x, grid.origin.x, grid.size.x, worldSize.x);
                 auto [firstY, lastY] = range(object.position.y, grid.origin.y, grid.size.y, worldSize.y);
-                auto radius = object.description.type == ObjectType_Solid ? RayTracedObjectSizes::SolidRadius
-                    : object.description.type == ObjectType_FreeCell      ? RayTracedObjectSizes::FreeCellRadius
+                auto radius = object.type == ObjectType_Solid ? RayTracedObjectSizes::SolidRadius
+                    : object.type == ObjectType_FreeCell      ? RayTracedObjectSizes::FreeCellRadius
                                                                                       : RayTracedObjectSizes::CellRadius;
                 auto area = Const::Pi * radius * radius;
                 auto rgb = vertexColor(index);
@@ -833,11 +895,11 @@ namespace
                                 * ShadowGridNodeData::FixedPointScale;
                             auto& destination = data.shadows.at(ny * grid.size.x + nx);
                             auto add = [&](uint32_t& sum, float value) { sum += static_cast<uint32_t>(weight * value + 0.5f); };
-                            if (object.description.type == ObjectType_Fluid)
+                            if (object.type == ObjectType_Fluid)
                             {
                                 add(destination.numFluids, 1);
                             }
-                            else if (object.description.type == ObjectType_Solid)
+                            else if (object.type == ObjectType_Solid)
                             {
                                 add(destination.solidArea, area);
                             }
@@ -863,6 +925,7 @@ namespace
         RealVector2D renderedTopLeft;
         float margin = 10;
         std::vector<RenderObject>& objects;
+        GeometryStorageVector<VisibleObjectData>& visibleObjects;
         std::vector<size_t>& connectionIndices;
         boost::unordered_flat_map<uint64_t, size_t>& indices;
         GeometryData& data;
@@ -966,13 +1029,12 @@ void SimulationGeometryExtractor::copySource(
     for (size_t index = 0; index < extraction.objects.size(); ++index)
     {
         auto& object = extraction.objects.at(index);
-        auto const& description = object.description;
-        auto type = description.type;
+        auto type = object.type;
         if (type == ObjectType_Cell)
         {
-            _activities.try_emplace(description.id, RenderedActivity{activityTarget(object.description.state), true, 0}).first->second.live = true;
+            _activities.try_emplace(object.id, RenderedActivity{object.targetActivity, true, 0}).first->second.live = true;
         }
-        if (!extraction.visible(object.position))
+        if (!object.vertex)
         {
             continue;
         }
@@ -980,7 +1042,7 @@ void SimulationGeometryExtractor::copySource(
         {
             throw std::overflow_error("Geometry vertex index capacity exceeded");
         }
-        object.vertex = static_cast<unsigned int>(output.objects.size());
+        auto const& visible = extraction.visibleObject(index);
         auto& visibleIndices = extraction.visibleIndices;
         if (!visibleIndices.empty() || index != output.objects.size())
         {
@@ -993,7 +1055,7 @@ void SimulationGeometryExtractor::copySource(
             }
             visibleIndices.emplace_back(index);
         }
-        uint64_t hash = description.id * 2654435761u;
+        uint64_t hash = object.id * 2654435761u;
         hash = (hash ^ (hash >> 16)) * 0x85ebca6b;
         hash = (hash ^ (hash >> 13)) * 0xc2b2ae35;
         hash ^= hash >> 16;
@@ -1002,14 +1064,14 @@ void SimulationGeometryExtractor::copySource(
         float activity = 0;
         if (type == ObjectType_Cell)
         {
-            z += float(description.creatureId % 1000) / 2000;
-            cellType = description.cellType;
-            auto& rendered = _activities.at(description.id);
+            z += float(object.creatureDepthSeed) / 2000;
+            cellType = object.cellType;
+            auto& rendered = _activities.at(object.id);
             auto bits = static_cast<uint16_t>(timestep);
             auto elapsed = static_cast<uint16_t>(bits - rendered.timestep);
             if (elapsed != 0)
             {
-                auto target = int(activityTarget(object.description.state));
+                auto target = int(object.targetActivity);
                 auto next = target + int(std::round(float(int(rendered.value) - target) * std::exp(-float(elapsed) / ACTIVITY_RESPONSE_TIMESTEPS)));
                 if (next == rendered.value && next != target)
                 {
@@ -1023,17 +1085,17 @@ void SimulationGeometryExtractor::copySource(
         output.objects.push_back(
             {{object.position.x, object.position.y, z},
              {color.at(0), color.at(1), color.at(2)},
-             cellType | (type << 8) | (description.connectionCount <= 1 ? (1 << 16) : 0),
-             type == ObjectType_Cell ? float(object.description.state.highlightIntensity) / 255 : 0,
+             cellType | (type << 8) | (object.connectionCount <= 1 ? (1 << 16) : 0),
+             type == ObjectType_Cell ? float(object.highlightIntensity) / 255 : 0,
              activity});
-        if (object.description.state.selected == 1)
+        if (object.selected == 1)
         {
             output.selections.push_back({{object.position.x, object.position.y}});
         }
         if (type == ObjectType_Fluid)
         {
-            auto intensity = (description.energy + 5) / 200;
-            if (object.description.state.selected)
+            auto intensity = (object.energy + 5) / 200;
+            if (object.selected)
             {
                 intensity *= 2.5f;
             }
@@ -1041,23 +1103,23 @@ void SimulationGeometryExtractor::copySource(
             output.fluids.push_back(
                 {{object.position.x, object.position.y, 1},
                  {intensity * float((rgb >> 16) & 255) / 255, intensity * float((rgb >> 8) & 255) / 255, intensity * float(rgb & 255) / 255},
-                 description.glow,
-                 {description.velocity.x, description.velocity.y}});
+                 visible.glow,
+                 {visible.velocity.x, visible.velocity.y}});
         }
-        if ((type == ObjectType_Cell || type == ObjectType_FreeCell) && object.description.state.eventCounter > 0 && object.description.state.event == CellEvent_Attacked)
+        if ((type == ObjectType_Cell || type == ObjectType_FreeCell) && visible.eventCounter > 0 && visible.event == CellEvent_Attacked)
         {
-            auto position = object.description.state.eventPosition
-                + description.velocity * (settings.simulationParameters.timestepSize.value * float(timestep % TIMESTEPS_PER_CELL_FUNCTION));
+            auto position = visible.eventPosition
+                + visible.velocity * (settings.simulationParameters.timestepSize.value * float(timestep % TIMESTEPS_PER_CELL_FUNCTION));
             if (extraction.visible(position) && length(position - object.position) < 10)
             {
                 output.attacks.push_back({{position.x, position.y}, {0.5f, 0, 0}});
                 output.attacks.push_back({{object.position.x, object.position.y}, {0.5f, 0, 0}});
             }
         }
-        if (type == ObjectType_Cell && object.description.state.eventCounter > 0 && object.description.state.event == CellEvent_Detonation)
+        if (type == ObjectType_Cell && visible.eventCounter > 0 && visible.event == CellEvent_Detonation)
         {
             output.detonations.push_back(
-                {description.id, {object.position.x, object.position.y}, settings.simulationParameters.detonatorRadius.value[description.color]});
+                {object.id, {object.position.x, object.position.y}, settings.simulationParameters.detonatorRadius.value[object.colorIndex]});
         }
     }
     std::erase_if(_activities, [](auto const& item) { return !item.second.live; });
