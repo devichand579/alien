@@ -9,6 +9,7 @@
 #include <span>
 
 #include "MetalSceneView.h"
+#include "MetalRandom.h"
 #include "MetalStatisticsData.h"
 #include "MetalTypes.h"
 
@@ -303,6 +304,7 @@ namespace AlienMetal
         std::vector<SignalCellData> getSignalCells() const;
         std::vector<SignalEntryData> getSignalEntries() const;
         std::vector<SensorCellData> getSensorCells() const;
+        RandomState getSensorRandomState(UInt objectIndex) const;
         std::vector<MuscleCellData> getMuscleCells() const;
         std::vector<GenomeGeneData> getGenomeGenes() const;
         std::vector<GenomeNodeTemplate> getGenomeNodes() const;

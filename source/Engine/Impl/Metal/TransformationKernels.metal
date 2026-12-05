@@ -100,7 +100,7 @@ kernel void commitEnergyTransformations(
     cellStates[destination].constructorOffspringIndex = INVALID_INDEX;
     neuralStates[destination] = NeuralStateData{};
     signalCells[destination] = SignalCellData{};
-    sensorCells[destination] = SensorCellData{};
+    resetPackedCell(sensorCells, destination);
     muscleResults[destination] = MuscleResult{};
     muscleCells[destination] = {MUSCLE_AUTO_BENDING, 0.2f, 0.8f, BIOLOGY_UNSET_FRONT_ANGLE, 0.0f, 0.0f, 1u, 0u, float2(0.0f)};
     densities[destination] = 1.0f;

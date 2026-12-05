@@ -29,6 +29,28 @@ namespace AlienMetal
         std::span<SignalEntryData const> genomeEntries;
         std::span<ConstructorNodeData const> genomeConstructors;
 
+        std::span<UInt const> sensorCellIndices;
+
+        bool hasCompleteSensorCells() const
+        {
+            return sensorCellIndices.empty() ? sensorCells.size() == particles.size()
+                                             : sensorCellIndices.size() == particles.size() && !sensorCells.empty();
+        }
+
+        SensorCellData const& getSensorCell(std::size_t objectIndex) const
+        {
+            if (objectIndex >= particles.size() || (!sensorCellIndices.empty() && objectIndex >= sensorCellIndices.size()))
+            {
+                throw std::invalid_argument("Metal sensor object index exceeds live storage");
+            }
+            auto index = sensorCellIndices.empty() ? objectIndex : sensorCellIndices[objectIndex];
+            if (index >= sensorCells.size())
+            {
+                throw std::invalid_argument("Metal sensor slot exceeds live storage");
+            }
+            return sensorCells[index];
+        }
+
         bool hasCompleteNeuralNetworks() const
         {
             return neuralNetworkIndices.empty() ? neuralNetworks.size() == particles.size()

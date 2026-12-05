@@ -417,7 +417,12 @@ TEST(MetalSimulationWorkerTests, sharedReadbackMatchesOwnedPlanesBeforeAndAfterS
         compare(view.neuralStates, physics.getNeuralStates());
         compare(view.signalCells, physics.getSignalCells());
         compare(view.signalEntries, physics.getSignalEntries());
-        compare(view.sensorCells, physics.getSensorCells());
+        auto sensors = physics.getSensorCells();
+        ASSERT_EQ(view.particles.size(), sensors.size());
+        for (std::size_t i = 0; i < sensors.size(); ++i)
+        {
+            EXPECT_EQ(0, std::memcmp(&view.getSensorCell(i), &sensors.at(i), sizeof(SensorCellData)));
+        }
         compare(view.muscleCells, physics.getMuscleCells());
         compare(view.genomeStates, physics.getGenomeStates());
         compare(view.genomeNodes, physics.getGenomeNodes());
@@ -1613,4 +1618,108 @@ TEST(MetalSimulationWorkerTests, GpuStatisticsRetainRareCpuEnergyCasesAndIgnoreI
     genomes[0].nodeStart = originalStart;
     properties[3].type = CELL_PARTICLE;
     EXPECT_TRUE(physics.getStatisticsReadback().requiresCpuEnergy);
+}
+
+TEST(MetalSimulationWorkerTests, PackedSensorsShareOnlyImmutableDefaultsAndPreserveCustomInactiveBits)
+{
+    using namespace AlienMetal;
+    auto content = scene();
+    content._objects.at(3).getCellRef()._cellType = SensorDesc().autoTrigger(false);
+    auto buffers = MetalSceneConverter::toBuffers(content);
+    buffers.sensorCells.at(1).lastMatchPosition = {-0.0f, 17.25f};
+    buffers.sensorCells.at(1).padding = 0x12345678;
+    buffers.sensorCells.at(3) = SensorCellData{};
+    auto expected = buffers.sensorCells;
+    auto config = PhysicsSettings{};
+    config.enableSensors = true;
+    MetalPhysics physics(config);
+    physics.setScene(std::move(buffers));
+    auto view = physics.getSceneView();
+    ASSERT_TRUE(view.hasCompleteSensorCells());
+    ASSERT_EQ(4, view.sensorCells.size());
+    ASSERT_EQ(4, view.sensorCellIndices.size());
+    EXPECT_EQ(0, view.sensorCellIndices[0]);
+    EXPECT_EQ(0, view.sensorCellIndices[2]);
+    EXPECT_NE(0, view.sensorCellIndices[1]);
+    EXPECT_NE(0, view.sensorCellIndices[3]);
+    EXPECT_NE(view.sensorCellIndices[1], view.sensorCellIndices[3]);
+    auto actual = physics.getSensorCells();
+    ASSERT_EQ(expected.size(), actual.size());
+    EXPECT_EQ(0, std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(SensorCellData)));
+    EXPECT_THROW(physics.getSensorRandomState(0), std::invalid_argument);
+    physics.step(2);
+    auto after = physics.getSensorCells();
+    EXPECT_EQ(0, std::memcmp(&expected.at(1), &after.at(1), sizeof(SensorCellData)));
+    SensorCellData defaults;
+    EXPECT_EQ(0, std::memcmp(&defaults, physics.getSceneView().sensorCells.data(), sizeof(defaults)));
+    auto invalid = physics.getSceneView();
+    std::vector<UInt> indices(invalid.sensorCellIndices.begin(), invalid.sensorCellIndices.end());
+    indices.at(1) = UInt(invalid.sensorCells.size());
+    invalid.sensorCellIndices = indices;
+    EXPECT_THROW(invalid.getSensorCell(1), std::invalid_argument);
+    EXPECT_THROW(invalid.getSensorCell(4), std::invalid_argument);
+    invalid.sensorCellIndices = std::span<UInt const>(indices).first(3);
+    EXPECT_FALSE(invalid.hasCompleteSensorCells());
+    physics.setParticles({}, {});
+    EXPECT_TRUE(physics.getSceneView().sensorCells.empty());
+    EXPECT_TRUE(physics.getSceneView().sensorCellIndices.empty());
+    EXPECT_TRUE(physics.getSceneView().hasCompleteSensorCells());
+}
+
+TEST(MetalSimulationWorkerTests, PackedSensorSlotsAndStreamsSurviveCompactionOfEarlierObjects)
+{
+    using namespace AlienMetal;
+    auto content = ContentDesc().addCreature(
+        {ObjectDesc().id(10).pos({20, 20}).type(CellDesc().cellType(SensorDesc().autoTrigger(false))),
+            ObjectDesc().id(20).pos({40, 40}).type(CellDesc().cellType(SensorDesc().autoTrigger(false)))});
+    content._objects.insert(content._objects.begin() + 1, ObjectDesc().id(11).pos({30, 30}).type(SolidDesc()));
+    content._objects.insert(content._objects.begin() + 2, ObjectDesc().id(12).pos({35, 35}).type(FluidDesc()));
+    auto buffers = MetalSceneConverter::toBuffers(content);
+    buffers.cellStates.at(0).state = BIOLOGY_INSTANT_DYING;
+    buffers.sensorCells.at(2).lastMatchPosition = {-0.0f, 19.5f};
+    buffers.sensorCells.at(2).padding = 0x13579bdf;
+    auto custom = buffers.sensorCells.at(2);
+    auto config = PhysicsSettings{};
+    config.enableSensors = true;
+    config.enableInstantCellRemoval = true;
+    MetalPhysics physics(config);
+    physics.setScene(std::move(buffers));
+    auto initial = physics.getSceneView();
+    auto sensorSlot = initial.sensorCellIndices[3];
+    auto customSlot = initial.sensorCellIndices[2];
+    auto stream = physics.getSensorRandomState(3);
+    physics.step();
+    auto view = physics.getSceneView();
+    ASSERT_EQ(3, view.particles.size());
+    EXPECT_EQ(sensorSlot, view.sensorCellIndices[2]);
+    EXPECT_EQ(customSlot, view.sensorCellIndices[1]);
+    EXPECT_EQ(0, std::memcmp(&custom, &view.getSensorCell(1), sizeof(custom)));
+    auto retained = physics.getSensorRandomState(2);
+    EXPECT_EQ(0, std::memcmp(&stream, &retained, sizeof(stream)));
+    EXPECT_EQ(5, view.sensorCells.size());
+    EXPECT_TRUE(view.hasCompleteSensorCells());
+}
+
+TEST(MetalSimulationWorkerTests, PackedSensorsPreserveZeroAuxiliaryStateOfEnergyBornFreeCells)
+{
+    using namespace AlienMetal;
+    auto config = PhysicsSettings{};
+    config.enableEnergyTransformation = true;
+    MetalPhysics physics(config);
+    physics.setEnergyParticles(std::array{EnergyParticle{{20, 20}, {}, 100, 0}}, std::array<uint64_t, 1>{77});
+    physics.step();
+    auto view = physics.getSceneView();
+    ASSERT_EQ(1, view.particles.size());
+    ASSERT_EQ(FREE_CELL_PARTICLE, view.properties[0].type);
+    EXPECT_EQ(1, view.sensorCellIndices[0]);
+    std::array<std::byte, sizeof(SensorCellData)> zero{};
+    auto sensors = physics.getSensorCells();
+    EXPECT_EQ(0, std::memcmp(zero.data(), &sensors.at(0), zero.size()));
+    EXPECT_EQ(2, view.sensorCells.size());
+    SensorCellData defaults;
+    EXPECT_EQ(0, std::memcmp(&defaults, view.sensorCells.data(), sizeof(defaults)));
+    EXPECT_EQ(0, std::memcmp(zero.data(), &view.sensorCells[1], zero.size()));
+    physics.step();
+    sensors = physics.getSensorCells();
+    EXPECT_EQ(0, std::memcmp(zero.data(), &sensors.at(0), zero.size()));
 }

@@ -297,6 +297,20 @@ kernel void collectRemovedNeuralNetworks(
     }
 }
 
+kernel void collectRemovedPackedCells(
+    device const uint* storage [[buffer(0)]],
+    device const uint* live [[buffer(1)]],
+    device const uint* offsets [[buffer(2)]],
+    device uint* released [[buffer(3)]],
+    constant ObjectCompactionParameters& arguments [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index < arguments.count && live[index] == 0)
+    {
+        released[index - offsets[index]] = storage[PACKED_CELL_HEADER_WORDS + index];
+    }
+}
+
 kernel void scatterObjectPlane(
     device const uint* input [[buffer(0)]],
     device uint* output [[buffer(1)]],
@@ -337,6 +351,43 @@ kernel void restoreCompactedObjectPlane(
         {
             output[ulong(destinationStart + index) * arguments.strideWords + i] = input[ulong(index) * arguments.strideWords + i];
         }
+    }
+}
+
+kernel void scatterPackedCellIndices(
+    device const uint* input [[buffer(0)]],
+    device uint* output [[buffer(1)]],
+    device const uint* live [[buffer(2)]],
+    device const uint* offsets [[buffer(3)]],
+    constant ObjectCompactionParameters& arguments [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index >= arguments.count - arguments.sourceStart)
+    {
+        return;
+    }
+    index += arguments.sourceStart;
+    if (index < arguments.count && live[index] != 0)
+    {
+        auto destination = offsets[index] - offsets[arguments.sourceStart];
+        output[destination] = input[PACKED_CELL_HEADER_WORDS + index];
+    }
+}
+
+kernel void restorePackedCellIndices(
+    device const uint* input [[buffer(0)]],
+    device uint* output [[buffer(1)]],
+    device const uint* live [[buffer(2)]],
+    device const uint* offsets [[buffer(3)]],
+    constant ObjectCompactionParameters& arguments [[buffer(4)]],
+    uint index [[thread_position_in_grid]])
+{
+    auto destinationStart = offsets[arguments.sourceStart];
+    auto last = arguments.count - 1;
+    auto count = offsets[last] + live[last] - destinationStart;
+    if (index < count)
+    {
+        output[PACKED_CELL_HEADER_WORDS + destinationStart + index] = input[index];
     }
 }
 

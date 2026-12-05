@@ -4569,6 +4569,17 @@ TEST(MetalConstructorBirthTests, sensorStorageGrowsAcrossBirthsInsideExistingObj
             }
             ASSERT_EQ(67 + wave, physics.getParticles().size());
             EXPECT_EQ((wave + 1) * SENSOR_TAG_LIMIT, physics.getSensorDetections().size());
+            auto view = physics.getSceneView();
+            EXPECT_EQ(wave + 3, view.sensorCells.size());
+            std::set<UInt> slots;
+            for (UInt sensor = 0; sensor <= wave; ++sensor)
+            {
+                auto slot = view.sensorCellIndices[66 + sensor];
+                EXPECT_NE(0, slot);
+                EXPECT_TRUE(slots.insert(slot).second);
+            }
+            SensorCellData defaults;
+            EXPECT_EQ(0, std::memcmp(&defaults, view.sensorCells.data(), sizeof(defaults)));
             auto output = readback(input, physics);
             for (UInt sensor = 0; sensor <= wave; ++sensor)
             {
@@ -5559,4 +5570,38 @@ TEST(MetalConstructorBirthTests, partialPropertySelectionCountsOnlySelectedNumer
     EXPECT_GT(selected, 300);
     EXPECT_LT(selected, 460);
     EXPECT_NEAR(delta / 768, physics.getCreatureStates().at(0).accumulatedMutations, 1e-6);
+}
+
+TEST(MetalConstructorBirthTests, removedSensorSlotsAreRecycledWithNewIdentityRandomStreams)
+{
+    auto input = scene(std::vector<NodeDesc>(8, NodeDesc().cellType(SensorGenomeDesc().autoTrigger(false))));
+    input.addCreature({ObjectDesc().id(99).pos({90, 90}).type(CellDesc().cellType(SensorDesc().autoTrigger(false)))});
+    auto config = settings();
+    config.enableSensors = true;
+    config.enableInstantCellRemoval = true;
+    auto buffers = MetalSceneConverter::toBuffers(input);
+    buffers.cellStates.at(2).state = BIOLOGY_INSTANT_DYING;
+    MetalPhysics physics(config);
+    upload(physics, buffers);
+    auto oldSlot = physics.getSceneView().sensorCellIndices[2];
+    auto oldStream = physics.getSensorRandomState(2);
+    physics.step();
+    ASSERT_EQ(3, physics.getParticles().size());
+    auto firstView = physics.getSceneView();
+    EXPECT_NE(oldSlot, firstView.sensorCellIndices[2]);
+    EXPECT_EQ(4, firstView.sensorCells.size());
+    for (UInt step = 0; step < 64 && physics.getParticles().size() < 4; ++step)
+    {
+        physics.step();
+    }
+    auto view = physics.getSceneView();
+    ASSERT_EQ(4, view.particles.size());
+    EXPECT_EQ(oldSlot, view.sensorCellIndices[3]);
+    EXPECT_EQ(4, view.sensorCells.size());
+    auto id = view.objectEnergies[3].id;
+    auto expected = makeRandom(config.randomSeed ^ id ^ 0xd1b54a32d192ed03ull, id);
+    auto actual = physics.getSensorRandomState(3);
+    EXPECT_EQ(0, std::memcmp(&expected, &actual, sizeof(actual)));
+    EXPECT_NE(0, std::memcmp(&oldStream, &actual, sizeof(actual)));
+    checkGraph(physics);
 }

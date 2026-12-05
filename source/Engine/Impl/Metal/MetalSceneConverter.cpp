@@ -671,7 +671,7 @@ namespace AlienMetal
         auto reconstructObjects = objectMetadata != nullptr;
         if (reconstructObjects && (!updated._objects.empty() || cellStates.size() != particles.size()
             || neuralStates.size() != particles.size() || !view.hasCompleteNeuralNetworks() || signalCells.size() != particles.size()
-            || sensorCells.size() != particles.size() || muscleCells.size() != particles.size()))
+            || !view.hasCompleteSensorCells() || muscleCells.size() != particles.size()))
         {
             throw std::invalid_argument("Metal object reconstruction requires an empty object cache and complete live planes");
         }
@@ -717,7 +717,7 @@ namespace AlienMetal
         };
         if (particles.size() != properties.size() || particles.size() != objectEnergies.size() || (!cellStates.empty() && cellStates.size() != particles.size())
             || (!neuralStates.empty() && neuralStates.size() != particles.size()) || (!signalCells.empty() && signalCells.size() != particles.size())
-            || (!sensorCells.empty() && sensorCells.size() != particles.size()) || (!muscleCells.empty() && muscleCells.size() != particles.size())
+            || ((!sensorCells.empty() || !view.sensorCellIndices.empty()) && !view.hasCompleteSensorCells()) || (!muscleCells.empty() && muscleCells.size() != particles.size())
             || ((!neuralNetworks.empty() || !view.neuralNetworkIndices.empty()) && !view.hasCompleteNeuralNetworks()))
         {
             throw std::invalid_argument("Metal scene planes must contain the same number of objects");
@@ -788,7 +788,7 @@ namespace AlienMetal
                         GenomeNodeTemplate live{};
                         live.cell = state;
                         live.signal = signalCells[i];
-                        live.sensor = sensorCells[i];
+                        live.sensor = view.getSensorCell(i);
                         live.muscle = muscleCells[i];
                         auto type = defaultGenomeCellType(live.signal.type);
                         applyGenomeCellMode(type, live, true);
@@ -1065,7 +1065,10 @@ namespace AlienMetal
         }
         if (!sensorCells.empty())
         {
-            validateSensorCells(sensorCells);
+            for (std::size_t i = 0; i < particles.size(); ++i)
+            {
+                validateSensorCell(view.getSensorCell(i));
+            }
         }
         if (!signalCells.empty())
         {
@@ -1163,7 +1166,7 @@ namespace AlienMetal
             if (!sensorCells.empty() && cellType == CellType_Sensor)
             {
                 auto& description = std::get<SensorDesc>(cell._cellType);
-                auto const& sensor = sensorCells[i];
+                auto const& sensor = view.getSensorCell(i);
                 if (sensor.mode != UInt(description.getMode()))
                 {
                     throw std::invalid_argument("Metal sensor readback changed the mode");

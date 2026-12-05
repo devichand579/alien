@@ -402,7 +402,7 @@ kernel void processSensors(
         return;
     }
     auto index = sensorIndices[group.x];
-    auto sensor = sensors[index];
+    auto sensor = packedCell(sensors, index);
     if (lane < SENSOR_TAG_LIMIT)
     {
         detections[group.x * SENSOR_TAG_LIMIT + lane] = {INVALID_INDEX, 0, 0, 0};
@@ -427,10 +427,10 @@ kernel void processSensors(
         atomic_store_explicit(&nearCount, 0u, memory_order_relaxed);
         if (!relocation)
         {
-            auto random = randomStates[index];
+            auto random = randomStates[packedCellSlot(sensors, index)];
             seedAngle = randomUnit(random) * 360.0f;
             raySeed = nextRandom(random);
-            randomStates[index] = random;
+            randomStates[packedCellSlot(sensors, index)] = random;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -552,7 +552,7 @@ kernel void processSensors(
             sensor.lastMatchAvailable = 0;
             states[index].activity.signals[0] = 0.0f;
         }
-        sensors[index] = sensor;
+        packedCell(sensors, index) = sensor;
         if ((sensor.flags & SENSOR_TAG_FOR_ATTACKERS) != 0 && sensor.mode == SENSOR_CREATURE && sensor.lastMatchAvailable != 0)
         {
             uint excluded[SENSOR_TAG_LIMIT] = {INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX};

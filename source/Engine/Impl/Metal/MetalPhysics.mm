@@ -1,4 +1,5 @@
 #include "MetalPhysics.h"
+#include "MetalPackedCellStorage.h"
 #include "MetalBiologyValidation.h"
 #include "MetalGenomeValidation.h"
 #include "MetalNeuralValidation.h"
@@ -909,6 +910,11 @@ namespace AlienMetal
         id<MTLBuffer> muscleCells;
         id<MTLBuffer> sensorIndices;
         id<MTLBuffer> sensorRandomStates;
+        id<MTLBuffer> releasedSensorStateIndices;
+        std::vector<UInt> freeSensorStateIndices;
+        id<MTLComputePipelineState> collectRemovedPackedCellsPipeline;
+        id<MTLComputePipelineState> scatterPackedCellsPipeline;
+        id<MTLComputePipelineState> restorePackedCellsPipeline;
         id<MTLBuffer> sensorDetections;
         id<MTLBuffer> sensorDetectionCounts;
         id<MTLBuffer> sensorDetectionRanges;
@@ -1203,6 +1209,9 @@ namespace AlienMetal
             clearIncomingPipeline = makePipeline(library, @"clearIncomingCounts");
             countIncomingPipeline = makePipeline(library, @"countIncomingConnections");
             inspectionPipeline = makePipeline(library, @"findInspectionObjects");
+            collectRemovedPackedCellsPipeline = makePipeline(library, @"collectRemovedPackedCells");
+            scatterPackedCellsPipeline = makePipeline(library, @"scatterPackedCellIndices");
+            restorePackedCellsPipeline = makePipeline(library, @"restorePackedCellIndices");
             statisticsInitializePipeline = makePipeline(library, @"initializeStatistics");
             statisticsObjectsPipeline = makePipeline(library, @"collectObjectStatistics");
             statisticsEnergiesPipeline = makePipeline(library, @"collectEnergyStatistics");
@@ -2075,19 +2084,55 @@ namespace AlienMetal
                 auto muscle = sourceMuscleCells.empty() ? MuscleCellData{} : sourceMuscleCells[i];
                 std::memcpy(muscleDestination + i, &muscle, sizeof(muscle));
             }
-            auto newSensorCells = uploadPlane(sourceSensorCells, owned != nullptr ? &owned->sensorCells : nullptr, source.size() * sizeof(SensorCellData));
-            auto newSensorRandomStates = makeBuffer(enableSensors ? source.size() * sizeof(RandomState) : 0);
-            auto sensorDestination = static_cast<SensorCellData*>(newSensorCells.contents);
+            SensorCellData defaultSensor;
+            auto zeroSensor = std::bit_cast<SensorCellData>(std::array<std::byte, sizeof(SensorCellData)>{});
+            UInt newSensorSlots = PACKED_CELL_SHARED_SLOTS;
             for (std::size_t i = 0; i < source.size(); ++i)
             {
-                auto sensor = sourceSensorCells.empty() ? SensorCellData{} : sourceSensorCells[i];
-                std::memcpy(sensorDestination + i, &sensor, sizeof(sensor));
-                if (enableSensors)
+                auto const& sensor = sourceSensorCells.empty() ? defaultSensor : sourceSensorCells[i];
+                bool active = !sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE
+                    && !sourceSignalCells.empty() && sourceSignalCells[i].type == SIGNAL_SENSOR_CELL;
+                bool shared = std::memcmp(&sensor, &defaultSensor, sizeof(sensor)) == 0 || std::memcmp(&sensor, &zeroSensor, sizeof(sensor)) == 0;
+                newSensorSlots += active || !shared ? 1u : 0u;
+            }
+            auto sensorDataOffset = (std::uint64_t(PACKED_CELL_HEADER_WORDS) + source.size() + 1) & ~std::uint64_t(1);
+            auto newSensorCells = makeBuffer(sensorDataOffset * sizeof(UInt) + std::size_t(newSensorSlots) * sizeof(SensorCellData));
+            auto header = static_cast<PackedCellStorageHeader*>(newSensorCells.contents);
+            *header = {UInt(sensorDataOffset), newSensorSlots, newSensorSlots, UInt(source.size())};
+            auto sensorStateIndices = reinterpret_cast<UInt*>(header + 1);
+            auto sensorDestination = reinterpret_cast<SensorCellData*>(static_cast<UInt*>(newSensorCells.contents) + header->dataOffsetWords);
+            std::memcpy(sensorDestination + PACKED_CELL_DEFAULT_SLOT, &defaultSensor, sizeof(defaultSensor));
+            std::memcpy(sensorDestination + PACKED_CELL_ZERO_SLOT, &zeroSensor, sizeof(zeroSensor));
+            auto newSensorRandomStates = makeBuffer(enableSensors ? std::size_t(newSensorSlots) * sizeof(RandomState) : 0);
+            UInt sensorSlot = PACKED_CELL_SHARED_SLOTS;
+            for (std::size_t i = 0; i < source.size(); ++i)
+            {
+                auto const& sensor = sourceSensorCells.empty() ? defaultSensor : sourceSensorCells[i];
+                bool active = !sourceProperties.empty() && sourceProperties[i].type == CELL_PARTICLE
+                    && !sourceSignalCells.empty() && sourceSignalCells[i].type == SIGNAL_SENSOR_CELL;
+                bool defaultValue = std::memcmp(&sensor, &defaultSensor, sizeof(sensor)) == 0;
+                bool zeroValue = std::memcmp(&sensor, &zeroSensor, sizeof(sensor)) == 0;
+                if (active || (!defaultValue && !zeroValue))
                 {
-                    auto id = randomObjectId(i);
-                    static_cast<RandomState*>(newSensorRandomStates.contents)[i] = makeRandom(randomSeed ^ id ^ 0xd1b54a32d192ed03ull, id);
+                    sensorStateIndices[i] = sensorSlot;
+                    std::memcpy(sensorDestination + sensorSlot, &sensor, sizeof(sensor));
+                    if (enableSensors)
+                    {
+                        auto id = randomObjectId(i);
+                        static_cast<RandomState*>(newSensorRandomStates.contents)[sensorSlot] = makeRandom(randomSeed ^ id ^ 0xd1b54a32d192ed03ull, id);
+                    }
+                    ++sensorSlot;
+                }
+                else
+                {
+                    sensorStateIndices[i] = defaultValue ? UInt(PACKED_CELL_DEFAULT_SLOT) : UInt(PACKED_CELL_ZERO_SLOT);
                 }
             }
+            if (owned != nullptr)
+            {
+                UploadVector<SensorCellData>().swap(owned->sensorCells);
+            }
+
             auto newSensorCapacity = newSensorIndices.size();
             auto newSensorIndexBuffer = makeBuffer(newSensorCapacity * sizeof(UInt));
             if (!newSensorIndices.empty())
@@ -2338,6 +2383,8 @@ namespace AlienMetal
             signalEntries = newSignalEntries;
             signalEntryCount = UInt(sourceSignalEntries.size());
             sensorCells = newSensorCells;
+            freeSensorStateIndices.clear();
+            releasedSensorStateIndices = nil;
             muscleCells = newMuscleCells;
             voidExecuted = newVoidExecuted;
             uploadedDetonators = newDetonators;
@@ -2806,7 +2853,6 @@ namespace AlienMetal
                 grow(injectorBirthFlags, count * sizeof(UInt));
                 grow(injectorRandomStates, count * sizeof(RandomState));
             }
-            grow(sensorCells, count * sizeof(SensorCellData));
             grow(muscleCells, count * sizeof(MuscleCellData));
             if (enableVoids)
             {
@@ -2824,7 +2870,6 @@ namespace AlienMetal
             }
             if (enableSensors)
             {
-                grow(sensorRandomStates, count * sizeof(RandomState));
                 if (sensorCount != 0 || enableSameCreatureConstruction || hasAttackers() || hasInjectors())
                 {
                     grow(sensorLinks, count * sizeof(UInt));
@@ -2960,6 +3005,7 @@ namespace AlienMetal
                     }
                 }
             }
+            reserveSensorStateStorage(capacity, 0);
             objectCapacity = capacity;
             profileEmissionScratch();
         }
@@ -4144,19 +4190,26 @@ namespace AlienMetal
             }
             encodeArguments(commands, collectRemovedNeuralNetworksPipeline, originalCount,
                 {neuralNetworkIndices, objectSurvivorFlags, objectOffsets, releasedNeuralNetworkIndices}, arguments);
+            if (releasedSensorStateIndices.length < releasedBytes)
+            {
+                releasedSensorStateIndices = makeBuffer(releasedBytes);
+            }
+            encodeArguments(commands, collectRemovedPackedCellsPipeline, originalCount,
+                {sensorCells, objectSurvivorFlags, objectOffsets, releasedSensorStateIndices}, arguments);
             struct CompactionPlane
             {
                 id<MTLBuffer> __strong* target;
                 std::size_t stride;
+                bool packed;
             };
             std::vector<CompactionPlane> planes;
-            auto scatter = [&](id<MTLBuffer> __strong& buffer, std::size_t stride)
+            auto scatter = [&](id<MTLBuffer> __strong& buffer, std::size_t stride, bool packed = false)
             {
-                if (buffer.length < std::size_t(originalCount) * stride || stride % sizeof(UInt) != 0)
+                if (buffer.length < std::size_t(originalCount) * stride + (packed ? sizeof(PackedCellStorageHeader) : 0) || stride % sizeof(UInt) != 0)
                 {
                     throw std::runtime_error("Metal object compaction has an invalid plane size");
                 }
-                planes.push_back({&buffer, stride});
+                planes.push_back({&buffer, stride, packed});
             };
             scatter(properties, sizeof(ParticleProperties));
             scatter(objectEnergies, sizeof(ObjectEnergy));
@@ -4164,7 +4217,7 @@ namespace AlienMetal
             scatter(neuralNetworkIndices, sizeof(UInt));
             scatter(neuralStates, sizeof(NeuralStateData));
             scatter(signalCells, sizeof(SignalCellData));
-            scatter(sensorCells, sizeof(SensorCellData));
+            scatter(sensorCells, sizeof(UInt), true);
             scatter(muscleCells, sizeof(MuscleCellData));
             scatter(attackerResults, sizeof(AttackerResult));
             scatter(injectorResults, sizeof(InjectorResult));
@@ -4180,10 +4233,6 @@ namespace AlienMetal
             if (enableRadiation)
             {
                 scatter(radiationRandomStates, sizeof(RandomState));
-            }
-            if (enableSensors)
-            {
-                scatter(sensorRandomStates, sizeof(RandomState));
             }
             if (hasAttackers())
             {
@@ -4233,9 +4282,11 @@ namespace AlienMetal
                     auto count = std::min(chunkCapacity, originalCount - start);
                     planeArguments.count = start + count;
                     planeArguments.sourceStart = start;
-                    encodeArguments(commands, scatterObjectPlanePipeline, count, {buffer, scratch, objectSurvivorFlags, objectOffsets}, planeArguments);
+                    encodeArguments(commands, plane.packed ? scatterPackedCellsPipeline : scatterObjectPlanePipeline, count,
+                        {buffer, scratch, objectSurvivorFlags, objectOffsets}, planeArguments);
                     // Stable compaction only writes toward the front. Capture this source chunk before restoring it, then advance.
-                    encodeArguments(commands, restoreCompactedObjectPlanePipeline, count, {scratch, buffer, objectSurvivorFlags, objectOffsets}, planeArguments);
+                    encodeArguments(commands, plane.packed ? restorePackedCellsPipeline : restoreCompactedObjectPlanePipeline, count,
+                        {scratch, buffer, objectSurvivorFlags, objectOffsets}, planeArguments);
                     start += count;
                 }
             }
@@ -4275,6 +4326,20 @@ namespace AlienMetal
                 if (index != 0)
                 {
                     freeNeuralNetworkIndices.push_back(index);
+                }
+            }
+            auto releasedSensors = static_cast<UInt const*>(releasedSensorStateIndices.contents);
+            auto sensorHeader = static_cast<PackedCellStorageHeader const*>(sensorCells.contents);
+            for (UInt i = 0; i < pendingObjectRemovals; ++i)
+            {
+                auto slot = releasedSensors[i];
+                if (slot >= sensorHeader->slotCount)
+                {
+                    throw std::runtime_error("Metal removal released an invalid sensor slot");
+                }
+                if (slot >= PACKED_CELL_SHARED_SLOTS)
+                {
+                    freeSensorStateIndices.push_back(slot);
                 }
             }
             parameters.particleCount = newCount;
@@ -4837,6 +4902,126 @@ namespace AlienMetal
             }
         }
 
+        void reserveSensorStateStorage(UInt objectCount, UInt additional)
+        {
+            auto previous = *static_cast<PackedCellStorageHeader const*>(sensorCells.contents);
+            auto required = std::uint64_t(previous.slotCount) + (additional > freeSensorStateIndices.size()
+                ? additional - freeSensorStateIndices.size() : 0);
+            if (required >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal sensor state growth exceeds the index limit");
+            }
+            auto objects = std::max(objectCount, previous.objectCapacity);
+            auto slots = previous.slotCapacity;
+            if (required > slots)
+            {
+                auto spare = std::max(std::uint64_t(1), std::min(std::uint64_t(slots) / 4, std::uint64_t(65536)));
+                slots = UInt(std::min(std::uint64_t(INVALID_INDEX - 1), std::max(required, std::uint64_t(slots) + spare)));
+            }
+            if (objects == previous.objectCapacity && slots == previous.slotCapacity)
+            {
+                return;
+            }
+            auto offset = (std::uint64_t(PACKED_CELL_HEADER_WORDS) + objects + 1) & ~std::uint64_t(1);
+            auto bytes = offset * sizeof(UInt) + std::size_t(slots) * sizeof(SensorCellData);
+            if (offset > INVALID_INDEX)
+            {
+                throw std::length_error("Metal sensor index storage exceeds the index limit");
+            }
+            auto replacement = makeBuffer(bytes);
+            auto header = static_cast<PackedCellStorageHeader*>(replacement.contents);
+            *header = {UInt(offset), previous.slotCount, slots, objects};
+            auto randomReplacement = sensorRandomStates;
+            if (enableSensors && slots > previous.slotCapacity)
+            {
+                randomReplacement = makeBuffer(std::size_t(slots) * sizeof(RandomState));
+            }
+            auto commands = makeCommandBuffer();
+            auto blit = [commands blitCommandEncoder];
+            if (blit == nil)
+            {
+                throw std::runtime_error("Could not create a Metal sensor storage growth encoder");
+            }
+            auto indicesBytes = std::size_t(parameters.particleCount) * sizeof(UInt);
+            if (indicesBytes != 0)
+            {
+                [blit copyFromBuffer:sensorCells sourceOffset:sizeof(PackedCellStorageHeader)
+                    toBuffer:replacement destinationOffset:sizeof(PackedCellStorageHeader) size:indicesBytes];
+            }
+            [blit copyFromBuffer:sensorCells sourceOffset:std::size_t(previous.dataOffsetWords) * sizeof(UInt)
+                toBuffer:replacement destinationOffset:offset * sizeof(UInt) size:std::size_t(previous.slotCount) * sizeof(SensorCellData)];
+            if (randomReplacement != sensorRandomStates)
+            {
+                [blit copyFromBuffer:sensorRandomStates sourceOffset:0 toBuffer:randomReplacement destinationOffset:0
+                    size:std::size_t(previous.slotCount) * sizeof(RandomState)];
+            }
+            [blit endEncoding];
+            complete(commands);
+            sensorCells = replacement;
+            sensorRandomStates = randomReplacement;
+        }
+
+        void reserveBirthSensorStates(UInt count)
+        {
+            reserveSensorStateStorage(objectCapacity, count);
+            auto header = static_cast<PackedCellStorageHeader*>(sensorCells.contents);
+            auto indices = reinterpret_cast<UInt*>(header + 1);
+            for (UInt i = 0; i < count; ++i)
+            {
+                UInt slot;
+                if (freeSensorStateIndices.empty())
+                {
+                    slot = header->slotCount++;
+                }
+                else
+                {
+                    slot = freeSensorStateIndices.back();
+                    freeSensorStateIndices.pop_back();
+                }
+                indices[parameters.particleCount + i] = slot;
+            }
+        }
+
+        void releaseUnusedBirthSensorStates(UInt reserved, UInt born)
+        {
+            auto header = static_cast<PackedCellStorageHeader*>(sensorCells.contents);
+            auto indices = reinterpret_cast<UInt*>(header + 1);
+            auto values = reinterpret_cast<SensorCellData const*>(static_cast<UInt const*>(sensorCells.contents) + header->dataOffsetWords);
+            auto signals = static_cast<SignalCellData const*>(signalCells.contents);
+            SensorCellData defaults;
+            auto zero = std::bit_cast<SensorCellData>(std::array<std::byte, sizeof(SensorCellData)>{});
+            for (UInt i = 0; i < reserved; ++i)
+            {
+                auto object = parameters.particleCount + i;
+                auto slot = indices[object];
+                if (slot < PACKED_CELL_SHARED_SLOTS || slot >= header->slotCount)
+                {
+                    throw std::runtime_error("Metal constructor has an invalid sensor slot");
+                }
+                UInt shared = INVALID_INDEX;
+                if (i >= born)
+                {
+                    shared = PACKED_CELL_DEFAULT_SLOT;
+                }
+                else if (signals[object].type != SIGNAL_SENSOR_CELL)
+                {
+                    if (std::memcmp(values + slot, &defaults, sizeof(defaults)) == 0)
+                    {
+                        shared = PACKED_CELL_DEFAULT_SLOT;
+                    }
+                    else if (std::memcmp(values + slot, &zero, sizeof(zero)) == 0)
+                    {
+                        shared = PACKED_CELL_ZERO_SLOT;
+                    }
+                }
+                if (shared != INVALID_INDEX)
+                {
+                    indices[object] = shared;
+                    freeSensorStateIndices.push_back(slot);
+                }
+            }
+        }
+
         void reserveBirthNeuralNetworks(UInt count)
         {
             auto additional = std::size_t(count) > freeNeuralNetworkIndices.size() ? std::size_t(count) - freeNeuralNetworkIndices.size() : 0;
@@ -4938,6 +5123,7 @@ namespace AlienMetal
                 | (enableReconnectors && uploadedReconnectors ? UInt(BIRTH_RECONNECTORS) : 0u);
             std::memset(constructorBirthResult.contents, 0, sizeof(constructorBirthCounts));
             reserveBirthNeuralNetworks(ready);
+            reserveBirthSensorStates(ready);
             auto commands = makeCommandBuffer();
             encodeArguments(
                 commands,
@@ -4978,6 +5164,7 @@ namespace AlienMetal
             {
                 throw std::runtime_error("Metal construction exceeds reserved neural network slots");
             }
+            releaseUnusedBirthSensorStates(ready, constructorBirthCounts.at(0));
             auto birthNetworks = static_cast<UInt const*>(birthNeuralNetworkIndices.contents);
             for (UInt i = constructorBirthCounts.at(0); i < ready; ++i)
             {
@@ -5028,7 +5215,8 @@ namespace AlienMetal
                  forceDecayFlags,
                  connectionLocks,
                  voidExecuted,
-                 reconnectorTargets},
+                 reconnectorTargets,
+                 sensorCells},
                 arguments);
             complete(commands);
         }
@@ -5804,6 +5992,9 @@ namespace AlienMetal
                               << " neural_free_slots=" << state.freeNeuralNetworkIndices.size()
                               << " neural_payload_mib=" << double(state.neuralNetworks.length) / (1024 * 1024)
                               << " neural_index_mib=" << double(state.neuralNetworkIndices.length) / (1024 * 1024)
+                              << " sensor_slots=" << static_cast<PackedCellStorageHeader const*>(state.sensorCells.contents)->slotCount
+                              << " sensor_storage_mib=" << double(state.sensorCells.length) / (1024 * 1024)
+                              << " sensor_random_mib=" << double(state.sensorRandomStates.length) / (1024 * 1024)
                               << " metal_allocated_mib=" << double(state.device.currentAllocatedSize) / (1024 * 1024) << '\n';
                 }
             }
@@ -6007,6 +6198,18 @@ namespace AlienMetal
     SceneView MetalPhysics::getSceneView() const
     {
         auto count = _impl->parameters.particleCount;
+        auto sensorHeader = static_cast<PackedCellStorageHeader const*>(sharedBufferContents(_impl->sensorCells));
+        auto sensorBytes = std::uint64_t(sensorHeader->dataOffsetWords) * sizeof(UInt)
+            + std::uint64_t(sensorHeader->slotCapacity) * sizeof(SensorCellData);
+        if (sensorHeader->slotCount < PACKED_CELL_SHARED_SLOTS || sensorHeader->slotCount > sensorHeader->slotCapacity
+            || sensorHeader->objectCapacity < count
+            || std::uint64_t(sensorHeader->dataOffsetWords) < std::uint64_t(PACKED_CELL_HEADER_WORDS) + sensorHeader->objectCapacity
+            || sensorHeader->dataOffsetWords % 2 != 0 || sensorBytes > _impl->sensorCells.length)
+        {
+            throw std::logic_error("Invalid Metal packed sensor storage layout");
+        }
+        auto sensorValues = reinterpret_cast<SensorCellData const*>(static_cast<UInt const*>(sharedBufferContents(_impl->sensorCells))
+            + sensorHeader->dataOffsetWords);
         return {
             .particles = sharedBufferView<Particle>(_impl->particles, count),
             .connections = sharedBufferView<Connection>(_impl->connections, _impl->parameters.connectionCount),
@@ -6018,7 +6221,7 @@ namespace AlienMetal
             .neuralStates = sharedBufferView<NeuralStateData>(_impl->neuralStates, count),
             .signalCells = sharedBufferView<SignalCellData>(_impl->signalCells, count),
             .signalEntries = sharedBufferView<SignalEntryData>(_impl->signalEntries, _impl->signalEntryCount),
-            .sensorCells = sharedBufferView<SensorCellData>(_impl->sensorCells, count),
+            .sensorCells = {sensorValues, count == 0 ? 0 : sensorHeader->slotCount},
             .muscleCells = sharedBufferView<MuscleCellData>(_impl->muscleCells, count),
             .genomeStates = sharedBufferView<GenomeStateData>(_impl->genomeStates, _impl->genomeCount),
             .genomeNodes = sharedBufferView<GenomeNodeTemplate>(_impl->genomeNodes, _impl->genomeNodeCount),
@@ -6026,7 +6229,8 @@ namespace AlienMetal
             .neuralNetworkIndices = sharedBufferView<UInt>(_impl->neuralNetworkIndices, count),
             .genomeGenes = sharedBufferView<GenomeGeneData>(_impl->genomeGenes, _impl->genomeGeneCount),
             .genomeEntries = sharedBufferView<SignalEntryData>(_impl->genomeEntries, _impl->genomeEntryCount),
-            .genomeConstructors = sharedBufferView<ConstructorNodeData>(_impl->constructorNodes, _impl->genomeNodeCount)};
+            .genomeConstructors = sharedBufferView<ConstructorNodeData>(_impl->constructorNodes, _impl->genomeNodeCount),
+            .sensorCellIndices = {reinterpret_cast<UInt const*>(sensorHeader + 1), count}};
     }
 
     std::vector<Particle> MetalPhysics::getParticles() const
@@ -6186,12 +6390,29 @@ namespace AlienMetal
 
     std::vector<SensorCellData> MetalPhysics::getSensorCells() const
     {
-        std::vector<SensorCellData> result(_impl->parameters.particleCount);
-        if (!result.empty())
+        auto view = getSceneView();
+        std::vector<SensorCellData> result;
+        result.reserve(view.particles.size());
+        for (std::size_t i = 0; i < view.particles.size(); ++i)
         {
-            std::memcpy(result.data(), sharedBufferContents(_impl->sensorCells), result.size() * sizeof(SensorCellData));
+            result.push_back(view.getSensorCell(i));
         }
         return result;
+    }
+
+    RandomState MetalPhysics::getSensorRandomState(UInt objectIndex) const
+    {
+        auto view = getSceneView();
+        if (!_impl->enableSensors || objectIndex >= view.sensorCellIndices.size())
+        {
+            throw std::invalid_argument("Metal sensor random state requires an enabled private sensor slot");
+        }
+        auto slot = view.sensorCellIndices[objectIndex];
+        if (slot < PACKED_CELL_SHARED_SLOTS || slot >= view.sensorCells.size())
+        {
+            throw std::invalid_argument("Metal sensor random state requires a valid private sensor slot");
+        }
+        return static_cast<RandomState const*>(sharedBufferContents(_impl->sensorRandomStates))[slot];
     }
 
     std::vector<SensorDetectionData> MetalPhysics::getSensorDetections() const

@@ -10,11 +10,74 @@ smooth large-world GUI rendering or hour-long stability.
 | Area | Implemented | Remaining |
 | --- | --- | --- |
 | Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
-| Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads use packed slots, a shared exact default, and recycled birth slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
+| Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads and sensor state use packed slots and recycled birth slots. Sensor random streams follow those private slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. Duplicate staging allocations and staging-to-device copies are removed. Asynchronous frames retain immutable extraction vectors instead of copying them to another host allocation. | GPU geometry generation and removal of the remaining CPU working buffers and final host-to-Vulkan copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
+
+## Packed sensor state and random streams
+
+Sensor state now uses a four-byte index per object and 56-byte payloads for
+actual sensor cells and custom inactive records. Two immutable shared payloads
+preserve the distinct CPU default and the all-zero state of energy-born free
+cells. Comparison is bitwise, including signed zero and padding. Actual sensors
+always receive private mutable slots, even when their initial values equal a
+shared default. The dense compatibility getter still reconstructs one record per
+object; normal shared scene views resolve the index without materializing it.
+
+When sensors are enabled, their 16-byte random streams use the same private
+slots. Surviving streams stay with the object during stable compaction; recycled
+slots are seeded from the new object's identity. Constructors reserve private
+slots before GPU writes, including births inside existing object capacity.
+Unused reservations and exact inactive defaults are released afterward. Removed
+private slots are recycled. Payload and index capacities grow independently,
+with payload growth spare limited to 65,536 records. Storage retains its high
+water mark, so a scene that previously needed many private records does not
+immediately shrink after removal.
+
+The full Mac build and all 47 requested CTest groups passed with API/shader
+validation, including native rendering and all 572 captured CUDA reference
+cases. New coverage checks custom inactive bits, both shared defaults,
+compaction with unchanged random streams, recycled slots seeded for their new
+identity, and repeated sensor births inside existing object capacity with
+sensors enabled and disabled. The combined suite peaked at 6,368.1 MiB, with
+normal memory pressure and no added swap.
+
+A paired whole-worker check loaded the same world in the previous and packed
+builds, then ran 16 real GPU steps with selection and cluster exports active.
+Production operators and mutations stayed enabled; API/shader validation was
+disabled equally for timing. The final-step Metal allocation was:
+
+| Starting objects | Previous GPU allocation | Packed GPU allocation | Reduction |
+| ---: | ---: | ---: | ---: |
+| 806,537 | 1,837.92 MiB | 1,784.09 MiB | 53.83 MiB |
+| 1,613,074 | 3,555.92 MiB | 3,452.52 MiB | 103.40 MiB |
+| 2,419,611 | 5,269.64 MiB | 5,116.67 MiB | 152.97 MiB |
+
+Sampled process peaks fell by 52.9, 99.9, and 146.2 MiB respectively. At the
+largest size, packed sensor payload/index storage occupied 15.85 MiB and sensor
+random streams 1.82 MiB. Whole-worker elapsed time fell from 1.706 to 1.684 s,
+3.100 to 3.067 s, and 4.573 to 4.496 s respectively. These single pairs indicate
+a small timing improvement, not a reliable speedup or live GUI FPS guarantee.
+They run independent trajectories; parallel energy merging can change an energy
+particle count between runs. All six runs kept normal pressure, added no swap,
+and made no CPU energy fallback.
+
+A separate same-snapshot check after eight GPU steps of the 806,537-object world
+compared packed inspection against a dense sensor representation. All 37
+inspection cases and 263,532 encoded bytes matched exactly. It peaked at
+2,473.5 MiB with API/shader validation, normal pressure, and no added swap.
+
+A subsequent 120.20-second whole-worker run started at 2,419,611 objects and
+completed 367 GPU steps and 367 selected-cluster exports. Selection remained
+active, with no full CPU scene refresh or CPU energy fallback. API/shader
+validation stayed enabled. The sampled process peak was 7,010.4 MiB (6.85 GiB),
+with normal pressure and no added swap under the 16 GiB ceiling. This short
+headless run does not establish smooth GUI FPS or hour-scale stability.
+
+Probes and reports are under
+`build-agent-tools/local-stability/packed-sensors/`.
 
 ## GPU statistics reduction
 

@@ -38,7 +38,7 @@ namespace AlienMetal
         auto count = view.particles.size();
         if (count >= INVALID_INDEX || view.properties.size() != count || view.objectEnergies.size() != count
             || view.cellStates.size() != count || view.neuralStates.size() != count || view.signalCells.size() != count
-            || view.sensorCells.size() != count || view.muscleCells.size() != count || !view.hasCompleteNeuralNetworks()
+            || !view.hasCompleteSensorCells() || view.muscleCells.size() != count || !view.hasCompleteNeuralNetworks()
             || view.energies.size() != energyIds.size())
         {
             throw std::invalid_argument("Metal inspection requires complete live scene planes");
@@ -97,7 +97,7 @@ namespace AlienMetal
         auto count = view.particles.size();
         if (count >= INVALID_INDEX || view.properties.size() != count || view.objectEnergies.size() != count
             || view.cellStates.size() != count || view.neuralStates.size() != count || view.signalCells.size() != count
-            || view.sensorCells.size() != count || view.muscleCells.size() != count || !view.hasCompleteNeuralNetworks()
+            || !view.hasCompleteSensorCells() || view.muscleCells.size() != count || !view.hasCompleteNeuralNetworks()
             || view.energies.size() != energyIds.size())
         {
             throw std::invalid_argument("Metal subset requires complete live scene planes");
@@ -325,7 +325,7 @@ namespace AlienMetal
                 entries.insert(entries.end(), source.begin(), source.end());
             }
             signals.push_back(signal);
-            sensors.push_back(view.sensorCells[index]);
+            sensors.push_back(view.getSensorCell(index));
             muscles.push_back(view.muscleCells[index]);
         }
         std::ranges::sort(memoryStarts);
@@ -367,6 +367,7 @@ namespace AlienMetal
         compact.signalCells = signals;
         compact.signalEntries = entries;
         compact.sensorCells = sensors;
+        compact.sensorCellIndices = {};
         compact.muscleCells = muscles;
         compact.genomeStates = genomes;
         return getLiveScene(updateOwnedScene(std::move(metadata), compact, selectedEnergyIds, true, &objectMetadata));

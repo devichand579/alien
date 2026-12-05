@@ -1739,9 +1739,9 @@ kernel void constructSameCreatureCells(
         networks[networkIndex] = node.network;
         neural[destination] = NeuralStateData{};
         signals[destination] = node.signal;
-        sensors[destination] = node.sensor;
-        sensors[destination].minNumCells = min(node.sensor.minNumCells, 65535u);
-        sensors[destination].maxNumCells = min(node.sensor.maxNumCells, 65535u);
+        packedCell(sensors, destination) = node.sensor;
+        packedCell(sensors, destination).minNumCells = min(node.sensor.minNumCells, 65535u);
+        packedCell(sensors, destination).maxNumCells = min(node.sensor.maxNumCells, 65535u);
         muscles[destination] = node.muscle;
         if (memory)
         {
@@ -1879,7 +1879,8 @@ kernel void initializeConstructorBirthState(
     device atomic_uint* locks [[buffer(18)]],
     device uint* voidExecuted [[buffer(19)]],
     device uint* reconnectors [[buffer(20)]],
-    constant ConstructorBirthParameters& arguments [[buffer(21)]],
+    device const SensorCellData* sensorStorage [[buffer(21)]],
+    constant ConstructorBirthParameters& arguments [[buffer(22)]],
     uint index [[thread_position_in_grid]])
 {
     auto destination = arguments.functions.biology.physics.particleCount + index;
@@ -1896,7 +1897,11 @@ kernel void initializeConstructorBirthState(
     }
     if ((arguments.featureFlags & BIRTH_SENSORS) != 0)
     {
-        sensor[destination] = makeRandom(seed ^ id ^ 0xd1b54a32d192ed03ull, id);
+        auto slot = packedCellSlot(sensorStorage, destination);
+        if (slot >= PACKED_CELL_SHARED_SLOTS)
+        {
+            sensor[slot] = makeRandom(seed ^ id ^ 0xd1b54a32d192ed03ull, id);
+        }
     }
     if ((arguments.featureFlags & BIRTH_ATTACKERS) != 0)
     {
