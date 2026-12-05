@@ -1,4 +1,5 @@
 #include "MetalGeometrySource.h"
+#include "MetalEnergyOrder.h"
 
 #include <stdexcept>
 
@@ -21,36 +22,7 @@ namespace AlienMetal
         {
             throw std::logic_error("Metal geometry planes do not match the live scene");
         }
-        std::unordered_map<uint64_t, size_t> indices;
-        indices.reserve(energyIds.size());
-        for (size_t i = 0; i < energyIds.size(); ++i)
-        {
-            if (!indices.emplace(energyIds[i], i).second)
-            {
-                throw std::logic_error("Duplicate Metal geometry energy ID");
-            }
-        }
-        std::vector<uint64_t> updatedOrder;
-        updatedOrder.reserve(energyIds.size());
-        _energyIndices.reserve(energyIds.size());
-        for (auto id : energyOrder)
-        {
-            if (auto found = indices.find(id); found != indices.end())
-            {
-                updatedOrder.push_back(id);
-                _energyIndices.push_back(found->second);
-                indices.erase(found);
-            }
-        }
-        for (size_t i = 0; i < energyIds.size(); ++i)
-        {
-            if (indices.contains(energyIds[i]))
-            {
-                updatedOrder.push_back(energyIds[i]);
-                _energyIndices.push_back(i);
-            }
-        }
-        energyOrder = std::move(updatedOrder);
+        _energyIndices = updateEnergyOrder(energyIds, energyOrder);
     }
 
     size_t MetalGeometrySource::getNumObjects() const

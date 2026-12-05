@@ -327,7 +327,14 @@ if(TARGET Data)
     target_compile_options(EngineMetalScene PRIVATE -Werror)
     target_sources(EngineMetalScene PRIVATE MetalConstructorGenome.h MetalCellFunctionConverter.h MetalGenomeConverter.h)
 
-    add_library(EngineMetalWorker MetalSimulationWorker.cpp MetalStatisticsCollector.cpp MetalStatisticsCollector.h MetalGeometrySource.cpp MetalGeometrySource.h)
+    add_library(EngineMetalWorker
+        MetalSimulationWorker.cpp
+        MetalStatisticsCollector.cpp
+        MetalStatisticsCollector.h
+        MetalGeometrySource.cpp
+        MetalGeometrySource.h
+        MetalSelectionSource.h
+        MetalEnergyOrder.h)
     target_link_libraries(EngineMetalWorker PUBLIC EngineMetalScene EngineFacade)
     target_compile_options(EngineMetalWorker PRIVATE -Werror)
 

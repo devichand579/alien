@@ -48,6 +48,13 @@ namespace AlienMetal
             std::span<std::uint64_t const> energyIds,
             std::span<std::uint64_t const> requestedIds,
             std::optional<std::span<UInt const>> objectIndices = std::nullopt);
+        static ContentDesc getSubsetScene(
+            ContentDesc const& cachedDescription,
+            ObjectMetadata const& objectMetadata,
+            SceneView const& view,
+            std::span<std::uint64_t const> energyIds,
+            std::span<UInt const> objectIndices,
+            std::span<std::uint64_t const> selectedEnergyIds);
         // Passing an rvalue transfers storage; callers must discard that source if conversion fails.
         // Captured object metadata reconstructs an empty object cache from complete live planes.
         static ContentDesc updateOwnedScene(

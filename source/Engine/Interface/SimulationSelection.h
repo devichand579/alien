@@ -8,6 +8,7 @@
 #include <Data/Descs.h>
 
 #include "SelectionShallowData.h"
+#include "SelectionSceneSource.h"
 
 class SimulationSelection
 {
@@ -18,6 +19,13 @@ public:
     void switchSelection(ContentDesc const& scene, IntVector2D const& worldSize, RealVector2D const& position, float radius);
     void swapSelection(ContentDesc const& scene, IntVector2D const& worldSize, RealVector2D const& position, float radius);
     void setSelection(ContentDesc const& scene, IntVector2D const& worldSize, RealVector2D const& start, RealVector2D const& end);
+
+    void retainLiveEntities(SelectionSceneSource const& scene);
+    void update(SelectionSceneSource const& scene);
+    void switchSelection(SelectionSceneSource const& scene, IntVector2D const& worldSize, RealVector2D const& position, float radius);
+    void swapSelection(SelectionSceneSource const& scene, IntVector2D const& worldSize, RealVector2D const& position, float radius);
+    void setSelection(SelectionSceneSource const& scene, IntVector2D const& worldSize, RealVector2D const& start, RealVector2D const& end);
+    SelectionShallowData getShallowData(SelectionSceneSource const& scene, IntVector2D const& worldSize, bool borderlessRendering) const;
 
     uint8_t getObjectSelection(uint64_t id) const;
     uint8_t getEnergySelection(uint64_t id) const;

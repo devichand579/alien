@@ -27,6 +27,7 @@
 #include <Engine/Interface/StatisticsHistoryService.h>
 
 #include "MetalGeometrySource.h"
+#include "MetalSelectionSource.h"
 #include "MetalPhysics.h"
 #include "MetalPhysicsSettingsConverter.h"
 #include "MetalSceneConverter.h"
@@ -218,8 +219,10 @@ namespace AlienMetal
 
         void refreshSelection()
         {
+            MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+            _selection.retainLiveEntities(source);
             _selectionShallowData = _selection.getShallowData(
-                _description,
+                source,
                 {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY},
                 _settingsForSimulation.simulationParameters.borderlessRendering.value);
         }
@@ -441,7 +444,6 @@ namespace AlienMetal
                 _geometryEnergyOrder.push_back(energy._id);
             }
             _geometryExtractor.updateScene(_description);
-            _selection.retainLiveEntities(_description);
             refreshSelection();
             _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
         }
@@ -453,8 +455,7 @@ namespace AlienMetal
                 throw std::overflow_error("The Metal simulation timestep is exhausted");
             }
             auto start = std::chrono::steady_clock::now();
-            if (!_sceneObjectsDiscarded && !_description._objects.empty()
-                && _selectionShallowData.numClusterCells == 0 && _selectionShallowData.numEnergyParticles == 0)
+            if (!_sceneObjectsDiscarded && !_description._objects.empty())
             {
                 if (_profileSteps)
                 {
@@ -478,14 +479,8 @@ namespace AlienMetal
                 ++steps;
             } while (steps < limit && (!allowPause || !_pauseRequested.load()) && std::chrono::steady_clock::now() - start < HOST_REFRESH_BUDGET);
             auto physicsComplete = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            if (_selectionShallowData.numClusterCells != 0 || _selectionShallowData.numEnergyParticles != 0)
-            {
-                refreshScene();
-            }
-            else
-            {
-                _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
-            }
+            refreshSelection();
+            _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
             if (_physics->getTimestep() % 10 == 0)
             {
                 _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());
@@ -798,10 +793,45 @@ namespace AlienMetal
 
     ContentDesc MetalSimulationWorker::getSelectedSimulationData(bool includeClusters)
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
-        refreshScene();
-        return _selection.getSelectedData(_description, includeClusters);
+        if (_selectionShallowData.numClusterCells == 0 && _selectionShallowData.numEnergyParticles == 0)
+        {
+            return {};
+        }
+        if (!_sceneDirty && !_sceneObjectsDiscarded)
+        {
+            return _selection.getSelectedData(_description, includeClusters);
+        }
+        auto view = _physics->getSceneView();
+        std::vector<UInt> objects;
+        std::vector<uint64_t> energies;
+        for (size_t i = 0; i < view.particles.size(); ++i)
+        {
+            auto state = _selection.getObjectSelection(view.objectEnergies[i].id);
+            if (state == 1 || (includeClusters && state == 2))
+            {
+                objects.push_back(UInt(i));
+            }
+        }
+        for (auto id : _physics->getEnergyIds())
+        {
+            if (_selection.getEnergySelection(id))
+            {
+                energies.push_back(id);
+            }
+        }
+        if (objects.empty() && energies.empty())
+        {
+            return {};
+        }
+        return MetalSceneConverter::getSubsetScene(_description, _objectMetadata, view, _physics->getEnergyIds(), objects, energies);
     }
 
     ContentDesc MetalSimulationWorker::getInspectedSimulationData(std::vector<uint64_t> objectsIds)
@@ -1070,10 +1100,16 @@ namespace AlienMetal
 
     void MetalSimulationWorker::switchSelection(RealVector2D const& pos, float radius)
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
-        refreshScene();
-        _selection.switchSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
+        MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+        _selection.switchSelection(source, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
         _geometryDirty = true;
         refreshSelection();
         publishReadState();
@@ -1081,10 +1117,16 @@ namespace AlienMetal
 
     void MetalSimulationWorker::swapSelection(RealVector2D const& pos, float radius)
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
-        refreshScene();
-        _selection.swapSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
+        MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+        _selection.swapSelection(source, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, pos, radius);
         _geometryDirty = true;
         refreshSelection();
         publishReadState();
@@ -1097,10 +1139,16 @@ namespace AlienMetal
 
     void MetalSimulationWorker::setSelection(RealVector2D const& startPos, RealVector2D const& endPos)
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
-        refreshScene();
-        _selection.setSelection(_description, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, startPos, endPos);
+        MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+        _selection.setSelection(source, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY}, startPos, endPos);
         _geometryDirty = true;
         refreshSelection();
         publishReadState();
@@ -1108,6 +1156,12 @@ namespace AlienMetal
 
     void MetalSimulationWorker::removeSelection()
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
         _selection.clear();
@@ -1118,10 +1172,16 @@ namespace AlienMetal
 
     void MetalSimulationWorker::updateSelection()
     {
+        ExitScopeGuard requestComplete([this]
+        {
+            _stateReadRequests.fetch_sub(1);
+            _stateReadRequests.notify_all();
+        });
+        _stateReadRequests.fetch_add(1);
         std::lock_guard lock(_mutex);
         requireSimulation();
-        refreshScene();
-        _selection.update(_description);
+        MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+        _selection.update(source);
         _geometryDirty = true;
         refreshSelection();
         publishReadState();

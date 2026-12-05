@@ -9,7 +9,7 @@ smooth large-world GUI rendering or hour-long stability.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Simulation readback | Statistics scan shared Metal planes directly. Rendering borrows compact fields from shared Metal planes. Unselected running worlds release their CPU object cache. Inspection finds requested objects and neighbors on the GPU and reconstructs only that neighborhood and its required metadata. | GPU statistics reduction, compact active selection, and GPU geometry generation. Saving and region queries still reconstruct the full description; active selections retain and refresh it after each update. |
+| Simulation readback | Statistics, rendering, and active selection read compact fields from shared Metal planes. Running worlds release their CPU object cache. Inspection finds requested objects and neighbors on the GPU. Selected-data export reconstructs only the requested selection and metadata. | GPU statistics reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads use packed slots, a shared exact default, and recycled birth slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. Duplicate staging allocations and staging-to-device copies are removed. Asynchronous frames retain immutable extraction vectors instead of copying them to another host allocation. | GPU geometry generation and removal of the remaining CPU working buffers and final host-to-Vulkan copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
@@ -74,12 +74,86 @@ normal and swap did not grow. Late-run samples before shutdown ranged
 from 6,267.8 to 6,876.5 MiB, including transient peaks. This is a two-minute
 inspection-stability check, not an hour-scale memory bound or live GUI benchmark.
 
-Active selection still uses the full CPU cache, so opening an inspector through
-a retained selection does not yet avoid that cost. Energy IDs are still copied
-as a compact list, and required genome ancestry is decoded on the CPU. GPU
-statistics reduction, selection, and longer large-world validation remain open.
+Active selection now also uses compact shared fields, as described below.
+Energy IDs are still copied as a compact list, and required genome ancestry is
+decoded on the CPU. GPU statistics reduction, selection hit tests/reductions,
+and longer large-world validation remain open.
 Reports, independent prior-library probes, and the large exact comparison are
 under `build-agent-tools/local-stability/selective-inspection/`.
+
+## Compact active selection
+
+Selecting an object no longer keeps a full CPU object description alive or
+rebuilds it after each GPU update. Point, toggle, rectangle, cluster, retention,
+and shallow-bound operations read IDs, positions, velocities, object types,
+creature IDs, and indexed connections from shared Metal storage. Temporary
+unwrapping storage scales with the selected subset. Energy ordering shares the
+renderer helper and retains survivors before appending births.
+
+Selected-data export reconstructs only selected objects, requested energies,
+and required creature/genome ancestry. It retains direct-versus-cluster behavior,
+connection-angle trimming, cell functions, neural payloads, and optional fields.
+The existing facade still expands connected clusters when copying selected data;
+ordinary updates only retain living selected IDs. Selection commands and exports
+get access between background physics batches, including unattainable TPS limits.
+
+The full Mac build and all 47 requested CTest groups passed: 45 Metal groups,
+the interface group, and native rendering. The CUDA-reference comparison passed
+all 572 captured cases. Selection coverage includes wrapped and reversed hits,
+connected bounds, direct/cluster exports, births and deaths, energy-only scenes,
+96-object exports with memory cells, and background access under an unattainable
+TPS limit. A dedicated case checks inactive event-coordinate NaN payload bits.
+
+After eight GPU steps on the 806,537-object fixture, 20 point/toggle/rectangle
+and energy selection cases matched full readback, including 164,700 encoded
+bytes across direct and cluster exports. Both wrapped and borderless shallow
+bounds matched. Inactive event coordinates in the source can contain NaN;
+the comparison verifies their raw payload bits before comparing the remaining
+descriptor fields, then checks the unmodified encoded bytes exactly.
+
+A paired GPU timing check used the same 806,537-object input and 16 physics
+steps, with an active one-object selection and a nine-object connected export
+after each step. Both runs kept production operators enabled; API/shader
+validation was disabled equally for timing.
+
+| Measurement | Previous retained CPU scene | Compact active selection |
+| --- | ---: | ---: |
+| Median physics/update call | 380.08 ms | 72.11 ms |
+| Median selected-data query | 207.95 ms | 22.36 ms |
+| Wall time for 16 steps and exports | 9.638 s | 1.803 s |
+| Sampled peak process footprint | 2,800.6 MiB | 2,344.0 MiB |
+| Full CPU scene refreshes | 16 | 0 |
+
+The observed peak reduction was 456.6 MiB, with a 5.35x speedup for this check.
+Both maintained normal memory pressure without added swap. These are short,
+single comparisons, not general throughput, identical stochastic trajectories,
+or live GUI FPS measurements.
+
+A guarded follow-up with API/shader validation started at 1,613,074 objects.
+The initial 16-step check passed at 4,632.2 MiB peak. A 120.38-second run then
+completed 509 GPU steps and 509 cluster exports, averaging 37.67 ms per query,
+with the direct selection active throughout and no full CPU scene refreshes.
+It peaked at 5,068.6 MiB (4.95 GiB), with normal pressure and no added swap.
+
+The first 2,419,611-object attempt stopped safely after four steps when system
+pressure changed to warning. Its sampled peak was 6,735.3 MiB (6.58 GiB), and
+swap did not grow. The approved 16 GiB process ceiling does not override the
+system-pressure guard. That attempt is not a completed large-selection check.
+
+After system headroom improved, the 2,419,611-object 16-step retry passed at
+6,609.3 MiB peak. A separate 120.18-second run then completed 348 GPU steps and
+348 cluster exports, averaging 52.10 ms per query. The direct selection remained
+active throughout, and no full CPU scene refresh occurred. API/shader validation
+remained enabled. Peak process footprint was 7,173.4 MiB (7.01 GiB), pressure
+stayed normal, and swap did not grow. These are two-minute headless checks,
+not long-duration GUI, FPS, or hour-scale memory guarantees.
+
+Reports, prior-library timing probes, and the exact comparison are under
+`build-agent-tools/local-stability/compact-selection/`.
+
+This is a CPU traversal of shared GPU fields, not a GPU selection reduction.
+Selecting or exporting an entire world still requires storage proportional to
+that selection. Full saves and region queries remain separate full-readback paths.
 
 ## Save-time statistics scratch
 

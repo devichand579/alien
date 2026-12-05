@@ -593,7 +593,27 @@ TEST(MetalSimulationWorkerTests, batchedRefreshPreservesBirthsDeathsAndHistoryBo
     _SimulationFacadeImpl facade;
     facade.newSimulation(7, {128, 128}, config);
     facade.setSimulationData(input);
+    facade.setSelection({0, 0}, {128, 128});
+    SimulationSelection selection;
+    selection.setSelection(input, {128, 128}, {0, 0}, {128, 128});
     facade.calcTimesteps(35);
+    selection.retainLiveEntities(expected);
+    EXPECT_EQ(selection.getShallowData(expected, {128, 128}, false), facade.getSelectionShallowData());
+    selection.update(expected);
+    auto expectedSelected = selection.getSelectedData(expected, true);
+    auto actualSelected = facade.getSelectedSimulationData(true);
+    std::vector<uint64_t> expectedIds;
+    std::vector<uint64_t> actualIds;
+    for (auto const& object : expectedSelected._objects)
+    {
+        expectedIds.push_back(object._id);
+    }
+    for (auto const& object : actualSelected._objects)
+    {
+        actualIds.push_back(object._id);
+    }
+    EXPECT_EQ(expectedIds, actualIds);
+    EXPECT_EQ(expectedSelected, actualSelected);
     EXPECT_EQ(42, facade.getCurrentTimestep());
     EXPECT_EQ(expected, facade.getSimulationData());
     auto expectedHistory = history.getCopiedData();
@@ -1281,4 +1301,162 @@ TEST(MetalSimulationWorkerTests, synchronizedTpsIncludesTheTimeBetweenFrames)
     EXPECT_GT(rate, 0);
     EXPECT_LT(rate, 40);
     EXPECT_EQ(8, facade.getCurrentTimestep());
+}
+
+TEST(MetalSimulationWorkerTests, CompactSelectionMatchesFullSceneAcrossGpuUpdatesAndExports)
+{
+    auto content = scene();
+    content._objects.at(0)._pos = {127.5f, 20};
+    content._objects.at(1)._pos = {0.5f, 20};
+    content._objects.at(2)._pos = {1.5f, 20};
+    content.addConnection(1, 2).addConnection(2, 3);
+    content._energies = {EnergyDesc().id(900).pos({127, 20}).vel({0.2f, 0.1f}).energy(31),
+        EnergyDesc().id(800).pos({1, 20}).vel({-0.2f, 0.1f}).energy(17)};
+    for (bool borderless : {false, true})
+    {
+        auto config = parameters();
+        config.borderlessRendering.value = borderless;
+        _SimulationFacadeImpl facade;
+        facade.newSimulation(0, {128, 128}, config);
+        facade.setSimulationData(content);
+        auto complete = facade.getSimulationData();
+        SimulationSelection reference;
+        auto compare = [&]
+        {
+            auto actualShallow = facade.getSelectionShallowData();
+            auto direct = facade.getSelectedSimulationData(false);
+            auto clusters = facade.getSelectedSimulationData(true);
+            complete = facade.getSimulationData();
+            reference.retainLiveEntities(complete);
+            EXPECT_EQ(reference.getShallowData(complete, {128, 128}, borderless), actualShallow);
+            EXPECT_EQ(reference.getSelectedData(complete, false), direct);
+            EXPECT_EQ(reference.getSelectedData(complete, true), clusters);
+        };
+        facade.switchSelection({0, 20}, 2);
+        reference.switchSelection(complete, {128, 128}, {0, 20}, 2);
+        for (int frame = 0; frame < 6; ++frame)
+        {
+            facade.calcTimesteps(2);
+            compare();
+        }
+        for (auto const& rectangle : {RealRect{{125, 15}, {4, 25}}, RealRect{{0, 0}, {128, 128}}, RealRect{{1, 20}, {1, 20}}})
+        {
+            facade.calcTimesteps(1);
+            // Selection commands must also work after the host object cache is discarded.
+            facade.setSelection(rectangle.topLeft, rectangle.bottomRight);
+            complete = facade.getSimulationData();
+            reference.setSelection(complete, {128, 128}, rectangle.topLeft, rectangle.bottomRight);
+            compare();
+            facade.calcTimesteps(1);
+            facade.swapSelection({70, 70}, 3);
+            complete = facade.getSimulationData();
+            reference.swapSelection(complete, {128, 128}, {70, 70}, 3);
+            compare();
+            facade.calcTimesteps(1);
+            facade.updateSelection();
+            complete = facade.getSimulationData();
+            reference.update(complete);
+            compare();
+        }
+    }
+}
+
+TEST(MetalSimulationWorkerTests, CompactSelectionExportsMoreThanTheInspectionLimitAndPreservesMemoryCells)
+{
+    ContentDesc content;
+    for (int i = 0; i < 96; ++i)
+    {
+        auto type = i % 2 == 0 ? CellTypeDesc(MemoryDesc().signalEntries({SignalEntryDesc()})) : CellTypeDesc(BaseDesc());
+        content.addCreature({ObjectDesc().id(100 + i).pos({10 + float(i % 8) * 12, 10 + float(i / 8) * 12})
+            .type(CellDesc().cellType(type).usableEnergy(100).rawEnergy(11))});
+    }
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {256, 256}, parameters());
+    facade.setSimulationDataOwned(std::move(content));
+    facade.setSelection({0, 0}, {256, 256});
+    facade.calcTimesteps(3);
+    auto selected = facade.getSelectedSimulationData(false);
+    ASSERT_EQ(96, selected._objects.size());
+    auto complete = facade.getSimulationData();
+    auto canonical = [](ContentDesc value)
+    {
+        std::ranges::sort(value._creatures, {}, &CreatureDesc::_id);
+        std::ranges::sort(value._genomes, {}, &GenomeDesc::_id);
+        return value;
+    };
+    EXPECT_EQ(canonical(complete), canonical(selected));
+    EXPECT_EQ(96, facade.getSelectionShallowData().numObjects);
+}
+
+TEST(MetalSimulationWorkerTests, CompactSelectionRetainsEnergyOnlyWorldsAndDropsDeadObjects)
+{
+    for (bool energyOnly : {false, true})
+    {
+        auto config = parameters();
+        config.cellDeathProbability.baseValue = ColorVector<float>::uniform(1);
+        _SimulationFacadeImpl facade;
+        facade.newSimulation(0, {128, 128}, config);
+        auto content = energyOnly ? ContentDesc{} : scene();
+        content._energies = {EnergyDesc().id(900).pos({20, 20}).energy(31)};
+        facade.setSimulationDataOwned(std::move(content));
+        auto complete = facade.getSimulationData();
+        SimulationSelection reference;
+        reference.setSelection(complete, {128, 128}, {0, 0}, {128, 128});
+        facade.setSelection({0, 0}, {128, 128});
+        for (int i = 0; i < 4; ++i)
+        {
+            facade.calcTimesteps(1);
+            auto shallow = facade.getSelectionShallowData();
+            auto selected = facade.getSelectedSimulationData(true);
+            complete = facade.getSimulationData();
+            reference.retainLiveEntities(complete);
+            EXPECT_EQ(reference.getShallowData(complete, {128, 128}, false), shallow);
+            EXPECT_EQ(reference.getSelectedData(complete, true), selected);
+        }
+    }
+}
+
+TEST(MetalSimulationWorkerTests, SelectionCommandsGetAccessWhenPhysicsExceedsItsTpsInterval)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters());
+    facade.setSimulationData(ContentDesc().objects({ObjectDesc().id(1).pos({20, 20}).type(SolidDesc())}));
+    facade.setTpsRestriction(1000000);
+    facade.runSimulation();
+    auto result = std::async(std::launch::async, [&]
+    {
+        facade.switchSelection({20, 20}, 1);
+        facade.swapSelection({20, 20}, 1);
+        facade.setSelection({0, 0}, {64, 64});
+        facade.updateSelection();
+        auto selected = facade.getSelectedSimulationData(true);
+        facade.removeSelection();
+        return selected;
+    });
+    auto status = result.wait_for(std::chrono::seconds(3));
+    facade.pauseSimulation();
+    EXPECT_EQ(std::future_status::ready, status);
+    EXPECT_EQ(1, result.get()._objects.size());
+    EXPECT_EQ(SelectionShallowData{}, facade.getSelectionShallowData());
+}
+
+TEST(MetalSimulationWorkerTests, SelectedExportPreservesInactiveEventNaNPayloads)
+{
+    auto coordinate = std::bit_cast<float>(uint32_t(0x7fc01234));
+    auto content = ContentDesc().addCreature({ObjectDesc().id(1).pos({20, 20})
+        .type(CellDesc().event(CellEvent_No).eventPos({coordinate, -0.0f}).usableEnergy(100))});
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {64, 64}, parameters());
+    facade.setSimulationDataOwned(std::move(content));
+    facade.switchSelection({20, 20}, 1);
+    facade.calcTimesteps(1);
+    auto selected = facade.getSelectedSimulationData(false);
+    auto complete = facade.getSimulationData();
+    ASSERT_EQ(1, selected._objects.size());
+    EXPECT_EQ(uint32_t(0x7fc01234), std::bit_cast<uint32_t>(selected._objects.at(0).getCellRef()._eventPos.x));
+    EXPECT_EQ(std::bit_cast<uint32_t>(complete._objects.at(0).getCellRef()._eventPos.y),
+        std::bit_cast<uint32_t>(selected._objects.at(0).getCellRef()._eventPos.y));
+    selected._objects.at(0).getCellRef()._eventPos.x = 0;
+    complete._objects.at(0).getCellRef()._eventPos.x = 0;
+    EXPECT_EQ(complete, selected);
 }

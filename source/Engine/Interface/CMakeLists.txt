@@ -13,6 +13,7 @@ add_library(EngineInterface
     PerlinNoiseSource.h
     PreviewSimulationSettings.cpp
     PreviewSimulationSettings.h
+    SelectionSceneSource.h
     SelectionShallowData.h
     SettingsForSimulation.h
     ShallowUpdateSelectionData.h

@@ -82,6 +82,68 @@ namespace AlienMetal
             }
         }
 
+        std::vector<UInt64> selectedEnergyIds(requested.begin(), requested.end());
+        return getSubsetScene(cachedDescription, objectMetadata, view, energyIds, selected, selectedEnergyIds);
+    }
+
+    ContentDesc MetalSceneConverter::getSubsetScene(
+        ContentDesc const& cachedDescription,
+        ObjectMetadata const& objectMetadata,
+        SceneView const& view,
+        std::span<std::uint64_t const> energyIds,
+        std::span<UInt const> selected,
+        std::span<std::uint64_t const> requestedEnergyIds)
+    {
+        auto count = view.particles.size();
+        if (count >= INVALID_INDEX || view.properties.size() != count || view.objectEnergies.size() != count
+            || view.cellStates.size() != count || view.neuralStates.size() != count || view.signalCells.size() != count
+            || view.sensorCells.size() != count || view.muscleCells.size() != count || !view.hasCompleteNeuralNetworks()
+            || view.energies.size() != energyIds.size())
+        {
+            throw std::invalid_argument("Metal subset requires complete live scene planes");
+        }
+        for (std::size_t i = 0; i < selected.size(); ++i)
+        {
+            if (selected[i] >= count || (i != 0 && selected[i - 1] >= selected[i]))
+            {
+                throw std::invalid_argument("Metal subset indices must be valid, unique, and ordered");
+            }
+        }
+        std::unordered_set<UInt64> requested(requestedEnergyIds.begin(), requestedEnergyIds.end());
+        std::unordered_set<UInt64> cachedCreatures;
+        std::unordered_set<UInt64> cachedGenomes;
+        std::unordered_map<UInt64, UInt> creatureIndices;
+        std::unordered_map<UInt64, UInt> genomeIndices;
+        bool indexMetadata = selected.size() > 64;
+        if (indexMetadata)
+        {
+            for (auto const& creature : cachedDescription._creatures)
+            {
+                cachedCreatures.insert(creature._id);
+            }
+            for (auto const& genome : cachedDescription._genomes)
+            {
+                cachedGenomes.insert(genome._id);
+            }
+            for (std::size_t i = 0; i < view.creatureStates.size(); ++i)
+            {
+                creatureIndices.emplace(view.creatureStates[i].id, UInt(i));
+            }
+            for (std::size_t i = 0; i < view.genomeStates.size(); ++i)
+            {
+                genomeIndices.emplace(view.genomeStates[i].id, UInt(i));
+            }
+        }
+        auto findLiveIndex = [&](auto states, auto const& indices, UInt64 id) -> UInt
+        {
+            if (indexMetadata)
+            {
+                auto found = indices.find(id);
+                return found == indices.end() ? UInt(INVALID_INDEX) : found->second;
+            }
+            auto found = std::ranges::find(states, id, [](auto const& state) { return state.id; });
+            return found == states.end() ? UInt(INVALID_INDEX) : UInt(found - states.begin());
+        };
         std::vector<UInt> creatureSources;
         std::unordered_set<UInt> neededCreatures;
         for (auto index : selected)
@@ -104,16 +166,17 @@ namespace AlienMetal
                 }
                 creatureSources.push_back(creatureIndex);
                 auto const& creature = view.creatureStates[creatureIndex];
-                if (std::ranges::find(cachedDescription._creatures, creature.id, &CreatureDesc::_id) != cachedDescription._creatures.end())
+                if (indexMetadata ? cachedCreatures.contains(creature.id)
+                                  : std::ranges::find(cachedDescription._creatures, creature.id, &CreatureDesc::_id) != cachedDescription._creatures.end())
                 {
                     break;
                 }
-                auto ancestor = std::ranges::find(view.creatureStates, creature.ancestorId, &CreatureStateData::id);
-                if (ancestor == view.creatureStates.end())
+                auto ancestor = findLiveIndex(view.creatureStates, creatureIndices, creature.ancestorId);
+                if (ancestor == INVALID_INDEX)
                 {
                     throw std::invalid_argument("Metal inspection creature has no cached ancestor");
                 }
-                creatureIndex = UInt(ancestor - view.creatureStates.begin());
+                creatureIndex = ancestor;
             }
         }
         std::ranges::sort(creatureSources);
@@ -153,17 +216,18 @@ namespace AlienMetal
                 {
                     break;
                 }
-                auto state = std::ranges::find(view.genomeStates, id, &GenomeStateData::id);
-                if (state == view.genomeStates.end())
+                auto state = findLiveIndex(view.genomeStates, genomeIndices, id);
+                if (state == INVALID_INDEX)
                 {
-                    if (std::ranges::find(cachedDescription._genomes, id, &GenomeDesc::_id) == cachedDescription._genomes.end())
+                    if (indexMetadata ? !cachedGenomes.contains(id)
+                                      : std::ranges::find(cachedDescription._genomes, id, &GenomeDesc::_id) == cachedDescription._genomes.end())
                     {
                         throw std::invalid_argument("Metal inspection genome has no cached ancestor");
                     }
                     break;
                 }
-                genomeSources.push_back(UInt(state - view.genomeStates.begin()));
-                id = state->ancestorId;
+                genomeSources.push_back(state);
+                id = view.genomeStates[state].ancestorId;
             }
         }
         for (auto const& genome : cachedDescription._genomes)
@@ -195,7 +259,7 @@ namespace AlienMetal
         std::unordered_map<UInt, UInt> destinations;
         for (std::size_t i = 0; i < selected.size(); ++i)
         {
-            destinations.emplace(selected.at(i), UInt(i));
+            destinations.emplace(selected[i], UInt(i));
         }
         for (auto index : selected)
         {
