@@ -917,6 +917,8 @@ namespace AlienMetal
                     throw std::invalid_argument("Metal scene readback changed an existing object type");
                 }
                 object._color = int(property.color);
+                object._isStatic = (particle.flags & STATIC_PARTICLE) != 0;
+                object._sticky = (particle.flags & STICKY_PARTICLE) != 0;
                 survivingObjects.at(found->second) = true;
                 ++matchedObjects;
                 destinations.push_back(found->second);

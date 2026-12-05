@@ -15,6 +15,7 @@
 #include <Engine/Interface/StatisticsHistoryService.h>
 #include <Engine/Impl/SimulationFacadeImpl.h>
 #include <Engine/Impl/Metal/MetalPhysicsSettingsConverter.h>
+#include <Engine/Impl/Metal/MetalEditData.h>
 #include <Engine/Impl/Metal/MetalRandom.h>
 #include <Engine/Impl/Metal/MetalSceneConverter.h>
 #include <Engine/Impl/Metal/MetalStatisticsCollector.h>
@@ -488,6 +489,80 @@ TEST(MetalSimulationWorkerTests, firstObservationUsesLiveCellStateAfterGenomeRep
     content._objects.resize(4);
     auto actual = MetalSceneConverter::updateOwnedScene(std::move(content), physics.getSceneView(), physics.getEnergyIds(), true);
     EXPECT_EQ(expected, actual);
+}
+
+TEST(MetalSimulationWorkerTests, selectionEditsRespectClustersAndEnergyParticlesAfterGpuSteps)
+{
+    _SimulationFacadeImpl facade;
+    auto config = parameters();
+    config.maxBindingDistance.value = ColorVector<float>::uniform(100);
+    facade.newSimulation(0, {128, 128}, config);
+    auto input = scene();
+    input._objects.at(2)._type = SolidDesc().energy(30);
+    input.addConnection(1, 3);
+    input._energies.push_back(EnergyDesc().id(50).pos({10.5f, 10.5f}).energy(5));
+    facade.setSimulationData(input);
+    facade.calcTimesteps(1);
+    facade.setSelection({5, 5}, {25, 25});
+    ASSERT_EQ(1, facade.getSelectionShallowData().numObjects);
+    ASSERT_EQ(2, facade.getSelectionShallowData().numClusterCells);
+    ASSERT_EQ(1, facade.getSelectionShallowData().numEnergyParticles);
+
+    facade.colorSelectedObjects(6, false);
+    auto result = facade.getSimulationData();
+    EXPECT_EQ(6, result._objects.at(0)._color);
+    EXPECT_EQ(0, result._objects.at(2)._color);
+    EXPECT_EQ(6, result._energies.at(0)._color);
+    facade.makeSticky(true);
+    facade.setStatic(true, false);
+    result = facade.getSimulationData();
+    EXPECT_TRUE(result._objects.at(0)._sticky);
+    EXPECT_TRUE(result._objects.at(2)._sticky);
+    EXPECT_FALSE(result._objects.at(1)._sticky);
+    EXPECT_TRUE(result._objects.at(0)._isStatic);
+    EXPECT_FALSE(result._objects.at(2)._isStatic);
+
+    auto selection = facade.getSelectionShallowData();
+    facade.uniformVelocitiesForSelectedObjects(false);
+    result = facade.getSimulationData();
+    EXPECT_FLOAT_EQ(selection.centerVelX, result._objects.at(0)._vel.x);
+    EXPECT_FLOAT_EQ(selection.centerVelY, result._energies.at(0)._vel.y);
+    facade.colorSelectedObjects(8, true);
+    facade.removeStickiness(true);
+    facade.setStatic(false, true);
+    result = facade.getSimulationData();
+    EXPECT_EQ(8, result._objects.at(2)._color);
+    EXPECT_FALSE(result._objects.at(0)._sticky);
+    EXPECT_FALSE(result._objects.at(2)._sticky);
+    EXPECT_FALSE(result._objects.at(0)._isStatic);
+    EXPECT_THROW(facade.colorSelectedObjects(MAX_COLORS, true), std::invalid_argument);
+    EXPECT_EQ(result, facade.getSimulationData());
+    EXPECT_EQ(1, facade.getCurrentTimestep());
+    EXPECT_NO_THROW(facade.calcTimesteps(1));
+}
+
+TEST(MetalSimulationWorkerTests, directGpuEditsPreserveFlagsAndRejectInvalidIndicesBeforeWriting)
+{
+    using namespace AlienMetal;
+    MetalPhysics physics(PhysicsSettings{});
+    upload(physics, scene());
+    std::array<UInt, 2> selected{0, 2};
+    physics.editSelectedEntities(selected, {}, {.operation = SELECTION_EDIT_DETACHED, .value = 1});
+    physics.editSelectedEntities(selected, {}, {.operation = SELECTION_EDIT_STATIC, .value = 1});
+    auto particles = physics.getParticles();
+    EXPECT_EQ(UInt(DETACHED_PARTICLE | STATIC_PARTICLE), particles.at(0).flags);
+    EXPECT_EQ(0, particles.at(1).flags);
+    physics.editSelectedEntities(selected, {}, {.operation = SELECTION_EDIT_STATIC, .value = 0});
+    EXPECT_EQ(UInt(DETACHED_PARTICLE), physics.getParticles().at(0).flags);
+    EXPECT_FLOAT_EQ(1, physics.getDensities().at(0));
+    auto before = physics.getParticles();
+    EXPECT_THROW(physics.editSelectedEntities(std::array<UInt, 2>{2, 0}, {}, {.operation = SELECTION_EDIT_STICKY, .value = 1}), std::invalid_argument);
+    EXPECT_THROW(physics.editSelectedEntities(std::array<UInt, 1>{99}, {}, {.operation = SELECTION_EDIT_STICKY, .value = 1}), std::invalid_argument);
+    EXPECT_THROW(physics.editSelectedEntities(selected, {}, {.operation = SELECTION_EDIT_VELOCITY,
+        .velocity = {std::numeric_limits<float>::quiet_NaN(), 0}}), std::invalid_argument);
+    particles = physics.getParticles();
+    ASSERT_EQ(before.size(), particles.size());
+    EXPECT_EQ(0, std::memcmp(before.data(), particles.data(), before.size() * sizeof(Particle)));
 }
 
 TEST(MetalSimulationWorkerTests, synchronousReadersPreserveTheSceneAndReleaseTheLockAfterExceptions)

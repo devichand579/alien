@@ -234,6 +234,9 @@ void _MainWindow::initGlfwAndRendering()
 {
     glfwSetErrorCallback(glfwErrorCallback);
 
+#ifdef __APPLE__
+    glfwInitHint(GLFW_COCOA_CHDIR_RESOURCES, GLFW_FALSE);
+#endif
     if (!glfwInit()) {
         throw std::runtime_error("Failed to initialize Glfw.");
     }

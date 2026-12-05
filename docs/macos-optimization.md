@@ -16,6 +16,12 @@ smooth large-world GUI rendering or hour-long stability.
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. macOS FFmpeg also limits conversion to one thread and video encoding to two threads. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, larger recording headroom, GUI recording stress, and bounded statistics-encoding scratch. |
 
+The subsequent [Mac preview package](macos-package.md) includes a native 16 GiB
+launcher guard, portable Metal library, and six GPU-backed selection controls.
+Its read-only/relocated package checks and all 57 regression groups passed.
+Packaging remains separate from completing structural editing and the broader
+validation in the table above.
+
 ## Compact rendering workspace
 
 Geometry extraction caches only the fields needed for topology, activity, and

@@ -1,4 +1,5 @@
 #include "MetalPhysics.h"
+#include "MetalEditData.h"
 #include "MetalPackedCellStorage.h"
 #include "MetalBiologyValidation.h"
 #include "MetalGenomeValidation.h"
@@ -7,12 +8,14 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <mach-o/dyld.h>
 
 #include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <initializer_list>
 #include <iostream>
@@ -996,6 +999,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> fluidVelocityPipeline;
         id<MTLComputePipelineState> innerFrictionPipeline;
         id<MTLComputePipelineState> frictionPipeline;
+        id<MTLComputePipelineState> selectionEditPipeline;
         id<MTLComputePipelineState> markDeletionPipeline;
         id<MTLComputePipelineState> forceDecayPipeline;
         id<MTLComputePipelineState> fusionDetectionPipeline;
@@ -1180,8 +1184,29 @@ namespace AlienMetal
                 throw std::runtime_error("The Metal backend requires macOS 15 or newer for device-coherent graph updates");
             }
             NSError* error = nil;
-            auto source = [NSString stringWithUTF8String:METAL_KERNEL_SOURCE];
-            auto library = [device newLibraryWithSource:source options:options error:&error];
+            uint32_t executableSize = 0;
+            _NSGetExecutablePath(nullptr, &executableSize);
+            std::vector<char> executable(executableSize);
+            std::filesystem::path libraryPath;
+            if (_NSGetExecutablePath(executable.data(), &executableSize) == 0)
+            {
+                libraryPath = std::filesystem::weakly_canonical(executable.data()).parent_path() / "alien-metal.metallib";
+                if (!std::filesystem::is_regular_file(libraryPath) && libraryPath.parent_path().filename() == "MacOS")
+                {
+                    libraryPath = libraryPath.parent_path().parent_path() / "Resources/alien-metal.metallib";
+                }
+            }
+            id<MTLLibrary> library = nil;
+            if (!libraryPath.empty() && std::filesystem::is_regular_file(libraryPath))
+            {
+                auto url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:libraryPath.c_str()]];
+                library = [device newLibraryWithURL:url error:&error];
+            }
+            else
+            {
+                auto source = [NSString stringWithUTF8String:METAL_KERNEL_SOURCE];
+                library = [device newLibraryWithSource:source options:options error:&error];
+            }
             if (library == nil)
             {
                 throw metalError("Compile Metal physics kernels", error);
@@ -1199,6 +1224,7 @@ namespace AlienMetal
             fluidVelocityPipeline = makePipeline(library, @"applyFluidForces");
             innerFrictionPipeline = makePipeline(library, @"applyInnerFriction");
             frictionPipeline = makePipeline(library, @"applyFriction");
+            selectionEditPipeline = makePipeline(library, @"editSelectedEntities");
             markDeletionPipeline = makePipeline(library, @"markConnectionDeletions");
             forceDecayPipeline = makePipeline(library, @"detectForceDecay");
             fusionDetectionPipeline = makePipeline(library, @"detectFusionCandidates");
@@ -6061,6 +6087,57 @@ namespace AlienMetal
                 std::ranges::sort(result);
                 return result;
             }
+        }
+    }
+
+    void MetalPhysics::editSelectedEntities(std::span<UInt const> objects, std::span<UInt const> energies, SelectionEditData edit)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto validate = [](std::span<UInt const> indices, UInt count)
+            {
+                if (indices.size() > count)
+                {
+                    throw std::invalid_argument("Metal selection edit exceeds the live entity count");
+                }
+                for (std::size_t i = 0; i < indices.size(); ++i)
+                {
+                    if (indices[i] >= count || (i != 0 && indices[i - 1] >= indices[i]))
+                    {
+                        throw std::invalid_argument("Metal selection edit indices must be valid, unique, and ordered");
+                    }
+                }
+            };
+            validate(objects, state.parameters.particleCount);
+            validate(energies, state.energyCount);
+            if (edit.operation > SELECTION_EDIT_VELOCITY
+                || (edit.operation == SELECTION_EDIT_COLOR && edit.value >= COLOR_COUNT)
+                || (edit.operation != SELECTION_EDIT_COLOR && edit.operation != SELECTION_EDIT_VELOCITY && edit.value > 1)
+                || (edit.operation == SELECTION_EDIT_VELOCITY && (!std::isfinite(edit.velocity.x) || !std::isfinite(edit.velocity.y))))
+            {
+                throw std::invalid_argument("Invalid Metal selection edit");
+            }
+            if (objects.empty() && energies.empty())
+            {
+                return;
+            }
+            edit.objectCount = UInt(objects.size());
+            edit.energyCount = UInt(energies.size());
+            auto objectIndices = state.makeBuffer(objects.size_bytes());
+            auto energyIndices = state.makeBuffer(energies.size_bytes());
+            if (!objects.empty())
+            {
+                std::memcpy(objectIndices.contents, objects.data(), objects.size_bytes());
+            }
+            if (!energies.empty())
+            {
+                std::memcpy(energyIndices.contents, energies.data(), energies.size_bytes());
+            }
+            auto commands = state.makeCommandBuffer();
+            state.encodeArguments(commands, state.selectionEditPipeline, std::max(edit.objectCount, edit.energyCount),
+                {state.particles, state.properties, state.densities, state.energyParticles, objectIndices, energyIndices}, edit);
+            state.complete(commands);
         }
     }
 

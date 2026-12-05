@@ -24,6 +24,12 @@ Native ray-tracing setup and its verified limits are in
 [experimental native Metal ray tracing](macos-native-ray-tracing.md). The dated
 checkpoints below remain historical evidence, not current completion claims.
 
+An ad-hoc Apple Silicon app bundle, DMG, and ZIP can now be built with
+`tools/package_macos.py`; [Mac packaging](macos-package.md) records dependencies,
+resource guards, verification, and release limitations. Recoloring, sticky/static
+flags, detachment, and uniform velocity now use compact GPU edits. Structural
+editing and the other functional gaps remain open.
+
 ## Current implementation
 
 The implementation provides a Metal physics engine, a GPU-independent build of

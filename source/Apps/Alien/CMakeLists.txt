@@ -6,6 +6,7 @@ PUBLIC
 target_link_libraries(alien Base)
 if(ALIEN_BUILD_METAL_GUI)
     target_link_libraries(alien EngineMetalWorker)
+    target_sources(alien PRIVATE MacosPackageSmoke.cpp)
 else()
     target_link_libraries(alien EngineKernels)
     target_link_libraries(alien EngineImpl)

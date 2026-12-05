@@ -27,6 +27,7 @@
 #include <Engine/Interface/StatisticsHistoryService.h>
 
 #include "MetalGeometrySource.h"
+#include "MetalEditData.h"
 #include "MetalSelectionSource.h"
 #include "MetalPhysics.h"
 #include "MetalPhysicsSettingsConverter.h"
@@ -446,6 +447,36 @@ namespace AlienMetal
             _geometryExtractor.updateScene(_description);
             refreshSelection();
             _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
+        }
+
+        void editSelection(SelectionEditOperation operation, UInt value, bool includeClusters, RealVector2D velocity = {})
+        {
+            auto view = _physics->getSceneView();
+            std::vector<UInt> objects;
+            std::vector<UInt> energies;
+            for (std::size_t i = 0; i < view.particles.size(); ++i)
+            {
+                auto selected = _selection.getObjectSelection(view.objectEnergies[i].id);
+                if (selected == 1 || (includeClusters && selected == 2))
+                {
+                    objects.push_back(UInt(i));
+                }
+            }
+            auto ids = _physics->getEnergyIds();
+            for (std::size_t i = 0; i < ids.size(); ++i)
+            {
+                if (_selection.getEnergySelection(ids.at(i)))
+                {
+                    energies.push_back(UInt(i));
+                }
+            }
+            _physics->editSelectedEntities(objects, energies,
+                {.operation = operation, .value = value, .velocity = {velocity.x, velocity.y}});
+            _sceneDirty = true;
+            _geometryDirty = true;
+            refreshSelection();
+            _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
+            publishReadState();
         }
 
         UInt step(UInt maxSteps = 1, bool allowPause = false)
@@ -912,22 +943,34 @@ namespace AlienMetal
 
     void MetalSimulationWorker::uniformVelocitiesForSelectedObjects(bool includeClusters)
     {
-        unsupported("uniformVelocitiesForSelectedObjects");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        refreshSelection();
+        auto velocity = includeClusters
+            ? RealVector2D{_selectionShallowData.clusterCenterVelX, _selectionShallowData.clusterCenterVelY}
+            : RealVector2D{_selectionShallowData.centerVelX, _selectionShallowData.centerVelY};
+        editSelection(SELECTION_EDIT_VELOCITY, 0, includeClusters, velocity);
     }
 
     void MetalSimulationWorker::makeSticky(bool includeClusters)
     {
-        unsupported("makeSticky");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editSelection(SELECTION_EDIT_STICKY, 1, includeClusters);
     }
 
     void MetalSimulationWorker::removeStickiness(bool includeClusters)
     {
-        unsupported("removeStickiness");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editSelection(SELECTION_EDIT_STICKY, 0, includeClusters);
     }
 
     void MetalSimulationWorker::setStatic(bool value, bool includeClusters)
     {
-        unsupported("setStatic");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editSelection(SELECTION_EDIT_STATIC, UInt(value), includeClusters);
     }
 
     void MetalSimulationWorker::changeCell(ExtendedObjectDesc const& changedCell)
@@ -1194,7 +1237,9 @@ namespace AlienMetal
 
     void MetalSimulationWorker::colorSelectedObjects(unsigned char color, bool includeClusters)
     {
-        unsupported("colorSelectedObjects");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editSelection(SELECTION_EDIT_COLOR, color, includeClusters);
     }
 
     void MetalSimulationWorker::reconnectSelectedObjects()
@@ -1214,7 +1259,9 @@ namespace AlienMetal
 
     void MetalSimulationWorker::setDetached(bool value)
     {
-        unsupported("setDetached");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editSelection(SELECTION_EDIT_DETACHED, UInt(value), true);
     }
 
     void MetalSimulationWorker::runThreadLoop()
