@@ -29,6 +29,10 @@ _VulkanGeometryBuffers::MemoryUsage _VulkanGeometryBuffers::getMemoryUsage() con
     for (auto const& buffer : _buffers)
     {
         result.geometryBytes += buffer.allocationSize;
+        if (buffer.hostOwner)
+        {
+            result.importedBytes += buffer.allocationSize;
+        }
     }
     for (auto const& buffer : _stagingBuffers)
     {
@@ -71,6 +75,7 @@ SharedGeometryMemory _VulkanGeometryBuffers::shareMemory(GeometryBufferType type
 
 void _VulkanGeometryBuffers::upload(GeometryBufferType type, void const* data, uint64_t sizeInBytes)
 {
+    detachImportedStorage(type);
     auto const& destination = _directHostMemory ? _buffers.at(type) : _stagingBuffers.at(type);
     if (destination.mapped == nullptr || sizeInBytes > destination.size)
     {
@@ -103,9 +108,41 @@ void _VulkanGeometryBuffers::copyFrom(_GeometryBuffers const& source)
         return;
     }
     auto counts = source.getNumObjects();
-    updateNumObjects(counts, source.getShadowGridLayout());
+    auto& context = VulkanContext::get();
+    auto views = dynamic_cast<_HostGeometryViewBuffers const*>(&source);
     for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type) {
-        auto size = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
+        auto elements = GeometryBufferLayout::getNumElements(counts, type);
+        auto elementSize = GeometryBufferLayout::ElementSizes.at(type);
+        auto size = elements * elementSize;
+        if (_directHostMemory && views && size != 0 && context.getHostImportAlignment() != 0)
+        {
+            auto memory = views->getBorrowedMemory(type);
+            if (memory.data.size() == size && memory.owner && memory.allocationSize != 0)
+            {
+                auto const& current = _buffers.at(type);
+                if (current.importedHostPointer == memory.data.data() && current.hostOwner == memory.owner && current.size >= size)
+                {
+                    _pendingUploadSizes.at(type) = size;
+                    continue;
+                }
+                if (auto imported = context.tryImportHostBuffer(memory.data, memory.allocationSize, memory.owner, GeometryBufferUsage))
+                {
+                    // Prior GPU reads are complete. Headless captures do not advance the frame retirement queue.
+                    context.destroyBuffer(_buffers.at(type));
+                    context.destroyBuffer(_stagingBuffers.at(type));
+                    _buffers.at(type) = std::move(*imported);
+                    setBufferCapacity(type, elements);
+                    _pendingUploadSizes.at(type) = size;
+                    continue;
+                }
+            }
+        }
+        if (_buffers.at(type).hostOwner || elements >= getCapacity(type))
+        {
+            auto capacity = std::max(elements * 2, GeometryBufferLayout::MinCapacities.at(type));
+            reallocate(type, capacity * elementSize);
+            setBufferCapacity(type, capacity);
+        }
         if (size != 0) {
             auto const& staging = _directHostMemory ? _buffers.at(type) : _stagingBuffers.at(type);
             if (staging.mapped == nullptr || size > staging.size) {
@@ -115,6 +152,21 @@ void _VulkanGeometryBuffers::copyFrom(_GeometryBuffers const& source)
         }
         _pendingUploadSizes.at(type) = size;
     }
+    setObjectCounts(counts, source.getShadowGridLayout());
+}
+
+void _VulkanGeometryBuffers::detachImportedStorage(GeometryBufferType type)
+{
+    auto previous = _buffers.at(type);
+    if (!previous.hostOwner)
+    {
+        return;
+    }
+    auto capacity = std::max(getCapacity(type), GeometryBufferLayout::MinCapacities.at(type));
+    reallocate(type, capacity * GeometryBufferLayout::ElementSizes.at(type));
+    setBufferCapacity(type, capacity);
+    std::memcpy(_buffers.at(type).mapped, previous.importedHostPointer, previous.size);
+    _pendingUploadSizes.at(type) = previous.size;
 }
 
 void _VulkanGeometryBuffers::prepareForRendering(VkCommandBuffer commandBuffer)
@@ -168,7 +220,14 @@ void _VulkanGeometryBuffers::reallocate(GeometryBufferType type, uint64_t sizeIn
         }
     }
 
-    context.destroyBufferLater(_buffers.at(type));
+    if (_buffers.at(type).hostOwner)
+    {
+        context.destroyBuffer(_buffers.at(type));
+    }
+    else
+    {
+        context.destroyBufferLater(_buffers.at(type));
+    }
     context.destroyBufferLater(_stagingBuffers.at(type));
     _buffers.at(type) = buffer;
     _stagingBuffers.at(type) = stagingBuffer;

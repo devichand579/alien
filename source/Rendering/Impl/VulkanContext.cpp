@@ -271,6 +271,101 @@ VulkanBuffer VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags u
     return result;
 }
 
+VkDeviceSize VulkanContext::getHostImportAlignment() const
+{
+    return _hostImportAlignment;
+}
+
+std::optional<VulkanBuffer> VulkanContext::tryImportHostBuffer(
+    std::span<std::byte const> data, uint64_t allocationSize, std::shared_ptr<void const> owner, VkBufferUsageFlags usage)
+{
+    if (_hostImportAlignment == 0 || data.empty() || !owner || allocationSize < data.size()
+        || allocationSize % _hostImportAlignment != 0 || reinterpret_cast<uintptr_t>(data.data()) % _hostImportAlignment != 0)
+    {
+        return std::nullopt;
+    }
+    VkPhysicalDeviceExternalBufferInfo externalInfo{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage = usage,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkExternalBufferProperties external{.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    vkGetPhysicalDeviceExternalBufferProperties(_physicalDevice, &externalInfo, &external);
+    if ((external.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) == 0)
+    {
+        return std::nullopt;
+    }
+    VkMemoryHostPointerPropertiesEXT hostProperties{.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    auto status = vkGetMemoryHostPointerPropertiesEXT(_device, externalInfo.handleType, data.data(), &hostProperties);
+    if (status == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+    {
+        return std::nullopt;
+    }
+    checkVkResult(status, "vkGetMemoryHostPointerPropertiesEXT");
+
+    VulkanBuffer result;
+    result.size = data.size();
+    VkExternalMemoryBufferCreateInfo externalBuffer{
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+    };
+    VkBufferCreateInfo bufferInfo{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &externalBuffer,
+        .size = result.size,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    checkVkResult(vkCreateBuffer(_device, &bufferInfo, nullptr, &result.buffer), "vkCreateBuffer");
+    try
+    {
+        VkMemoryRequirements requirements;
+        vkGetBufferMemoryRequirements(_device, result.buffer, &requirements);
+        auto properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        auto type = tryFindMemoryType(requirements.memoryTypeBits & hostProperties.memoryTypeBits, properties);
+        if (!type || requirements.size > allocationSize)
+        {
+            destroyBuffer(result);
+            return std::nullopt;
+        }
+        VkImportMemoryHostPointerInfoEXT importInfo{
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            .pHostPointer = const_cast<std::byte*>(data.data()),
+        };
+        result.dedicatedAllocation = (external.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
+        VkMemoryDedicatedAllocateInfo dedicated{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .pNext = &importInfo,
+            .buffer = result.buffer,
+        };
+        VkMemoryAllocateInfo allocate{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = result.dedicatedAllocation ? static_cast<void const*>(&dedicated) : &importInfo,
+            .allocationSize = allocationSize,
+            .memoryTypeIndex = *type,
+        };
+        status = vkAllocateMemory(_device, &allocate, nullptr, &result.memory);
+        if (status == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+        {
+            destroyBuffer(result);
+            return std::nullopt;
+        }
+        checkVkResult(status, "vkAllocateMemory");
+        result.allocationSize = allocationSize;
+        checkVkResult(vkBindBufferMemory(_device, result.buffer, result.memory, 0), "vkBindBufferMemory");
+        checkVkResult(vkMapMemory(_device, result.memory, 0, VK_WHOLE_SIZE, 0, &result.mapped), "vkMapMemory");
+        result.importedHostPointer = data.data();
+        result.hostOwner = std::move(owner);
+    }
+    catch (...)
+    {
+        destroyBuffer(result);
+        throw;
+    }
+    return result;
+}
+
 void VulkanContext::destroyBuffer(VulkanBuffer& buffer)
 {
     if (_active) {
@@ -917,6 +1012,18 @@ void VulkanContext::createDevice()
     if (_rayTracingSupported) {
         extensions.insert(extensions.end(), RayTracingExtensions.begin(), RayTracingExtensions.end());
     }
+    _hostImportAlignment = 0;
+#if defined(__APPLE__)
+    if (_properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        && hasExtension(getDeviceExtensions(_physicalDevice), VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+    {
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 properties{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host};
+        vkGetPhysicalDeviceProperties2(_physicalDevice, &properties);
+        _hostImportAlignment = host.minImportedHostPointerAlignment;
+        extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+#endif
 
     float queuePriority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo{

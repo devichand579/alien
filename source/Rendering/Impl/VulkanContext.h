@@ -27,6 +27,8 @@ struct VulkanBuffer
     void* mapped = nullptr;
     void* sharedHandle = nullptr;  // Windows
     int sharedFd = -1;             // Linux
+    void const* importedHostPointer = nullptr;
+    std::shared_ptr<void const> hostOwner;
 
     // State after the commands recorded so far, only tracked for buffers used with VulkanBarriers
     VkPipelineStageFlags2 lastStages = VK_PIPELINE_STAGE_2_NONE;
@@ -142,6 +144,9 @@ public:
 
     // Buffers with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT get memory that provides a device address
     VulkanBuffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VulkanMemory memory);
+    VkDeviceSize getHostImportAlignment() const;
+    std::optional<VulkanBuffer>
+    tryImportHostBuffer(std::span<std::byte const> data, uint64_t allocationSize, std::shared_ptr<void const> owner, VkBufferUsageFlags usage);
     void destroyBuffer(VulkanBuffer& buffer);
     SharedGeometryMemory exportMemory(VulkanBuffer const& buffer);
     VkDeviceAddress getDeviceAddress(VulkanBuffer const& buffer) const;
@@ -200,6 +205,7 @@ private:
     bool _largePointsSupported = false;
     bool _geometryShaderSupported = false;
     bool _rayTracingSupported = false;
+    VkDeviceSize _hostImportAlignment = 0;
     VkDeviceSize _accelerationStructureScratchAlignment = 256;
     VkDevice _device = VK_NULL_HANDLE;
     uint32_t _queueFamily = 0;

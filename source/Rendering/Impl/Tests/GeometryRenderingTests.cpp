@@ -21,6 +21,7 @@
 #include <Base/ExitScopeGuard.h>
 #include <Base/GlobalSettings.h>
 #include <Engine/Impl/SimulationFacadeImpl.h>
+#include <Engine/Interface/GeometryStorage.h>
 #include <GLFW/glfw3.h>
 
 #include <Rendering/Impl/Shaders/ShaderSources.h>
@@ -542,6 +543,171 @@ namespace
             ++frame;
         }
 #endif
+    }
+
+    TEST_F(GeometryRenderingTests, ImportedSnapshotsRetainAllPlanesUntilGpuCompletionAndDetachBeforeUpload)
+    {
+        auto& context = VulkanContext::get();
+        if (context.getHostImportAlignment() == 0)
+        {
+            GTEST_SKIP() << "Host geometry import is unavailable.";
+        }
+        auto originalInterop = GlobalSettings::get().isInterop();
+        GlobalSettings::get().setInterop(false);
+        ExitScopeGuard restoreInterop([&] { GlobalSettings::get().setInterop(originalInterop); });
+        auto source = std::dynamic_pointer_cast<_HostGeometryViewBuffers>(_HostGeometryViewBuffers::create());
+        auto destination = _VulkanGeometryBuffers::create();
+        NumRenderObjects counts{.objects = 3, .fluidParticles = 2, .locations = 1, .lineIndices = 6,
+            .triangleIndices = 3, .selectedObjects = 2, .connectionArrowVertices = 4,
+            .attackEventVertices = 2, .detonationEventVertices = 1, .shadowGridNodes = 4};
+        ShadowGridLayout shadow{.origin = {13, 17}, .nodeDistance = 2, .size = {2, 2}};
+        source->updateNumObjects(counts, shadow);
+        std::array<std::vector<std::byte>, GeometryBufferType_Count> expected;
+        std::array<std::weak_ptr<void const>, GeometryBufferType_Count> owners;
+        std::byte* originalObjects = nullptr;
+        uint64_t importedBytes = 0;
+        for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
+        {
+            auto bytes = GeometryBufferLayout::getNumElements(counts, type) * GeometryBufferLayout::ElementSizes.at(type);
+            auto storage = std::make_shared<GeometryStorageVector<std::byte>>(bytes);
+            for (size_t index = 0; index < storage->size(); ++index)
+            {
+                storage->at(index) = std::byte((index * 17 + type * 31) & 255);
+            }
+            owners.at(type) = storage;
+            if (type == GeometryBufferType_Objects)
+            {
+                originalObjects = storage->data();
+            }
+            expected.at(type).assign(storage->begin(), storage->end());
+            auto allocation = geometryStorageAllocationSize(storage->capacity());
+            importedBytes += allocation;
+            source->borrowData(type, *storage, storage, allocation);
+        }
+        destination->copyFrom(*source);
+        EXPECT_EQ(importedBytes, destination->getMemoryUsage().importedBytes);
+        auto allocation = destination->getAllocationId(GeometryBufferType_Objects);
+        destination->copyFrom(*source);
+        EXPECT_EQ(allocation, destination->getAllocationId(GeometryBufferType_Objects));
+        // Before GPU submission, a host edit proves the import aliases the original allocation.
+        originalObjects[0] = std::byte(127);
+        expected.at(GeometryBufferType_Objects).at(0) = std::byte(127);
+        source->clearBorrowedData();
+        for (auto const& owner : owners)
+        {
+            EXPECT_FALSE(owner.expired());
+        }
+        context.submitAndWait([&](VkCommandBuffer commands) { destination->prepareForRendering(commands); });
+        for (GeometryBufferType type = 0; type < GeometryBufferType_Count; ++type)
+        {
+            auto const& data = expected.at(type);
+            auto readback = context.createBuffer(data.size(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, VulkanMemory::HostReadback);
+            ExitScopeGuard destroyReadback([&] { context.destroyBuffer(readback); });
+            context.submitAndWait([&](VkCommandBuffer commands)
+            {
+                VkBufferCopy copy{.size = data.size()};
+                vkCmdCopyBuffer(commands, destination->getBuffer(type), readback.buffer, 1, &copy);
+            });
+            EXPECT_EQ(0, std::memcmp(data.data(), readback.mapped, data.size())) << type;
+        }
+        ObjectVertexData replacement{};
+        replacement.pos[0] = 91;
+        destination->upload(GeometryBufferType_Objects, &replacement, sizeof(replacement));
+        EXPECT_NE(allocation, destination->getAllocationId(GeometryBufferType_Objects));
+        EXPECT_FLOAT_EQ(91, destination->getCellData().at(0).pos[0]);
+        EXPECT_EQ(0, std::memcmp(destination->getCellData().data() + 1,
+            expected.at(GeometryBufferType_Objects).data() + sizeof(replacement), 2 * sizeof(replacement)));
+        EXPECT_TRUE(owners.at(GeometryBufferType_Objects).expired());
+        source->updateNumObjects({});
+        destination->copyFrom(*source);
+        EXPECT_EQ(0, destination->getMemoryUsage().importedBytes);
+        for (auto const& owner : owners)
+        {
+            EXPECT_TRUE(owner.expired());
+        }
+        auto finalStorage = std::make_shared<GeometryStorageVector<std::byte>>(sizeof(ObjectVertexData));
+        std::weak_ptr<void const> finalOwner = finalStorage;
+        source->updateNumObjects({.objects = 1});
+        source->borrowData(GeometryBufferType_Objects, *finalStorage, finalStorage,
+            geometryStorageAllocationSize(finalStorage->capacity()));
+        destination->copyFrom(*source);
+        source.reset();
+        finalStorage.reset();
+        destination.reset();
+        EXPECT_FALSE(finalOwner.expired());
+        context.releasePendingResources();
+        EXPECT_TRUE(finalOwner.expired());
+    }
+
+    TEST_F(GeometryRenderingTests, ImportedSnapshotsMatchStagedPixelsAcrossGrowthAndCopiedFallback)
+    {
+        auto& context = VulkanContext::get();
+        if (context.getHostImportAlignment() == 0)
+        {
+            GTEST_SKIP() << "Host geometry import is unavailable.";
+        }
+        auto originalInterop = GlobalSettings::get().isInterop();
+        GlobalSettings::get().setInterop(false);
+        ExitScopeGuard restoreInterop([&] { GlobalSettings::get().setInterop(originalInterop); });
+        auto source = std::dynamic_pointer_cast<_HostGeometryViewBuffers>(_HostGeometryViewBuffers::create());
+        auto imported = _VulkanGeometryBuffers::create();
+        auto staged = _VulkanGeometryBuffers::create(_VulkanGeometryBuffers::UploadMode::Staged);
+        auto shader = createShader(ShaderSources::Triangle);
+        int frame = 0;
+        for (uint32_t count : {3u, 100003u, 0u, 3u, 3u})
+        {
+            auto vertices = std::make_shared<GeometryStorageVector<ObjectVertexData>>(count);
+            auto indices = std::make_shared<GeometryStorageVector<uint32_t>>();
+            if (count != 0)
+            {
+                auto base = count - 3;
+                vertices->at(base) = {{2.0f + frame, 2.0f, 0.1f}, {1, 0.2f, 0.1f}, 0, 0, 0};
+                vertices->at(base + 1) = {{13, 3.0f + frame, 0.2f}, {0.2f, 1, 0.1f}, 0, 0, 0};
+                vertices->at(base + 2) = {{7, 13, 0.3f}, {0.1f, 0.2f, 1}, 0, 0, 0};
+                *indices = {base, base + 1, base + 2};
+            }
+            source->clearBorrowedData();
+            source->updateNumObjects({.objects = count, .triangleIndices = indices->size()});
+            if (count != 0)
+            {
+                if (frame == 4)
+                {
+                    source->upload(GeometryBufferType_Objects, vertices->data(), vertices->size() * sizeof(ObjectVertexData));
+                    source->upload(GeometryBufferType_TriangleIndices, indices->data(), indices->size() * sizeof(uint32_t));
+                }
+                else
+                {
+                    source->borrowData(GeometryBufferType_Objects, std::as_bytes(std::span(*vertices)), vertices,
+                        geometryStorageAllocationSize(vertices->capacity() * sizeof(ObjectVertexData)));
+                    source->borrowData(GeometryBufferType_TriangleIndices, std::as_bytes(std::span(*indices)), indices,
+                        geometryStorageAllocationSize(indices->capacity() * sizeof(uint32_t)));
+                }
+            }
+            auto previous = imported->getAllocationId(GeometryBufferType_Objects);
+            std::vector<uint8_t> reference;
+            for (auto const& destination : {staged, imported})
+            {
+                destination->copyFrom(*source);
+                context.submitAndWait([&](VkCommandBuffer commands) { destination->prepareForRendering(commands); });
+                auto pixels = render(shader, {.vertexLayout = VertexLayout::Objects}, destination->getBuffer(GeometryBufferType_Objects),
+                    count == 0 ? 0 : 3, destination->getBuffer(GeometryBufferType_TriangleIndices));
+                if (count != 0)
+                {
+                    expectVisible(pixels);
+                }
+                if (destination == staged)
+                {
+                    reference = std::move(pixels);
+                }
+                else
+                {
+                    EXPECT_EQ(reference, pixels);
+                }
+            }
+            EXPECT_NE(previous, imported->getAllocationId(GeometryBufferType_Objects));
+            EXPECT_EQ(count != 0 && frame != 4, imported->getMemoryUsage().importedBytes != 0);
+            ++frame;
+        }
     }
 
     TEST_F(GeometryRenderingTests, CaptureRejectsReducedQualityAndRecovers)

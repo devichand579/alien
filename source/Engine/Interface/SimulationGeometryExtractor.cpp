@@ -1,4 +1,5 @@
 #include "SimulationGeometryExtractor.h"
+#include "GeometryStorage.h"
 
 #include <algorithm>
 #include <array>
@@ -176,16 +177,16 @@ namespace
 
     struct GeometryData
     {
-        std::vector<ObjectVertexData> objects;
-        std::vector<FluidParticleVertexData> fluids;
-        std::vector<LocationVertexData> locations;
-        std::vector<SelectedObjectVertexData> selections;
-        std::vector<unsigned int> lines;
-        std::vector<unsigned int> triangles;
-        std::vector<ConnectionArrowVertexData> arrows;
-        std::vector<AttackEventVertexData> attacks;
-        std::vector<DetonationEventVertexData> detonations;
-        std::vector<ShadowGridNodeData> shadows;
+        GeometryStorageVector<ObjectVertexData> objects;
+        GeometryStorageVector<FluidParticleVertexData> fluids;
+        GeometryStorageVector<LocationVertexData> locations;
+        GeometryStorageVector<SelectedObjectVertexData> selections;
+        GeometryStorageVector<unsigned int> lines;
+        GeometryStorageVector<unsigned int> triangles;
+        GeometryStorageVector<ConnectionArrowVertexData> arrows;
+        GeometryStorageVector<AttackEventVertexData> attacks;
+        GeometryStorageVector<DetonationEventVertexData> detonations;
+        GeometryStorageVector<ShadowGridNodeData> shadows;
 
         void clear()
         {
@@ -222,7 +223,7 @@ namespace
                 {
                     if (views)
                     {
-                        views->borrowData(type, std::as_bytes(std::span(data)), owner);
+                        views->borrowData(type, std::as_bytes(std::span(data)), owner, geometryStorageAllocationSize(data.capacity() * sizeof(data.front())));
                     }
                     else
                     {
@@ -253,6 +254,7 @@ namespace
 
     struct GeometryWorkspace
     {
+        std::vector<std::shared_ptr<GeometryData>> spareData;
         std::vector<RenderObject> objects;
         std::vector<size_t> connectionIndices;
         boost::unordered_flat_map<uint64_t, size_t> indices;
@@ -261,13 +263,26 @@ namespace
         std::vector<RealVector2D> positions;
         std::vector<RealVector2D> nextPositions;
         std::vector<size_t> visibleIndices;
-        std::vector<FluidParticleVertexData> orderedFluids;
+        GeometryStorageVector<FluidParticleVertexData> orderedFluids;
 
         GeometryData& writableData()
         {
             if (data.use_count() != 1)
             {
-                data = std::make_shared<GeometryData>();
+                auto available = std::ranges::find_if(spareData, [](auto const& candidate) { return candidate.use_count() == 1; });
+                if (available != spareData.end())
+                {
+                    data.swap(*available);
+                }
+                else
+                {
+                    if (spareData.size() == 1)
+                    {
+                        spareData.erase(spareData.begin());
+                    }
+                    spareData.push_back(std::move(data));
+                    data = std::make_shared<GeometryData>();
+                }
             }
             return *data;
         }
@@ -854,7 +869,7 @@ namespace
         std::vector<RealVector2D>& positions;
         std::vector<RealVector2D>& nextPositions;
         std::vector<size_t>& visibleIndices;
-        std::vector<FluidParticleVertexData>& orderedFluids;
+        GeometryStorageVector<FluidParticleVertexData>& orderedFluids;
     };
 }
 

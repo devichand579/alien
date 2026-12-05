@@ -205,6 +205,8 @@ public:
 
 protected:
     virtual void reallocate(GeometryBufferType type, uint64_t sizeInBytes) = 0;
+    void setBufferCapacity(GeometryBufferType type, uint64_t capacity);
+    void setObjectCounts(NumRenderObjects counts, ShadowGridLayout const& shadowGrid);
 
 private:
     template <typename T>
@@ -242,6 +244,13 @@ private:
 class _HostGeometryViewBuffers : public _GeometryBuffers
 {
 public:
+    struct BorrowedMemory
+    {
+        std::span<std::byte const> data;
+        uint64_t allocationSize = 0;
+        std::shared_ptr<void const> owner;
+    };
+
     static GeometryBuffers create();
 
     bool isMemoryShareable() const override;
@@ -249,7 +258,8 @@ public:
     void upload(GeometryBufferType type, void const* data, uint64_t sizeInBytes) override;
     void download(GeometryBufferType type, void* data, uint64_t sizeInBytes) const override;
 
-    void borrowData(GeometryBufferType type, std::span<std::byte const> data, std::shared_ptr<void const> owner);
+    void borrowData(GeometryBufferType type, std::span<std::byte const> data, std::shared_ptr<void const> owner, uint64_t allocationSize = 0);
+    BorrowedMemory getBorrowedMemory(GeometryBufferType type) const;
     void clearBorrowedData();
 
 protected:
@@ -261,6 +271,7 @@ private:
         std::vector<std::byte> owned;
         std::span<std::byte const> borrowed;
         std::shared_ptr<void const> owner;
+        uint64_t allocationSize = 0;
     };
 
     _HostGeometryViewBuffers() = default;

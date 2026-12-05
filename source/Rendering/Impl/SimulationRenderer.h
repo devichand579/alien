@@ -63,6 +63,7 @@ private:
 
     VulkanGeometryBuffers _geometryBuffers;
     AsyncGeometryTransfer _geometryTransfer;
+    GeometryBuffers _synchronousGeometry;
     int _geometrySessionId = -1;
     RenderGraph _rasterGraph;
     RenderGraph _rayTracingGraph;

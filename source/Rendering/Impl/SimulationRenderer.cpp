@@ -72,6 +72,7 @@ void SimulationRenderer::shutdown()
     _rayTracingGraph.reset();
     _rasterGraph.reset();
     _geometryBuffers.reset();
+    _synchronousGeometry.reset();
 }
 
 void SimulationRenderer::draw(RenderView const& view)
@@ -194,11 +195,13 @@ void SimulationRenderer::updateGeometry(RenderView const& view, [[maybe_unused]]
     if (_geometrySessionId != sessionId)
     {
         _geometryBuffers->updateNumObjects({});
+        _synchronousGeometry.reset();
         _geometrySessionId = sessionId;
     }
     auto asynchronous = simulationFacade->isSimulationRunning() && !simulationFacade->isSyncSimulationWithRendering();
     if (allowAsynchronous && (asynchronous || _geometryTransfer.isPending()))
     {
+        _synchronousGeometry.reset();
         if (auto result = _geometryTransfer.poll(); result && result->sessionId == sessionId)
         {
             if (result->exception)
@@ -219,6 +222,16 @@ void SimulationRenderer::updateGeometry(RenderView const& view, [[maybe_unused]]
         return;
     }
     _geometryTransfer.finish();
+    if (VulkanContext::get().getHostImportAlignment() != 0)
+    {
+        if (!_synchronousGeometry)
+        {
+            _synchronousGeometry = _HostGeometryViewBuffers::create();
+        }
+        simulationFacade->tryCopyBuffersFromCudaToRenderer(_synchronousGeometry, request);
+        _geometryBuffers->copyFrom(*_synchronousGeometry);
+        return;
+    }
 #endif
     simulationFacade->tryCopyBuffersFromCudaToRenderer(_geometryBuffers, request);
 }

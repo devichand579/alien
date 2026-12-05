@@ -11,10 +11,83 @@ smooth large-world GUI rendering or hour-long stability.
 | --- | --- | --- |
 | Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads and sensor state use packed slots and recycled birth slots. Sensor random streams follow those private slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
-| Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. Duplicate staging allocations and staging-to-device copies are removed. Asynchronous frames retain immutable extraction vectors instead of copying them to another host allocation. | GPU geometry generation and removal of the remaining CPU working buffers and final host-to-Vulkan copy. |
+| Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; longer GUI and recording validation. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
+
+## Imported geometry snapshots
+
+On Apple integrated GPUs advertising `VK_EXT_external_memory_host`, the renderer
+can import page-aligned CPU geometry snapshots instead of copying their bytes
+into a second geometry allocation. The extension requires both the pointer and
+allocation size to satisfy the driver's import alignment; the tested M5 Pro
+reports 16,384 bytes. The renderer checks external-buffer capabilities, memory
+types, alignment, and allocation bounds before importing. Unsupported snapshots
+retain the existing copy path. See the
+[Vulkan host-memory import specification](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_external_memory_host.html).
+
+The extraction allocator maps whole pages for output vectors. Each imported
+buffer retains its immutable snapshot owner. Extraction uses copy-on-write and
+caches one reusable spare snapshot. Replacing buffers requires completion of
+their preceding GPU reads, as ordinary mapped uploads already do. Replaced
+imports can then be freed immediately; deferring every replacement by GUI frame
+number would retain frames during headless captures, whose frame number does
+not advance. Final renderer destruction still defers cleanup through the normal
+GPU retirement mechanism. Explicit uploads detach imported storage before
+writing, preserving the snapshot. Allocation IDs change when the buffer changes
+so render descriptors can bind the new handles.
+
+Both asynchronous live updates and synchronous picture/recording updates use
+this path. It removes a copy and a separate rendering allocation for imported
+planes; CPU geometry extraction, topology, and smoothing remain. This is not
+GPU geometry generation or direct access to the simulation's Metal buffers.
+
+Focused native GPU tests verify every geometry plane, aliasing of the original
+allocation before submission, retained ownership through readback, release after
+replacement and renderer retirement, and detachment before explicit uploads.
+Rendered pixels match staged uploads exactly across growth, empty scenes,
+replacement, and copied fallback. The full Mac build and all 47 requested CTest
+groups passed, including the 572-case CUDA reference comparison and native
+rendering, with normal memory pressure and no added swap.
+
+A real 806,537-object GPU scene, advanced eight steps, produced the same
+94,085,056 bytes when its populated planes were read back through staged and
+imported rendering buffers. The previous direct-host path reserved 97,608,720
+bytes of separate geometry storage; import reduced that to 3,360,000 bytes for
+the remaining empty/fallback planes, while borrowing 60,669,952 bytes already
+owned by the snapshot. These figures describe allocation sharing, not a measured
+whole-process peak reduction. The probe also exercises staged mode, which can
+dominate its sampled peak.
+
+Repeated asynchronous GPU updates then ran without advancing a GUI frame number.
+GPU readback of every populated plane matched the source on the first and last
+updates. Production operators and mutations remained enabled, with Metal
+API/shader validation and the 16 GiB resource guard:
+
+| Starting objects | GPU steps / updates | Compared geometry bytes | Sampled process peak |
+| ---: | ---: | ---: | ---: |
+| 806,537 | 64 | 95,892,400 | 3,144.1 MiB |
+| 1,613,074 | 32 | 189,904,796 | 5,117.8 MiB |
+| 2,419,611 | 64 | 283,941,308 | 7,377.5 MiB |
+
+All three kept normal pressure and added no swap. These short headless checks
+do not establish live GUI FPS or hour-scale stability.
+
+Native ray-traced camera exports at 806,537 and 1,613,074 starting objects each
+completed 120 GPU steps and produced 121 frames at 1920x1080 / 60 FPS. Every frame
+decoded successfully, and first/last frame hashes differed. Each recording
+exercised 610 host imports, all released by renderer shutdown. Peaks including
+the encoder were 4,462.4 and 6,467.1 MiB respectively, with normal pressure and
+no added swap. Export wall times were 24.60 and 40.30 seconds for approximately
+two seconds of video; encoded FPS is not real-time rendering throughput.
+
+The subsequent 2,419,611-object camera attempt reached warning system memory
+pressure at a sampled 8,302.1 MiB. The guard stopped the owned test process group
+with no added swap. Its recording is incomplete and does not count as a passed
+export. Larger recording validation remains open. Probes, resource reports,
+decoded-media metadata, and the two completed videos are under
+`build-agent-tools/local-stability/host-import/`.
 
 ## Packed sensor state and random streams
 

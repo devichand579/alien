@@ -7,6 +7,7 @@ add_library(EngineInterface
     Definitions.h
     GeometryBuffers.cpp
     GeometryBuffers.h
+    GeometryStorage.h
     GeometrySceneSource.h
     InspectedEntityIds.h
     KernelLaunchSettings.h

@@ -27,6 +27,7 @@ public:
     {
         uint64_t geometryBytes = 0;
         uint64_t stagingBytes = 0;
+        uint64_t importedBytes = 0;
     };
 
     static VulkanGeometryBuffers create(UploadMode uploadMode = UploadMode::Automatic);
@@ -57,6 +58,7 @@ protected:
 
 private:
     explicit _VulkanGeometryBuffers(UploadMode uploadMode);
+    void detachImportedStorage(GeometryBufferType type);
 
     bool _shareable = false;
     bool _directHostMemory = false;
