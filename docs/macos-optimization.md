@@ -14,7 +14,38 @@ smooth large-world GUI rendering or hour-long stability.
 | Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; longer GUI and recording validation. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
-| Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
+| Recording and analysis | Video queues at most four frames. macOS FFmpeg also limits conversion to one thread and video encoding to two threads. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, larger recording headroom, GUI recording stress, and bounded statistics-encoding scratch. |
+
+## Bounded recording encoder memory
+
+The macOS FFmpeg command now uses one filter thread and two video-encoder
+threads. It retains the selected resolution, FPS, bitrate, pixel format, and
+existing codec selection. The four-frame application queue remains bounded.
+Linux FFmpeg and Windows Media Foundation retain their previous settings.
+
+An 806,537-object native ray-traced recording exposed a separate encoder peak
+of 963.1 MiB. With the production thread limits, it fell to 393.2 MiB, while
+ALIEN's own peak remained essentially unchanged at 3,556 MiB. The combined peak
+fell from 4,514.7 to 3,949.3 MiB. Short paired wall times were 24.78 and 25.67 s;
+this is a memory improvement, not an established speedup. Both completed 120
+GPU steps and 121 frames at 1080p / 60 FPS, with normal pressure and no added
+swap. A 1,613,074-object recording also completed at a 5,960.7 MiB combined peak.
+Every frame of both production exports decoded successfully.
+
+A quality check captured all 121 uncompressed GPU-rendered RGB frames before
+encoding and encoded the same frames with the previous and bounded settings at
+the same requested 50 Mb/s. Against a common YUV420 reference, average PSNR was
+53.95 versus 54.16 dB and SSIM 0.998244 versus 0.998307. This sample shows no
+average quality regression; it is not a universal codec-quality guarantee.
+An Apple hardware-encoding prototype used less memory but produced lower scores
+on this sample, so it was not selected as the new default.
+
+The Mac build, video tests, native rendering tests, and CLI integration passed.
+The subsequent 2,419,611-object production recording still reached warning
+system pressure at a 7,602.8 MiB sampled peak. The guard stopped it with no added
+swap, so that export remains unverified. Lower encoder memory does not guarantee
+enough system headroom for every concurrent workload. Probes and per-process
+resource reports are under `build-agent-tools/local-stability/recording-memory/`.
 
 ## Imported geometry snapshots
 

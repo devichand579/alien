@@ -294,12 +294,17 @@ namespace
                     std::format("{} could not be created ({}). Please choose another folder or file name.", filename.string(), std::strerror(errno)));
             }
 
+            std::string encoderOptions;
+#ifdef __APPLE__
+            encoderOptions = "-filter_threads 1 -threads:v 2";
+#endif
             auto command = std::format(
-                "{} -loglevel error -y -f rawvideo -pix_fmt rgb24 -video_size {}x{} -framerate {} -i - -an -pix_fmt yuv420p -b:v {} {}",
+                "{} -loglevel error -y -f rawvideo -pix_fmt rgb24 -video_size {}x{} -framerate {} -i - -an {} -pix_fmt yuv420p -b:v {} {}",
                 ffmpeg,
                 resolution.x,
                 resolution.y,
                 fps,
+                encoderOptions,
                 bitRate,
                 quoteForShell(filename.string()));
             _pipe = popen(command.c_str(), "w");
