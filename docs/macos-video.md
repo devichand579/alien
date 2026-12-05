@@ -62,7 +62,7 @@ storage has a 512 MiB limit. If the requested lighting cannot be rendered,
 recording stops instead of silently encoding the raster fallback.
 
 The quality launcher monitors its own application and encoder processes. It
-stops them at 20 GiB combined footprint, elevated system memory pressure, or more
+stops them at 16 GiB combined footprint, elevated system memory pressure, or more
 than 256 MiB of added system swap. A guard stop can lose unsaved work. These checks
 reduce memory risk; they do not guarantee protection against GPU or driver faults.
 The ordinary `--gui` launcher does not enable this guard or compute lighting.
@@ -94,9 +94,25 @@ Some public snapshots contain cells and energy particles but no fluid particles;
 they cannot reproduce fluid clouds merely by changing the renderer.
 
 Small-scene export and intersection checks do not establish sustained high-quality
-rendering of millions of objects. The experimental native Metal backend has
-passed small/medium export checks; large-scene frame times, longer runs, and
-matched NVIDIA/Mac image comparisons remain to be validated.
+rendering of millions of objects. With the compact rendering workspace, the
+experimental native Metal backend also completed a short 2,419,611-object
+camera export: 120 GPU steps, 121 frames at 1920 x 1080 / 60 FPS, and 54.40 s
+recording wall time. Peak app-plus-encoder footprint was 8,210.3 MiB, with normal
+memory pressure and no added swap; every frame decoded. This is offline output,
+not live 60 FPS. A subsequent native camera run completed 2,400 GPU steps over
+17 minutes 19 seconds, with an 8.36 GiB combined peak, normal pressure, and no
+added swap. All 2,401 frames decoded, producing 40.02 seconds of 1080p/60 FPS
+video. The full 2.42-million-object world evolved while the close-up camera
+showed a dense region. Hour-scale runs remain open.
+See [optimization measurements](macos-optimization.md#compact-rendering-workspace).
+
+The same saved 215,379-object lighting demo has also been rendered without
+advancing on NVIDIA RTX 4500 Ada and M5 Pro hardware. Three fixed 1080p views
+(0.4x, 2x, and 10x zoom) produced SSIM scores of 0.993302, 0.991304, and
+0.997427 against the NVIDIA images. These uncompressed stills preserve the
+visible tissue, fluid glow, and detail in the sample, but differ at some pixels.
+Broader scenes and matched motion still need checking. See the
+[matched-image scope and metrics](macos-optimization.md#matched-nvidiamac-still-images).
 
 Verified on the M5 Pro: a 215,379-object Vortices-based lighting demo with 8,000
 added fluid particles exported 241 frames at 1920 x 1080 / 60 FPS while advancing

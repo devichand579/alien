@@ -52,7 +52,7 @@ case "${1:-}" in
             else
                 export ALIEN_COMPUTE_RAY_TRACING=1
             fi
-            printf '%s\n' 'Experimental lighting enabled. The guard stops ALIEN at 20 GiB, elevated system pressure, or 256 MiB of added swap.'
+            printf '%s\n' 'Experimental lighting enabled. The guard stops ALIEN at 16 GiB, elevated system pressure, or 256 MiB of added swap.'
             exec python3 "$repoRoot/tools/run_macos_guarded.py" -- "$buildDir/alien" --no-interop "$@"
         fi
         exec "$buildDir/alien" --no-interop "$@"

@@ -20,7 +20,8 @@ class SwapUsage(ctypes.Structure):
 
 def main():
     parser = argparse.ArgumentParser(description="Run an owned macOS process with memory and pressure guards.")
-    parser.add_argument("--max-memory-gib", type=float, default=20)
+    parser.add_argument("--max-memory-gib", type=float, default=16,
+                        help="Combined child-process footprint limit in GiB (default: 16).")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command

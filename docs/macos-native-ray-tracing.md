@@ -41,7 +41,7 @@ backend. Keep **Hardware ray tracing** enabled in the simulation's rendering
 parameters to use the lighting effects.
 
 The native launcher uses the same process guard as `--quality-gui`: a maximum
-combined application/encoder footprint of 20 GiB, with earlier stops at elevated
+combined application/encoder footprint of 16 GiB, with earlier stops at elevated
 system memory pressure or more than 256 MiB of added swap. Memory pressure can
 stop a run below the footprint ceiling. A stop can lose unsaved work. The guard
 does not establish protection against experimental GPU-driver faults.
@@ -184,8 +184,15 @@ scene operators. Reports, video, CSV data, and the analysis plot use prefix
 `native-2419k-camera-1800steps` in the same directory. Full measurements and
 remaining implementation work are in [macOS optimization](macos-optimization.md).
 
-Broader large-world scenes, hour-scale validation, and
-matching against NVIDIA output remain work to complete. CPU geometry extraction
-and asynchronous snapshot copies also remain. Local reports and recordings are
-in `build-agent-tools/local-stability/ray-refits/`, with earlier native-route
-checks in `build-agent-tools/local-stability/unified-geometry/`.
+Subsequent compact-workspace and imported-snapshot changes completed a
+2.42-million-object native camera run over 17 minutes 19 seconds at an 8.36 GiB
+combined peak, with normal pressure and no added swap. All 2,401 exported
+1080p/60 FPS frames decoded. A separate matched lighting snapshot produced
+SSIM scores of 0.991304 to 0.997427 across three fixed NVIDIA/Mac views.
+Scope, measurements, and current artifact locations are in
+[macOS optimization](macos-optimization.md#compact-rendering-workspace).
+
+Broader large-world scenes, hour-scale validation, matched motion, and the
+remaining pixel differences still need checking. CPU geometry extraction also
+remains. Earlier reports and recordings are in
+`build-agent-tools/local-stability/ray-refits/` and `unified-geometry/`.

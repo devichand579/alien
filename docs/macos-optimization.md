@@ -11,8 +11,8 @@ smooth large-world GUI rendering or hour-long stability.
 | --- | --- | --- |
 | Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads and sensor state use packed slots and recycled birth slots. Sensor random streams follow those private slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
-| Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; longer GUI and recording validation. |
-| Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
+| Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage; its per-object cache is compact and visible-only fields stay separate. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; broader GUI and hour-scale recording validation. |
+| Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. Three matched still views were compared with NVIDIA, and a 2.42-million-object camera run completed over seventeen minutes. | Hour-scale large-world validation, profiling of rebuild-heavy views, broader matched scenes, and motion comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. macOS FFmpeg also limits conversion to one thread and video encoding to two threads. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, larger recording headroom, GUI recording stress, and bounded statistics-encoding scratch. |
 
@@ -48,10 +48,68 @@ native rendering, with Metal API/shader validation, normal pressure, and no
 added swap. Reports are under
 `build-agent-tools/local-stability/compact-geometry/`.
 
-The NVIDIA host separately passed 2,294 CUDA engine tests, with two skipped and
-two disabled, on commit `382d149c`. That confirms that earlier shared changes
-build and pass those tests; it is not a matched rendering comparison or a test
-of the subsequent compact workspace change.
+A subsequent 2,419,611-object native recording completed the same 120-step,
+121-frame camera flight at an 8,210.3 MiB combined peak. Recording took 54.40 s;
+all frames decoded, pressure stayed normal, and swap did not grow. This is a
+completed short large-world export. Earlier attempts stopped on pressure, and
+their incomplete peaks cannot be used as before/after memory comparisons.
+
+The longer native check then completed 2,400 real GPU steps in 1,039.49 s
+(17 minutes 19 seconds), ending with 2,414,942 objects and 77,456 energy
+particles. All 2,401 frames decoded at 1920 x 1080 / 60 FPS, giving a
+40.02-second camera video. This verifies more than fifteen minutes of wall-clock
+processing, not fifteen minutes of video, live 60 FPS, or hour-long stability.
+
+Peak combined footprint was 8,558.6 MiB (8.36 GiB). All 4,434 pressure samples
+were normal and no swap was added. Between minutes five and sixteen, sampled
+footprint ranged from about 7.67 to 8.36 GiB. Metal allocation grew from 4,777.6
+to 5,451.1 MiB as energy, neural, genome, and other capacities changed; the run
+does not establish constant memory indefinitely. API and shader validation were
+enabled, with all scene operators retained. The camera panned and zoomed over a
+dense region, tracing at most 3,080 visible spheres, 3,804 connections, and
+1,168 triangles while the full world continued simulating. It is not a test of
+millions of simultaneously visible ray-traced primitives. Shutdown released all
+imported snapshot ownership, and recording restored the paused state and prior
+render synchronization. The report and video use the `native-2419k-long` prefix
+in the same artifact directory.
+
+A short check with normal app settings (API/shader validation disabled) also
+completed 120 GPU steps and decoded all 121 frames. Its combined peak was
+7,615.9 MiB and recording took 45.17 s, with normal pressure and no added swap.
+This retains all scene operators and image settings; it is a separate short
+configuration check, not a speedup caused by the workspace change. The longer
+seventeen-minute result above used validation throughout.
+
+The NVIDIA host separately built commit `f15b25063` and passed all 19 shared
+engine-interface tests and 2,294 CUDA engine tests, with two skipped and two
+disabled. That checks the compact workspace change on the CUDA build as well;
+it is not a matched rendering comparison.
+
+## Matched NVIDIA/Mac still images
+
+The same 215,379-object lighting-demo snapshot was rendered at its saved
+timestep on the M5 Pro and an NVIDIA RTX 4500 Ada GPU. Neither simulation
+advanced. Both used native hardware ray queries, identical rendering parameters,
+1080p output, and three fixed camera views. The snapshot SHA-256 was
+`a6ea575dc7653e7a9375872e6b4ff0d9c8cf83de8f0fae46a8f05fcdaaefa121`
+on both hosts. The CUDA renderer used native geometry shaders; the Mac used
+vertex-stage expansion. Mac API/shader validation stayed enabled, peak process
+footprint was 2,004.4 MiB, pressure stayed normal, and swap did not grow.
+
+| View / zoom | RGB PSNR | SSIM |
+| --- | ---: | ---: |
+| Wide / 0.4x | 36.66 dB | 0.993302 |
+| Medium / 2x | 46.17 dB | 0.991304 |
+| Detail / 10x | 62.25 dB | 0.997427 |
+
+These compare uncompressed rendered pixels, before video encoding. Visual
+inspection retained the tissue, glowing fluid clouds, colors, and detail in
+these views. The outputs are close but not pixel-identical; the largest
+individual channel difference was 119 in the wide view. This is evidence for
+this snapshot, not universal backend equivalence, matched motion, or a
+performance comparison. The exact world in the user's reference video remains
+unidentified. Raw PPMs, PNG previews, metrics, source, and device logs are under
+`build-agent-tools/local-stability/matched-rendering/`.
 
 ## Bounded recording encoder memory
 

@@ -10,8 +10,12 @@ on the M5 Pro MacBook with 24 GiB unified memory. Loading and saving time do not
 count toward that duration. Counts and duration must increase gradually while
 monitoring memory pressure, swap growth, footprint, throughput, and pause/resume
 and GUI responsiveness. Active scene behavior must remain enabled; physics-only
-particle probes do not satisfy this target. Current large-scene checkpoints below
-are intermediate evidence, not completion of this target.
+particle probes do not satisfy this target. A controlled native camera recording
+has now completed 2,400 GPU steps over 17 minutes 19 seconds from 2,419,611
+objects, peaking at 8.36 GiB with normal pressure and no added swap. All 2,401
+1080p/60 FPS frames decoded, making a 40.02-second video. This passes the count
+and wall-duration checkpoint for that workload; broader interactive GUI
+responsiveness and hour-scale acceptance remain open.
 
 The latest optimization status, including compact live rendering, unified
 geometry buffers, disk-backed history, streamed recording, and experimental
