@@ -3,8 +3,9 @@
 </h1>
 
 > **Experimental Apple Silicon migration fork.** This fork contains the macOS
-> Metal backend and desktop port. Editing, dragging, some genome mutation
-> families, and large-scene performance remain unfinished. See the
+> Metal backend, desktop port, and an installable Apple Silicon preview. Parts
+> of editing, dragging, broader large-world GUI testing, and hour-scale
+> validation remain unfinished. See the
 > [migration guide](docs/macos-migration.md) for build instructions, validation,
 > and remaining work. The feature descriptions below describe upstream ALIEN.
 
@@ -127,8 +128,12 @@ Plenty of examples can be found on the [YouTube channel](https://youtube.com/cha
 
 ### Supported platforms
 
-An experimental Apple Silicon port is in progress, including a native Metal CLI, a desktop build, and GPU renderer tests. See the [macOS migration guide](docs/macos-migration.md) for builds and remaining work.
-The complete application does not yet run on macOS.
+An experimental Apple Silicon preview runs the native Metal engine, desktop GUI,
+CLI, and camera/video exports. It can be packaged as a self-contained app, DMG,
+and ZIP for macOS 15 or later. See [Mac packaging](docs/macos-package.md) for
+build/install instructions and signing limitations, and the
+[macOS migration guide](docs/macos-migration.md) for remaining features. This is
+not yet a feature-complete Mac release.
 
 |                    | NVIDIA GPU (CUDA)                   | AMD GPU (HIP or SCALE)              |
 | ------------------ | ----------------------------------- | ----------------------------------- |

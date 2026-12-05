@@ -27,8 +27,10 @@ checkpoints below remain historical evidence, not current completion claims.
 An ad-hoc Apple Silicon app bundle, DMG, and ZIP can now be built with
 `tools/package_macos.py`; [Mac packaging](macos-package.md) records dependencies,
 resource guards, verification, and release limitations. Recoloring, sticky/static
-flags, detachment, and uniform velocity now use compact GPU edits. Structural
-editing and the other functional gaps remain open.
+flags, detachment, and uniform velocity now use compact GPU edits. Selection
+deletion also uses bounded GPU compaction, with energy receiver identity
+preserved through both manual and normal cell removal. Object creation,
+dragging, other structural edits, and the remaining functional gaps stay open.
 
 ## Current implementation
 

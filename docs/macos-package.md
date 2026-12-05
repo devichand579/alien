@@ -81,7 +81,8 @@ The packaged CLI uses the same launcher and guard:
 The `--package-smoke-test` option creates a small hidden GPU-rendered scene,
 advances two Metal steps, loads a bundled image, checks lighting, saves and
 reloads a checkpoint, encodes three video frames, and shuts down. It writes
-only to `package-smoke/` inside the selected data directory. This is a
+its check outputs to `package-smoke/` inside the selected data directory,
+in addition to normal runtime assets and logs. This is a
 packaging check, not a performance benchmark.
 
 The preview passed that check from a read-only mounted DMG and again after
@@ -113,7 +114,33 @@ stepping. Neither rebuilt the full CPU scene. Sampled peaks were 1,805.1 and
 sequences took 227.3 and 537.0 ms; those are short interaction checks with
 validation enabled, not sustained GUI FPS or isolated GPU-kernel timings.
 
-Structural editing, dragging forces, cell/particle editing, genome injection,
+Selection deletion now compacts the live GPU object state and connections in
+bounded scratch, including static objects and direct versus cluster selection.
+Energy particles compact in shared storage without a full CPU world rebuild.
+Both normal cell removal and manual deletion remap each energy particle's last
+receiver, so a surviving receiver cannot absorb the same beam again merely
+because its dense index changed. Focused checks cover empty/reloaded worlds,
+invalid indices, connection repair, and receiver identity. The following full
+57-group regression passed in 675.12 seconds after these changes, including
+fresh GPU reference capture/comparison, with API/shader validation, normal
+pressure, no added swap, and a sampled 6,359.2 MiB peak.
+
+Sequential large-scene checks each advanced six real GPU steps, performed all
+six controls, deleted 1,120 selected objects, and continued stepping. Starting
+worlds of 806,537 and 2,419,611 objects peaked at 2,439.0 and 6,474.6 MiB. The
+individual deletion calls took 40.0 and 104.2 ms. Both retained the 16 MiB
+compaction scratch bound, avoided full CPU scene materialization, kept normal
+pressure, and added no swap. These are short validated interactions, not
+sustained FPS or a new long-duration result. Reports use the `delete-*` prefix
+under the same local evidence directory.
+
+The precompiled Metal library carries a marker derived from its complete shader
+source. If a stale library is left beside a newer executable, the engine logs
+the mismatch and compiles its current embedded kernels. Both stale-library
+fallback and matching-library startup passed GPU stepping and checkpoint saves.
+
+Object creation and other structural edits, dragging forces, cell/particle
+editing, genome injection,
 reconnection/gluing/cutting, and cataclysms still require implementation. GPU
 geometry generation, broader GUI stress, hour-scale runs, more hardware, and
 long-term CUDA/Metal biological comparisons remain open. Packaging does not

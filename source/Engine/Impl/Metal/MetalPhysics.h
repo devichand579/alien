@@ -287,6 +287,7 @@ namespace AlienMetal
         void setScene(SceneBuffers buffers);
         void step(UInt numSteps = 1);
         void editSelectedEntities(std::span<UInt const> objects, std::span<UInt const> energies, SelectionEditData edit);
+        void removeEntities(std::span<UInt const> objects, std::span<UInt const> energies);
         void setEnergyParticles(std::span<EnergyParticle const> particles, std::span<std::uint64_t const> ids = {}, std::optional<std::uint64_t> nextId = {});
         std::vector<EnergyParticle> getEnergyParticles() const;
         std::vector<std::uint64_t> getEnergyIds() const;

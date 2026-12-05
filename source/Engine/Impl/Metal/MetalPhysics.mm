@@ -855,6 +855,7 @@ namespace AlienMetal
         id<MTLComputePipelineState> proposeRemovalPipeline;
         id<MTLComputePipelineState> commitRemovalPipeline;
         id<MTLComputePipelineState> survivorFlagsPipeline;
+        id<MTLComputePipelineState> remapAbsorptionHistoryPipeline;
         id<MTLComputePipelineState> scatterObjectPlanePipeline;
         id<MTLComputePipelineState> restoreCompactedObjectPlanePipeline;
         id<MTLComputePipelineState> compactConnectionsPipeline;
@@ -1201,6 +1202,12 @@ namespace AlienMetal
             {
                 auto url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:libraryPath.c_str()]];
                 library = [device newLibraryWithURL:url error:&error];
+                if (library != nil && [library newFunctionWithName:[NSString stringWithUTF8String:METAL_LIBRARY_MARKER]] == nil)
+                {
+                    std::clog << "Precompiled Metal library does not match the current source; compiling current kernels\n";
+                    auto source = [NSString stringWithUTF8String:METAL_KERNEL_SOURCE];
+                    library = [device newLibraryWithSource:source options:options error:&error];
+                }
             }
             else
             {
@@ -1311,6 +1318,7 @@ namespace AlienMetal
             proposeRemovalPipeline = makePipeline(library, @"proposeCellRemoval");
             commitRemovalPipeline = makePipeline(library, @"commitCellRemoval");
             survivorFlagsPipeline = makePipeline(library, @"makeObjectSurvivorFlags");
+            remapAbsorptionHistoryPipeline = makePipeline(library, @"remapCompactedAbsorptionHistory");
             scatterObjectPlanePipeline = makePipeline(library, @"scatterObjectPlane");
             restoreCompactedObjectPlanePipeline = makePipeline(library, @"restoreCompactedObjectPlane");
             compactConnectionsPipeline = makePipeline(library, @"compactObjectConnections");
@@ -4209,6 +4217,9 @@ namespace AlienMetal
             encodeArguments(commands, survivorFlagsPipeline, originalCount, {objectRemovalFlags, objectSurvivorFlags}, arguments);
             encodePrefixScan(commands, objectSurvivorFlags);
             auto objectOffsets = scanLevels.front().offsets;
+            ObjectCompactionParameters energyArguments{energyCount, originalCount, 0, 0};
+            encodeArguments(commands, remapAbsorptionHistoryPipeline, energyCount,
+                {energyMetadata, objectSurvivorFlags, objectOffsets}, energyArguments);
             auto releasedBytes = std::size_t(pendingObjectRemovals) * sizeof(UInt);
             if (releasedNeuralNetworkIndices.length < releasedBytes)
             {
@@ -6138,6 +6149,71 @@ namespace AlienMetal
             state.encodeArguments(commands, state.selectionEditPipeline, std::max(edit.objectCount, edit.energyCount),
                 {state.particles, state.properties, state.densities, state.energyParticles, objectIndices, energyIndices}, edit);
             state.complete(commands);
+        }
+    }
+
+    void MetalPhysics::removeEntities(std::span<UInt const> objects, std::span<UInt const> energies)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto validate = [](std::span<UInt const> indices, UInt count)
+            {
+                if (indices.size() > count)
+                {
+                    throw std::invalid_argument("Metal removal exceeds the live entity count");
+                }
+                for (std::size_t i = 0; i < indices.size(); ++i)
+                {
+                    if (indices[i] >= count || (i != 0 && indices[i - 1] >= indices[i]))
+                    {
+                        throw std::invalid_argument("Metal removal indices must be valid, unique, and ordered");
+                    }
+                }
+            };
+            validate(objects, state.parameters.particleCount);
+            validate(energies, state.energyCount);
+            if (objects.empty() && energies.empty())
+            {
+                return;
+            }
+            auto originalCount = state.parameters.particleCount;
+            auto energyCount = state.energyCount - UInt(energies.size());
+            auto energyScan = energies.empty() ? decltype(state.energyScanLevels){} : state.makeScanLevels(energyCount);
+            if (!objects.empty())
+            {
+                std::memset(state.objectRemovalFlags.contents, 0, std::size_t(originalCount) * sizeof(UInt));
+                auto flags = static_cast<UInt*>(state.objectRemovalFlags.contents);
+                for (auto index : objects)
+                {
+                    flags[index] = 1;
+                }
+                state.removalOriginalCount = originalCount;
+                state.pendingObjectRemovals = UInt(objects.size());
+                state.compactRemovedObjects();
+            }
+            auto particles = static_cast<EnergyParticle*>(state.energyParticles.contents);
+            auto metadata = static_cast<EnergyMetadata*>(state.energyMetadata.contents);
+            auto random = static_cast<RandomState*>(state.energyRandomStates.contents);
+            std::size_t removed = 0;
+            UInt destination = 0;
+            for (UInt source = 0; source < state.energyCount; ++source)
+            {
+                if (removed < energies.size() && energies[removed] == source)
+                {
+                    ++removed;
+                    continue;
+                }
+                particles[destination] = particles[source];
+                metadata[destination] = metadata[source];
+                random[destination] = random[source];
+                ++destination;
+            }
+            if (!energies.empty())
+            {
+                state.energyScanLevels = std::move(energyScan);
+                state.energyCount = energyCount;
+            }
         }
     }
 

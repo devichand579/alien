@@ -283,6 +283,25 @@ kernel void makeObjectSurvivorFlags(
     }
 }
 
+kernel void remapCompactedAbsorptionHistory(
+    device EnergyMetadata* metadata [[buffer(0)]],
+    device const uint* live [[buffer(1)]],
+    device const uint* offsets [[buffer(2)]],
+    constant ObjectCompactionParameters& arguments [[buffer(3)]],
+    uint index [[thread_position_in_grid]])
+{
+    if (index >= arguments.count)
+    {
+        return;
+    }
+    auto receiver = metadata[index].lastAbsorbedObject;
+    if (receiver != INVALID_INDEX)
+    {
+        metadata[index].lastAbsorbedObject = receiver >= arguments.originalCount || live[receiver] == 0
+            ? uint(INVALID_INDEX) : offsets[receiver];
+    }
+}
+
 kernel void collectRemovedNeuralNetworks(
     device const uint* networkIndices [[buffer(0)]],
     device const uint* live [[buffer(1)]],

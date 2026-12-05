@@ -565,6 +565,163 @@ TEST(MetalSimulationWorkerTests, directGpuEditsPreserveFlagsAndRejectInvalidIndi
     EXPECT_EQ(0, std::memcmp(before.data(), particles.data(), before.size() * sizeof(Particle)));
 }
 
+TEST(MetalSimulationWorkerTests, manualDeletionSupportsStaticObjectsAndClusterSelectionWithoutAdvancingTime)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    auto input = scene();
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        input._objects.at(i)._type = SolidDesc().energy(20);
+        input._objects.at(i)._pos = {10 + 2 * float(i), 12};
+    }
+    input._objects.at(1)._isStatic = true;
+    input.addConnection(1, 2).addConnection(2, 3);
+    input._energies.push_back(EnergyDesc().id(50).pos({12.05f, 12.05f}).energy(7));
+    facade.setSimulationData(input);
+    facade.switchSelection({12, 12}, 0.25f);
+    ASSERT_EQ(1, facade.getSelectionShallowData().numObjects);
+    ASSERT_EQ(3, facade.getSelectionShallowData().numClusterCells);
+    facade.removeSelectedObjects(false);
+    auto result = facade.getSimulationData();
+    ASSERT_EQ(3, result._objects.size());
+    EXPECT_EQ(1, result._objects.at(0)._id);
+    EXPECT_EQ(3, result._objects.at(1)._id);
+    EXPECT_EQ(4, result._objects.at(2)._id);
+    EXPECT_TRUE(result._objects.at(0)._connections.empty());
+    EXPECT_TRUE(result._objects.at(1)._connections.empty());
+    EXPECT_TRUE(result._energies.empty());
+    EXPECT_EQ(0, facade.getCurrentTimestep());
+    EXPECT_EQ(0, facade.getSelectionShallowData().numObjects);
+    EXPECT_NO_THROW(facade.calcTimesteps(1));
+
+    facade.setSimulationData(input);
+    facade.switchSelection({12, 12}, 0.25f);
+    facade.removeSelectedObjects(true);
+    result = facade.getSimulationData();
+    ASSERT_EQ(1, result._objects.size());
+    EXPECT_EQ(4, result._objects.at(0)._id);
+    EXPECT_TRUE(result._energies.empty());
+    EXPECT_NO_THROW(facade.calcTimesteps(1));
+}
+
+TEST(MetalSimulationWorkerTests, manualDeletionCanEmptyAndReloadTheWorld)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {128, 128}, parameters());
+    auto input = scene();
+    input._energies.push_back(EnergyDesc().id(50).pos({90, 90}).energy(7));
+    facade.setSimulationData(input);
+    facade.calcTimesteps(1);
+    facade.setSelection({0, 0}, {128, 128});
+    facade.removeSelectedObjects(false);
+    auto result = facade.getSimulationData();
+    EXPECT_TRUE(result._objects.empty());
+    EXPECT_TRUE(result._energies.empty());
+    EXPECT_TRUE(result._creatures.empty());
+    EXPECT_TRUE(result._genomes.empty());
+    EXPECT_EQ(1, facade.getCurrentTimestep());
+    facade.calcTimesteps(2);
+    facade.removeSelectedObjects(true);
+    EXPECT_EQ(3, facade.getCurrentTimestep());
+    facade.setSimulationData(input);
+    facade.calcTimesteps(1);
+    EXPECT_EQ(4, facade.getSimulationData()._objects.size());
+}
+
+TEST(MetalSimulationWorkerTests, manualDeletionValidatesBothPlanesBeforeChangingGpuState)
+{
+    using namespace AlienMetal;
+    MetalPhysics physics(PhysicsSettings{});
+    auto input = scene();
+    for (int i = 0; i < 3; ++i)
+    {
+        input._energies.push_back(EnergyDesc().pos({float(90 + i), 90}).energy(float(10 + i)));
+    }
+    upload(physics, input);
+    auto before = physics.getParticles();
+    auto ids = physics.getEnergyIds();
+    EXPECT_THROW(physics.removeEntities(std::array<UInt, 2>{0, 0}, {}), std::invalid_argument);
+    EXPECT_THROW(physics.removeEntities(std::array<UInt, 1>{0}, std::array<UInt, 1>{3}), std::invalid_argument);
+    auto unchanged = physics.getParticles();
+    EXPECT_EQ(0, std::memcmp(before.data(), unchanged.data(), before.size() * sizeof(Particle)));
+    EXPECT_EQ(ids, physics.getEnergyIds());
+    physics.removeEntities(std::array<UInt, 1>{1}, std::array<UInt, 1>{1});
+    auto survivingIds = physics.getObjectIds();
+    EXPECT_EQ((std::vector<uint64_t>{1, 3, 4}), survivingIds);
+    EXPECT_EQ((std::vector<uint64_t>{ids.at(0), ids.at(2)}), physics.getEnergyIds());
+    auto energies = physics.getEnergyParticles();
+    ASSERT_EQ(2, energies.size());
+    EXPECT_FLOAT_EQ(10, energies.at(0).energy);
+    EXPECT_FLOAT_EQ(12, energies.at(1).energy);
+    EXPECT_NO_THROW(physics.step());
+}
+
+TEST(MetalSimulationWorkerTests, manualDeletionPreservesReceiverIdentityAcrossObjectCompaction)
+{
+    using namespace AlienMetal;
+    for (bool receiverFirst : {false, true})
+    {
+        PhysicsSettings config;
+        config.timestepSize = 1;
+        config.enableAngularForces = false;
+        config.enableEnergyAbsorption = true;
+        config.radiationAbsorption.fill(0.25f);
+        config.maxVelocity = 100;
+        MetalPhysics physics(config);
+        auto first = receiverFirst ? 10.4f : 20.4f;
+        auto second = receiverFirst ? 20.4f : 10.4f;
+        physics.setParticles(std::array{Particle{{first, 10.4f}, {0, 0}, 0, 0, 0, 0}, Particle{{second, 10.4f}, {0, 0}, 0, 0, 0, 0}}, {},
+            std::array{ParticleProperties{FREE_CELL_PARTICLE, 0, 0, 0}, ParticleProperties{FREE_CELL_PARTICLE, 0, 0, 0}},
+            std::array{ObjectEnergy{100, 0}, ObjectEnergy{100, 0}});
+        physics.setEnergyParticles(std::array{EnergyParticle{{10.4f, 10.4f}, {0, 0}, 8, 0}}, std::array<uint64_t, 1>{77});
+        physics.step();
+        ASSERT_EQ(1, physics.getEnergyParticles().size());
+        EXPECT_FLOAT_EQ(6, physics.getEnergyParticles().at(0).energy);
+        physics.removeEntities(std::array<UInt, 1>{0}, {});
+        if (receiverFirst)
+        {
+            physics.editSelectedEntities(std::array<UInt, 1>{0}, {}, {.operation = SELECTION_EDIT_VELOCITY, .velocity = {-10, 0}});
+            physics.step();
+            physics.editSelectedEntities(std::array<UInt, 1>{0}, {}, {.operation = SELECTION_EDIT_VELOCITY});
+        }
+        physics.step();
+        auto body = physics.getParticles().at(0);
+        auto beam = physics.getEnergyParticles().at(0);
+        SCOPED_TRACE(::testing::Message() << "receiverFirst=" << receiverFirst << " object=" << body.position.x << "," << body.position.y
+            << " energy=" << beam.position.x << "," << beam.position.y);
+        EXPECT_FLOAT_EQ(receiverFirst ? 4.5f : 6.0f, physics.getEnergyParticles().at(0).energy);
+    }
+}
+
+TEST(MetalSimulationWorkerTests, normalDeletionPreservesReceiverIdentityAcrossObjectCompaction)
+{
+    using namespace AlienMetal;
+    PhysicsSettings config;
+    config.enableAngularForces = false;
+    config.enableEnergyAbsorption = true;
+    config.radiationAbsorption.fill(0.25f);
+    config.enableCellDecay = true;
+    config.enableInstantCellRemoval = true;
+    config.cellDeathProbability.at(0) = 1;
+    MetalPhysics physics(config);
+    physics.setParticles(std::array{Particle{{20.4f, 10.4f}, {0, 0}, 0, 0, 0, 0}, Particle{{10.4f, 10.4f}, {0, 0}, 0, 0, 0, 0}}, {},
+        std::array{ParticleProperties{FREE_CELL_PARTICLE, 0, 0, 0}, ParticleProperties{FREE_CELL_PARTICLE, 0, 0, 0, 1}},
+        std::array{ObjectEnergy{1, 0}, ObjectEnergy{100, 0}});
+    physics.setEnergyParticles(std::array{EnergyParticle{{10.4f, 10.4f}, {0, 0}, 8, 0}}, std::array<uint64_t, 1>{77});
+    physics.step();
+    ASSERT_EQ(1, physics.getParticles().size());
+    auto ids = physics.getEnergyIds();
+    auto found = std::find(ids.begin(), ids.end(), 77);
+    ASSERT_NE(ids.end(), found);
+    EXPECT_FLOAT_EQ(6, physics.getEnergyParticles().at(found - ids.begin()).energy);
+    physics.step();
+    ids = physics.getEnergyIds();
+    found = std::find(ids.begin(), ids.end(), 77);
+    ASSERT_NE(ids.end(), found);
+    EXPECT_FLOAT_EQ(6, physics.getEnergyParticles().at(found - ids.begin()).energy);
+}
+
 TEST(MetalSimulationWorkerTests, synchronousReadersPreserveTheSceneAndReleaseTheLockAfterExceptions)
 {
     _SimulationFacadeImpl facade;

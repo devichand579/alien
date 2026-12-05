@@ -16,6 +16,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 
 #include <Base/GlobalSettings.h>
 #include <Base/ExitScopeGuard.h>
@@ -449,7 +450,7 @@ namespace AlienMetal
             _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
         }
 
-        void editSelection(SelectionEditOperation operation, UInt value, bool includeClusters, RealVector2D velocity = {})
+        std::pair<std::vector<UInt>, std::vector<UInt>> selectedIndices(bool includeClusters) const
         {
             auto view = _physics->getSceneView();
             std::vector<UInt> objects;
@@ -470,6 +471,12 @@ namespace AlienMetal
                     energies.push_back(UInt(i));
                 }
             }
+            return {std::move(objects), std::move(energies)};
+        }
+
+        void editSelection(SelectionEditOperation operation, UInt value, bool includeClusters, RealVector2D velocity = {})
+        {
+            auto [objects, energies] = selectedIndices(includeClusters);
             _physics->editSelectedEntities(objects, energies,
                 {.operation = operation, .value = value, .velocity = {velocity.x, velocity.y}});
             _sceneDirty = true;
@@ -933,7 +940,37 @@ namespace AlienMetal
 
     void MetalSimulationWorker::removeSelectedObjects(bool includeClusters)
     {
-        unsupported("removeSelectedObjects");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        auto [objects, energies] = selectedIndices(includeClusters);
+        if (objects.empty() && energies.empty())
+        {
+            return;
+        }
+        if (!_sceneObjectsDiscarded && !_description._objects.empty())
+        {
+            _objectMetadata = MetalSceneConverter::captureObjectMetadata(_description);
+            std::vector<ObjectDesc>().swap(_description._objects);
+            _sceneObjectsDiscarded = true;
+            _sceneDirty = true;
+        }
+        try
+        {
+            _physics->removeEntities(objects, energies);
+            _sceneDirty = true;
+            _geometryDirty = true;
+            refreshSelection();
+            _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
+            publishReadState();
+        }
+        catch (...)
+        {
+            _exception = std::current_exception();
+            _running = false;
+            resetTpsMeasurement();
+            publishReadState();
+            throw;
+        }
     }
 
     void MetalSimulationWorker::relaxSelectedObjects(bool includeClusters)
