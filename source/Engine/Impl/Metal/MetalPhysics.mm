@@ -1000,6 +1000,16 @@ namespace AlienMetal
         id<MTLComputePipelineState> clearIncomingPipeline;
         id<MTLComputePipelineState> countIncomingPipeline;
         id<MTLComputePipelineState> inspectionPipeline;
+        id<MTLComputePipelineState> statisticsInitializePipeline;
+        id<MTLComputePipelineState> statisticsObjectsPipeline;
+        id<MTLComputePipelineState> statisticsEnergiesPipeline;
+        id<MTLComputePipelineState> statisticsGenomesPipeline;
+        id<MTLBuffer> statisticsCreatures;
+        id<MTLBuffer> statisticsCreatureGenomes;
+        id<MTLBuffer> statisticsActiveGenomes;
+        id<MTLBuffer> statisticsColors;
+        id<MTLBuffer> statisticsBlocks;
+        id<MTLBuffer> statisticsStatus;
         id<MTLComputePipelineState> scanPipeline;
         id<MTLComputePipelineState> scanAddPipeline;
         id<MTLComputePipelineState> incomingRangePipeline;
@@ -1193,6 +1203,10 @@ namespace AlienMetal
             clearIncomingPipeline = makePipeline(library, @"clearIncomingCounts");
             countIncomingPipeline = makePipeline(library, @"countIncomingConnections");
             inspectionPipeline = makePipeline(library, @"findInspectionObjects");
+            statisticsInitializePipeline = makePipeline(library, @"initializeStatistics");
+            statisticsObjectsPipeline = makePipeline(library, @"collectObjectStatistics");
+            statisticsEnergiesPipeline = makePipeline(library, @"collectEnergyStatistics");
+            statisticsGenomesPipeline = makePipeline(library, @"collectGenomeStatistics");
             scanPipeline = makePipeline(library, @"scanConnectionCounts");
             scanAddPipeline = makePipeline(library, @"addConnectionBlockOffsets");
             incomingRangePipeline = makePipeline(library, @"buildIncomingRanges");
@@ -5856,6 +5870,112 @@ namespace AlienMetal
                 std::ranges::sort(result);
                 return result;
             }
+        }
+    }
+
+    StatisticsReadback MetalPhysics::getStatisticsReadback() const
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto view = getSceneView();
+            StatisticsReadback result;
+            std::unordered_map<UInt64, UInt> genomes;
+            genomes.reserve(view.genomeStates.size());
+            for (std::size_t i = 0; i < view.genomeStates.size(); ++i)
+            {
+                genomes.emplace(view.genomeStates[i].id, UInt(i));
+            }
+            result.creatureGenomeIndices.reserve(view.creatureStates.size());
+            for (auto const& creature : view.creatureStates)
+            {
+                auto found = genomes.find(creature.genomeId);
+                result.creatureGenomeIndices.push_back(found == genomes.end() ? UInt(INVALID_INDEX) : found->second);
+            }
+            auto blockCount = [](id<MTLComputePipelineState> pipeline, UInt count) -> UInt
+            {
+                if (count == 0)
+                {
+                    return 0;
+                }
+                auto width = std::min(NSUInteger(count), std::min(pipeline.maxTotalThreadsPerThreadgroup, pipeline.threadExecutionWidth * 4));
+                return UInt((std::uint64_t(count) + width - 1) / width);
+            };
+            auto objectBlocks = blockCount(state.statisticsObjectsPipeline, state.parameters.particleCount);
+            auto energyBlocks = blockCount(state.statisticsEnergiesPipeline, state.energyCount);
+            auto ensure = [&](id<MTLBuffer> __strong& buffer, std::size_t bytes)
+            {
+                bytes = std::max(bytes, std::size_t(4));
+                if (buffer == nil || buffer.length < bytes)
+                {
+                    buffer = state.makeBuffer(bytes);
+                }
+            };
+            ensure(state.statisticsCreatures, view.creatureStates.size() * sizeof(StatisticsCreatureData));
+            ensure(state.statisticsCreatureGenomes, result.creatureGenomeIndices.size() * sizeof(UInt));
+            ensure(state.statisticsActiveGenomes, view.genomeStates.size() * sizeof(UInt));
+            ensure(state.statisticsColors, view.genomeStates.size() * sizeof(UInt));
+            ensure(state.statisticsBlocks, (std::size_t(objectBlocks) + energyBlocks) * sizeof(StatisticsBlockData));
+            ensure(state.statisticsStatus, sizeof(UInt));
+            if (!result.creatureGenomeIndices.empty())
+            {
+                std::memcpy(sharedBufferContents(state.statisticsCreatureGenomes), result.creatureGenomeIndices.data(),
+                    result.creatureGenomeIndices.size() * sizeof(UInt));
+            }
+            std::memset(sharedBufferContents(state.statisticsStatus), 0, sizeof(UInt));
+            auto commands = state.makeCommandBuffer();
+            std::array<UInt, 2> initialize{state.creatureCount, state.genomeCount};
+            state.encodeArguments(commands, state.statisticsInitializePipeline, std::max(state.creatureCount, state.genomeCount),
+                {state.statisticsCreatures, state.statisticsActiveGenomes, state.statisticsColors}, initialize);
+            std::array<UInt, 3> objects{state.parameters.particleCount, state.creatureCount, state.genomeCount};
+            state.encodeArguments(commands, state.statisticsObjectsPipeline, state.parameters.particleCount,
+                {state.properties, state.objectEnergies, state.cellStates, state.signalCells, state.statisticsCreatures,
+                    state.statisticsCreatureGenomes, state.statisticsActiveGenomes, state.statisticsBlocks, state.statisticsStatus}, objects);
+            std::array<UInt, 2> energies{state.energyCount, objectBlocks};
+            state.encodeArguments(commands, state.statisticsEnergiesPipeline, state.energyCount,
+                {state.energyParticles, state.statisticsBlocks, state.statisticsStatus}, energies);
+            std::array<UInt, 2> genomeArguments{state.genomeCount, state.genomeNodeCount};
+            state.encodeArguments(commands, state.statisticsGenomesPipeline, state.genomeCount,
+                {state.genomeStates, state.genomeNodes, state.statisticsActiveGenomes, state.statisticsColors, state.statisticsStatus}, genomeArguments);
+            state.complete(commands);
+            auto status = *static_cast<UInt const*>(sharedBufferContents(state.statisticsStatus));
+            if ((status & (STATISTICS_INVALID_TYPE | STATISTICS_INVALID_CREATURE | STATISTICS_INVALID_GENOME | STATISTICS_INVALID_COLOR)) != 0)
+            {
+                throw std::invalid_argument("Metal GPU statistics encountered invalid live metadata: " + std::to_string(status));
+            }
+            result.requiresCpuEnergy = (status & STATISTICS_CPU_ENERGY) != 0;
+            result.hasZeroCellId = (status & STATISTICS_ZERO_CELL_ID) != 0;
+            for (auto const& block : sharedBufferView<StatisticsBlockData>(state.statisticsBlocks, std::size_t(objectBlocks) + energyBlocks))
+            {
+                for (std::size_t i = 0; i < result.typeCounts.size(); ++i)
+                {
+                    result.typeCounts.at(i) += block.typeCounts[i];
+                }
+                UInt64 carry = 0;
+                for (std::size_t i = 0; i < result.energy.size(); ++i)
+                {
+                    auto sum = UInt64(result.energy.at(i)) + block.energy[i] + carry;
+                    result.energy.at(i) = UInt(sum);
+                    carry = sum >> 32;
+                }
+                if (carry != 0)
+                {
+                    throw std::overflow_error("Metal GPU statistics energy accumulator overflowed");
+                }
+            }
+            auto creatures = sharedBufferView<StatisticsCreatureData>(state.statisticsCreatures, state.creatureCount);
+            result.creatures.assign(creatures.begin(), creatures.end());
+            auto colors = sharedBufferView<UInt>(state.statisticsColors, state.genomeCount);
+            result.genomeColors.assign(colors.begin(), colors.end());
+            if (state.profileSteps)
+            {
+                auto bytes = std::size_t(objectBlocks + energyBlocks) * sizeof(StatisticsBlockData)
+                    + creatures.size_bytes() + colors.size_bytes() + sizeof(UInt);
+                std::clog << "metal_statistics_profile objects=" << state.parameters.particleCount
+                          << " creatures=" << state.creatureCount << " genomes=" << state.genomeCount
+                          << " readback_bytes=" << bytes << " cpu_energy_fallback=" << result.requiresCpuEnergy << '\n';
+            }
+            return result;
         }
     }
 

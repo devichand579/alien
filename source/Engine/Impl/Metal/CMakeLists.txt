@@ -133,11 +133,18 @@ file(READ "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SensorGridProbe.metal" METAL_SENSOR
 configure_file(Tests/MetalSensorGridSource.h.in generated/MetalSensorGridSource.h @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS MetalTypes.h MetalMath.h PhysicsKernels.metal GraphKernels.metal LayerKernels.metal
     MetalRandom.h MetalBudgetMath.h FusionKernels.metal RigidityKernels.metal EnergyKernels.metal RadiationKernels.metal SourceKernels.metal BudgetKernels.metal InflowKernels.metal TransformationKernels.metal BiologyKernels.metal NeuralKernels.metal SignalCellKernels.metal CommunicationKernels.metal "${PROJECT_SOURCE_DIR}/source/Engine/Interface/PerlinNoiseSource.h")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/MetalStatisticsData.h" METAL_STATISTICS_DATA_SOURCE)
+string(REPLACE "#pragma once" "" METAL_STATISTICS_DATA_SOURCE "${METAL_STATISTICS_DATA_SOURCE}")
+string(REPLACE "#include \"MetalTypes.h\"" "" METAL_STATISTICS_DATA_SOURCE "${METAL_STATISTICS_DATA_SOURCE}")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/StatisticsKernels.metal" METAL_STATISTICS_SOURCE)
+string(REPLACE "#include \"MetalMath.h\"" "" METAL_STATISTICS_SOURCE "${METAL_STATISTICS_SOURCE}")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS MetalStatisticsData.h StatisticsKernels.metal)
 configure_file(MetalKernelSource.h.in generated/MetalKernelSource.h @ONLY)
 configure_file(Tests/MetalBudgetMathSource.h.in generated/MetalBudgetMathSource.h @ONLY)
 
 add_library(EngineMetal MetalPhysics.h MetalPhysics.mm MetalTypes.h MetalMath.h MetalRandom.h MetalBudgetMath.h PhysicsKernels.metal GraphKernels.metal LayerKernels.metal FusionKernels.metal RigidityKernels.metal EnergyKernels.metal RadiationKernels.metal SourceKernels.metal BudgetKernels.metal InflowKernels.metal TransformationKernels.metal BiologyKernels.metal NeuralKernels.metal SignalCellKernels.metal CommunicationKernels.metal)
-target_sources(EngineMetal PRIVATE MetalSceneView.h)
+target_sources(EngineMetal PRIVATE MetalSceneView.h MetalStatisticsData.h StatisticsKernels.metal)
+set_source_files_properties(StatisticsKernels.metal PROPERTIES HEADER_FILE_ONLY ON)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS MuscleGeometry.metal MuscleKernels.metal ObjectRemovalKernels.metal)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS DetonatorKernels.metal)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ReconnectorKernels.metal)
@@ -331,6 +338,7 @@ if(TARGET Data)
         MetalSimulationWorker.cpp
         MetalStatisticsCollector.cpp
         MetalStatisticsCollector.h
+        MetalStatisticsEnergy.h
         MetalGeometrySource.cpp
         MetalGeometrySource.h
         MetalSelectionSource.h

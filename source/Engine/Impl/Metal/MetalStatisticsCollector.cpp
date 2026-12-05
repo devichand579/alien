@@ -1,11 +1,13 @@
 #include "MetalStatisticsCollector.h"
 
+#include <algorithm>
 #include <bit>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "MetalGenomeStateConverter.h"
+#include "MetalStatisticsEnergy.h"
 
 namespace AlienMetal
 {
@@ -158,6 +160,112 @@ namespace AlienMetal
         for (auto const& [id, lineage] : lineages)
         {
             result.lineageEntries.push_back(lineage);
+        }
+        return result;
+    }
+
+    StatisticsEntry MetalStatisticsCollector::collect(MetalPhysics const& physics, std::span<LineageEventTotals const> events)
+    {
+        auto scene = physics.getSceneView();
+        auto reduced = physics.getStatisticsReadback();
+        if (reduced.requiresCpuEnergy)
+        {
+            return collect(scene, events);
+        }
+        StatisticsEntry result;
+        auto& objects = result.objectStatistics;
+        objects.numSolidObjects = reduced.typeCounts.at(SOLID_PARTICLE);
+        objects.numFluidObjects = reduced.typeCounts.at(FLUID_PARTICLE);
+        objects.numFreeCellObjects = reduced.typeCounts.at(FREE_CELL_PARTICLE);
+        objects.numCellObjects = reduced.typeCounts.at(CELL_PARTICLE);
+        objects.numEnergyParticles = UInt(scene.energies.size());
+        objects.totalInternalEnergy = statisticsEnergyToDouble(reduced.energy);
+        struct LineageState
+        {
+            LineageStatisticsEntry statistics;
+            StatisticsEnergy energy{};
+            int maxGeneration = 0;
+        };
+        std::map<UInt, LineageState> lineages;
+        std::vector<UInt> living;
+        living.reserve(reduced.creatures.size());
+        for (std::size_t i = 0; i < reduced.creatures.size(); ++i)
+        {
+            if (reduced.creatures.at(i).firstObjectIndex != INVALID_INDEX)
+            {
+                living.push_back(UInt(i));
+            }
+        }
+        std::ranges::sort(living, [&](UInt first, UInt second)
+        {
+            return reduced.creatures.at(first).firstObjectIndex < reduced.creatures.at(second).firstObjectIndex;
+        });
+        std::unordered_set<UInt> countedGenomes;
+        for (auto index : living)
+        {
+            auto const& creature = scene.creatureStates[index];
+            auto const& compact = reduced.creatures.at(index);
+            auto& state = lineages[creature.lineageId];
+            auto& lineage = state.statistics;
+            lineage.lineageId = creature.lineageId;
+            ++lineage.numCreatures;
+            lineage.sumCreatureCells += std::bit_cast<int>(creature.numCells);
+            auto generation = std::bit_cast<int>(creature.generation);
+            lineage.sumCreatureGenerations += generation;
+            addStatisticsEnergy(state.energy, compact.energy);
+            auto genomeIndex = reduced.creatureGenomeIndices.at(index);
+            if (countedGenomes.insert(genomeIndex).second)
+            {
+                auto const& genome = scene.genomeStates[genomeIndex];
+                ++lineage.numGenomes;
+                lineage.sumMutationRates += meanMutationRate(genome.rates);
+                lineage.sumGenomeNodes += genome.nodeCount;
+                lineage.colorBitset |= reduced.genomeColors.at(genomeIndex);
+            }
+            if (lineage.representativeCellId == 0 || generation > state.maxGeneration)
+            {
+                state.maxGeneration = generation;
+                lineage.representativeCellId = scene.objectEnergies[compact.firstObjectIndex].id;
+            }
+        }
+        if (reduced.hasZeroCellId)
+        {
+            for (auto& [id, state] : lineages)
+            {
+                state.statistics.representativeCellId = 0;
+                state.maxGeneration = 0;
+            }
+            for (std::size_t i = 0; i < scene.properties.size(); ++i)
+            {
+                if (scene.properties[i].type != CELL_PARTICLE)
+                {
+                    continue;
+                }
+                auto const& creature = scene.creatureStates[scene.cellStates[i].creatureIndex];
+                auto& state = lineages.at(creature.lineageId);
+                auto generation = std::bit_cast<int>(creature.generation);
+                if (state.statistics.representativeCellId == 0 || generation > state.maxGeneration)
+                {
+                    state.maxGeneration = generation;
+                    state.statistics.representativeCellId = scene.objectEnergies[i].id;
+                }
+            }
+        }
+        for (auto const& event : events)
+        {
+            if (auto found = lineages.find(event.lineageId); found != lineages.end())
+            {
+                auto& lineage = found->second.statistics;
+                lineage.numCreatedCreatures += event.numCreatedCreatures;
+                lineage.totalMutations += event.totalMutations;
+                lineage.totalAttackedEnergy += event.totalAttackedEnergy;
+                lineage.totalMuscleActivity += event.totalMuscleActivity;
+            }
+        }
+        for (auto& [id, state] : lineages)
+        {
+            state.statistics.sumCreatureEnergy = statisticsEnergyToDouble(state.energy);
+            result.lineageEntries.push_back(state.statistics);
         }
         return result;
     }

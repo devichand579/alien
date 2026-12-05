@@ -9,12 +9,81 @@ smooth large-world GUI rendering or hour-long stability.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Simulation readback | Statistics, rendering, and active selection read compact fields from shared Metal planes. Running worlds release their CPU object cache. Inspection finds requested objects and neighbors on the GPU. Selected-data export reconstructs only the requested selection and metadata. | GPU statistics reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
+| Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads use packed slots, a shared exact default, and recycled birth slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs draw from device-local, host-coherent mapped geometry. Duplicate staging allocations and staging-to-device copies are removed. Asynchronous frames retain immutable extraction vectors instead of copying them to another host allocation. | GPU geometry generation and removal of the remaining CPU working buffers and final host-to-Vulkan copy. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. | Longer large-world validation, profiling of rebuild-heavy views, and matched NVIDIA/Mac comparisons. |
 | History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
 | Recording and analysis | Video queues at most four frames. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, GUI recording stress, and bounded statistics-encoding scratch. |
+
+## GPU statistics reduction
+
+The running worker now collects object counts, energy sums, first live cells per
+creature, and active-genome color masks on Metal. It reads block and creature
+summaries instead of scanning the full object, cell, signal, and genome-node
+planes on the CPU. Summary buffers grow with current creature/genome table sizes
+and the number of object/energy workgroups. Workgroups containing cells from one
+creature combine their contributions before issuing device atomics.
+
+Energy accumulation uses ten 32-bit integer words in units of 2^-149, enough
+for the engine's binary32 energies and 32-bit entity counts. The CPU merges these
+compact exact sums and rounds once to nearest-even binary64. This avoids ordinary
+float reduction error. It does not reproduce every rounding step of the old
+sequential double sum; the mathematically rounded result can differ by a few ULPs.
+Negative/nonfinite computed energies and cell-energy components requiring CPU
+handling retain the existing CPU collector. Raw subnormal non-cell and energy
+particle values remain supported by the integer path. A zero cell ID invokes a
+representative-only CPU scan to preserve the existing sentinel semantics.
+
+Lineage metadata is completed on the CPU in first-live-object order, preserving
+shared-genome attribution, signed creature metadata, representative tie-breaking,
+mutation-rate calculation, sorted lineage output, and accumulated events.
+This still reads creature/genome metadata; it is not fully GPU-resident lineage
+aggregation. Extra compact summary buffers target speed and bandwidth; this
+change does not claim a measured RAM reduction.
+
+Six GPU energy fixtures cover rounding ties, sticky bits, block tails, large
+carries, the binary32 exponent range, and subnormals. Their expected binary64
+patterns are independently checked using exact rational arithmetic by
+`python3 tools/check_metal_statistics_energy_reference.py`. Worker coverage also
+includes homogeneous/mixed creature groups, dormant invalid genomes, invalid
+live metadata, CPU energy fallback, births/deaths, shared genomes, and zero IDs.
+
+A paired check advanced each source world by 16 real GPU steps with production
+operators and mutations enabled. Both statistics collectors consumed each same
+post-step GPU snapshot; call order alternated. API/shader validation was disabled
+equally for timing. Counts, lineage metadata, and accumulated events matched
+exactly. Energy differences from the old sequential sum were at most 1.06e-14
+relative. Global and all lineage energy totals on each final snapshot separately
+matched exact rational sums bit for bit.
+
+| Starting objects | Mean previous collection | Mean GPU collection | Compact summary bytes read |
+| ---: | ---: | ---: | ---: |
+| 806,537 | 9.55 ms | 3.70 ms | 1,371,128 |
+| 1,613,074 | 20.27 ms | 6.53 ms | 2,741,812 |
+| 2,419,611 | 30.54 ms | 9.32 ms | 4,113,004 |
+
+At the largest size this statistics phase was 3.28x faster. These are single
+paired measurements of statistics during GPU simulation, not whole-app speedups
+or live GUI FPS. Summary bytes exclude CPU creature/genome metadata reads and the
+CPU-to-GPU creature/genome index mapping. All three kept normal memory pressure
+and added no swap; no energy fallback occurred. Reports and independent probes
+are under `build-agent-tools/local-stability/gpu-statistics/`.
+
+The full Mac build and all 47 requested CTest groups passed, including the
+572-case CUDA physics reference comparison and native rendering. A separate
+prior-library whole-worker check at 806,537 objects included 16 GPU steps and
+selected-cluster exports. Wall time fell from 1.784 s to 1.689 s (about 5.4%),
+and median step/update time fell from 71.76 ms to 67.56 ms. This smaller
+end-to-end gain reflects the remaining physics and selection work. Sampled
+process peaks were similar; no whole-app memory saving is claimed here.
+
+A subsequent 120.12-second whole-worker run started at 2,419,611 objects with
+selection and exports active, plus API/shader validation. It completed 374 GPU
+steps and 374 cluster exports, kept the direct selection throughout, and made
+no full CPU scene refresh or CPU energy fallback. It peaked at 7,124.2 MiB
+(6.96 GiB), with normal pressure and no added swap. This is a two-minute
+headless stability check, not live GUI FPS or an hour-scale memory bound.
 
 ## Selective GPU inspection
 

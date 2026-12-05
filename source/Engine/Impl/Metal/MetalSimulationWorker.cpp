@@ -445,7 +445,7 @@ namespace AlienMetal
             }
             _geometryExtractor.updateScene(_description);
             refreshSelection();
-            _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
+            _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
         }
 
         UInt step(UInt maxSteps = 1, bool allowPause = false)
@@ -480,7 +480,7 @@ namespace AlienMetal
             } while (steps < limit && (!allowPause || !_pauseRequested.load()) && std::chrono::steady_clock::now() - start < HOST_REFRESH_BUDGET);
             auto physicsComplete = _profileSteps ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             refreshSelection();
-            _statistics = MetalStatisticsCollector::collect(_physics->getSceneView(), eventTotals());
+            _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
             if (_physics->getTimestep() % 10 == 0)
             {
                 _historyService.addDataPoint(_history, _statistics, _physics->getTimestep());

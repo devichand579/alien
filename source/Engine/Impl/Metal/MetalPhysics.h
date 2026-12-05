@@ -9,10 +9,22 @@
 #include <span>
 
 #include "MetalSceneView.h"
+#include "MetalStatisticsData.h"
 #include "MetalTypes.h"
 
 namespace AlienMetal
 {
+    struct StatisticsReadback
+    {
+        std::array<UInt, 4> typeCounts{};
+        std::array<UInt, STATISTICS_ENERGY_WORDS> energy{};
+        std::vector<StatisticsCreatureData> creatures;
+        std::vector<UInt> creatureGenomeIndices;
+        std::vector<UInt> genomeColors;
+        bool requiresCpuEnergy = false;
+        bool hasZeroCellId = false;
+    };
+
     struct LayerSettings
     {
         Float2 position;
@@ -281,6 +293,7 @@ namespace AlienMetal
         std::vector<Particle> getParticles() const;
         // Consume immediately under the same synchronization as stepping. Non-const calls invalidate the view.
         SceneView getSceneView() const;
+        StatisticsReadback getStatisticsReadback() const;
         std::vector<ParticleProperties> getParticleProperties() const;
         std::vector<std::uint64_t> getObjectIds() const;
         std::vector<CellStateData> getCellStates() const;

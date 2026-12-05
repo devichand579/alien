@@ -18,6 +18,7 @@
 #include <Engine/Impl/Metal/MetalRandom.h>
 #include <Engine/Impl/Metal/MetalSceneConverter.h>
 #include <Engine/Impl/Metal/MetalStatisticsCollector.h>
+#include <Engine/Impl/Metal/MetalStatisticsEnergy.h>
 
 namespace
 {
@@ -174,6 +175,7 @@ TEST(MetalSimulationWorkerTests, reconstructedObjectCacheMatchesCompleteGpuReadb
         auto reconstructed = MetalSceneConverter::updateOwnedScene(
             metadata, view, ids, true, &objectMetadata);
         EXPECT_EQ(expected, reconstructed) << "GPU frame " << frame;
+        expectStatisticsEqual(MetalStatisticsCollector::collect(expected, {}), MetalStatisticsCollector::collect(physics, {}));
         for (auto const& object : expected._objects)
         {
             std::vector<uint64_t> requested{object._id};
@@ -890,6 +892,7 @@ TEST(MetalSimulationWorkerTests, sharedStatisticsPreserveSignedCreatureMetadata)
     MetalPhysics physics(PhysicsSettings{});
     upload(physics, content);
     expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(physics.getSceneView(), {}));
+    expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(physics, {}));
 }
 
 TEST(MetalSimulationWorkerTests, cachedStatisticsPreserveRepeatedCreaturesSharedGenomesAndZeroIds)
@@ -1459,4 +1462,155 @@ TEST(MetalSimulationWorkerTests, SelectedExportPreservesInactiveEventNaNPayloads
     selected._objects.at(0).getCellRef()._eventPos.x = 0;
     complete._objects.at(0).getCellRef()._eventPos.x = 0;
     EXPECT_EQ(complete, selected);
+}
+
+TEST(MetalSimulationWorkerTests, GpuStatisticsRoundExactEnergySumsAcrossBlocksAndExponents)
+{
+    using namespace AlienMetal;
+    std::vector<std::vector<uint32_t>> cases{
+        {0x5a000000, 0x3f800000, 0x35800000},
+        {0x5a000000, 0x40400000},
+        {0x5a000000, 0x3f800000},
+        std::vector<uint32_t>(8193, 0x7f7fffff), {}, {}};
+    for (uint32_t i = 0; i < 8193; ++i)
+    {
+        cases.at(4).push_back(i % 17 == 0 ? (i * 2654435761u) & 0x7fffffu
+            : (((i % 254) + 1) << 23) | ((i * 2246822519u) & 0x7fffffu));
+        cases.at(5).push_back((i * 2654435761u) & 0x7fffffu);
+    }
+    // Verified independently with exact rational sums by tools/check_metal_statistics_energy_reference.py.
+    std::array<uint64_t, 6> expected{
+        0x4340000000000001ULL,
+        0x4340000000000002ULL,
+        0x4340000000000000ULL,
+        0x48c0007fefff8000ULL,
+        0x4846be7f0c7b1d8fULL,
+        0x38cffa6c40000000ULL,
+    };
+    for (size_t index = 0; index < cases.size(); ++index)
+    {
+        SCOPED_TRACE(index);
+        ContentDesc content;
+        for (size_t i = 0; i < cases.at(index).size(); ++i)
+        {
+            content._objects.push_back(ObjectDesc().id(i + 1).pos({10, 10})
+                .type(FluidDesc().energy(std::bit_cast<float>(cases.at(index).at(i)))));
+        }
+        MetalPhysics physics(PhysicsSettings{});
+        upload(physics, content);
+        auto before = physics.getObjectEnergies();
+        auto reduced = physics.getStatisticsReadback();
+        EXPECT_FALSE(reduced.requiresCpuEnergy);
+        EXPECT_EQ(cases.at(index).size(), reduced.typeCounts.at(FLUID_PARTICLE));
+        EXPECT_EQ(expected.at(index), std::bit_cast<uint64_t>(statisticsEnergyToDouble(reduced.energy)));
+        auto statistics = MetalStatisticsCollector::collect(physics, {});
+        EXPECT_EQ(expected.at(index), std::bit_cast<uint64_t>(statistics.objectStatistics.totalInternalEnergy));
+        EXPECT_EQ(0, physics.getTimestep());
+        auto after = physics.getObjectEnergies();
+        ASSERT_EQ(before.size(), after.size());
+        EXPECT_EQ(0, std::memcmp(before.data(), after.data(), before.size() * sizeof(ObjectEnergy)));
+    }
+}
+
+TEST(MetalSimulationWorkerTests, GpuStatisticsAggregateOneLargeCreatureAndMixedCreatureGroups)
+{
+    using namespace AlienMetal;
+    for (bool mixed : {false, true})
+    {
+        ContentDesc content;
+        content.addCreature({ObjectDesc().id(1).type(CellDesc().usableEnergy(0))}, CreatureDesc().lineageId(7));
+        auto first = content._creatures.at(0);
+        auto second = first;
+        second._id += 1000000;
+        second._generation = 3;
+        second._lineageId = 9;
+        content._creatures.push_back(second);
+        content._objects.clear();
+        for (uint32_t i = 0; i < 8193; ++i)
+        {
+            auto bits = (((i % 254) + 1) << 23) | ((i * 2246822519u) & 0x7fffffu);
+            auto creatureId = mixed && i % 2 ? second._id : first._id;
+            content._objects.push_back(ObjectDesc().id(100 + i).pos({10, 10})
+                .type(CellDesc().creatureId(creatureId).usableEnergy(0).rawEnergy(std::bit_cast<float>(bits))));
+        }
+        MetalPhysics physics(PhysicsSettings{});
+        upload(physics, content);
+        auto reduced = physics.getStatisticsReadback();
+        EXPECT_FALSE(reduced.requiresCpuEnergy);
+        EXPECT_EQ(8193, reduced.typeCounts.at(CELL_PARTICLE));
+        StatisticsEnergy combined{};
+        for (auto const& creature : reduced.creatures)
+        {
+            addStatisticsEnergy(combined, creature.energy);
+        }
+        EXPECT_EQ(combined, reduced.energy);
+        EXPECT_EQ(0, reduced.creatures.at(0).firstObjectIndex);
+        EXPECT_EQ(mixed ? 1u : UInt(INVALID_INDEX), reduced.creatures.at(1).firstObjectIndex);
+        auto expected = MetalStatisticsCollector::collect(physics.getSceneView(), {});
+        auto actual = MetalStatisticsCollector::collect(physics, {});
+        EXPECT_NEAR(expected.objectStatistics.totalInternalEnergy, actual.objectStatistics.totalInternalEnergy,
+            actual.objectStatistics.totalInternalEnergy * 1e-12);
+        ASSERT_EQ(expected.lineageEntries.size(), actual.lineageEntries.size());
+        for (size_t i = 0; i < expected.lineageEntries.size(); ++i)
+        {
+            EXPECT_EQ(expected.lineageEntries.at(i).representativeCellId, actual.lineageEntries.at(i).representativeCellId);
+            EXPECT_EQ(expected.lineageEntries.at(i).numGenomes, actual.lineageEntries.at(i).numGenomes);
+            EXPECT_EQ(expected.lineageEntries.at(i).numCreatures, actual.lineageEntries.at(i).numCreatures);
+        }
+    }
+}
+
+TEST(MetalSimulationWorkerTests, GpuStatisticsPreserveZeroRepresentativeAndSignedMetadataContracts)
+{
+    using namespace AlienMetal;
+    auto content = scene();
+    auto first = content._creatures.at(0);
+    first._generation = -2;
+    first._numCells = -1;
+    content._creatures.at(0) = first;
+    auto second = first;
+    second._id += 1000;
+    second._generation = -5;
+    content._creatures.push_back(second);
+    content._objects = {ObjectDesc().id(1).type(CellDesc().creatureId(first._id)),
+        ObjectDesc().id(0).type(CellDesc().creatureId(first._id)),
+        ObjectDesc().id(3).type(CellDesc().creatureId(second._id)),
+        ObjectDesc().id(4).type(CellDesc().creatureId(first._id))};
+    MetalPhysics physics(PhysicsSettings{});
+    upload(physics, content);
+    expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(physics, {}));
+    content._objects.erase(content._objects.begin());
+    upload(physics, content);
+    expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(physics, {}));
+}
+
+TEST(MetalSimulationWorkerTests, GpuStatisticsRetainRareCpuEnergyCasesAndIgnoreInactiveGenomes)
+{
+    using namespace AlienMetal;
+    auto content = scene();
+    content._objects.at(3).getCellRef()._usableEnergy = std::numeric_limits<float>::denorm_min();
+    MetalPhysics physics(PhysicsSettings{});
+    upload(physics, content);
+    EXPECT_TRUE(physics.getStatisticsReadback().requiresCpuEnergy);
+    expectStatisticsEqual(MetalStatisticsCollector::collect(content, {}), MetalStatisticsCollector::collect(physics, {}));
+    auto view = physics.getSceneView();
+    auto* properties = const_cast<ParticleProperties*>(view.properties.data());
+    auto originalType = properties[0].type;
+    properties[0].type = ObjectType_Count;
+    EXPECT_THROW(physics.getStatisticsReadback(), std::invalid_argument);
+    properties[0].type = originalType;
+    auto* cells = const_cast<CellStateData*>(view.cellStates.data());
+    auto originalCreature = cells[3].creatureIndex;
+    cells[3].creatureIndex = UInt(view.creatureStates.size());
+    EXPECT_THROW(physics.getStatisticsReadback(), std::invalid_argument);
+    cells[3].creatureIndex = originalCreature;
+    auto* genomes = const_cast<GenomeStateData*>(view.genomeStates.data());
+    auto originalStart = genomes[0].nodeStart;
+    genomes[0].nodeStart = UInt(view.genomeNodes.size()) + 1;
+    EXPECT_THROW(physics.getStatisticsReadback(), std::invalid_argument);
+    properties[3].type = FREE_CELL_PARTICLE;
+    EXPECT_NO_THROW(physics.getStatisticsReadback());
+    genomes[0].nodeStart = originalStart;
+    properties[3].type = CELL_PARTICLE;
+    EXPECT_TRUE(physics.getStatisticsReadback().requiresCpuEnergy);
 }
