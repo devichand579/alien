@@ -139,9 +139,69 @@ source. If a stale library is left beside a newer executable, the engine logs
 the mismatch and compiles its current embedded kernels. Both stale-library
 fallback and matching-library startup passed GPU stepping and checkpoint saves.
 
-Object creation and other structural edits, dragging forces, cell/particle
-editing, genome injection,
-reconnection/gluing/cutting, and cataclysms still require implementation. GPU
-geometry generation, broader GUI stress, hour-scale runs, more hardware, and
-long-term CUDA/Metal biological comparisons remain open. Packaging does not
+## Editing controls
+
+The application-facing editing controls are now implemented:
+
+| Controls | Execution and memory behavior |
+| --- | --- |
+| Move/rotate selections, linear/angular velocity | GPU transforms of compact selected-index/position lists; connected topology is flattened before rotation across world boundaries. |
+| Dragging | Bounded asynchronous queue feeding GPU force dispatches. Static objects are excluded; paused dragging does not advance simulation time. Segment bounds and energy-particle behavior follow CUDA. |
+| Relax, reconnect, glue, cut | Manual topology edits operate directly on shared live particle/connection slots, followed by GPU incoming-edge rebuilding. They preserve reciprocal bonds and cyclic angle sectors without reconstructing the CPU world. |
+| Energy-particle inspector | Updates shared position, color, and energy fields while preserving velocity and absorption history, matching CUDA. |
+| Creation/paste, cell inspector, genome injection | Transactional reconstruction and upload of an edited description. Untouched entity random streams, absorption history, density, detached flags, creature orientation/inflow state, and ID counters are retained. These operations still require world-sized temporary storage. |
+| Cataclysm | Matches the current upstream CUDA kernel, which contains no active operations. It does not invent a new destructive simulation operator. |
+
+Failed input validation leaves the existing GPU world usable. Pasted content
+receives fresh IDs and becomes the direct selection. Genome injection counts
+unique directly selected creatures, leaving unselected creatures unchanged.
+Cell inspection preserves connections and the existing creature/genome identity.
+
+The new `MetalEditTests` target runs all 27 upstream `EditTests` unchanged against
+Metal, plus 12 Mac integration checks. All 39 passed with Metal API/shader
+validation, normal pressure, no added swap, and a sampled 316.9 MiB peak. They
+cover wrapped-network rotation, tearing/gluing, selected cuts, angular and linear
+velocity, creation, inspector updates, empty-world controls, invalid edits,
+paused asynchronous dragging, continued GPU stepping, and a stochastic
+no-op-inspector trajectory comparison. This is a tested scope rather than a
+universal CUDA/Metal trajectory-equivalence claim.
+
+A full 58-group regression passed in 589.74 seconds, including fresh CUDA
+reference capture/comparison, with a sampled 6,371.8 MiB peak, normal pressure,
+and no added swap. Larger editing then reproduced a split-particle ordering
+case: the cached description retains its existing order while GPU splitting
+interleaves children. Edit restoration now matches stable energy IDs and retains
+the previous GPU order, absorption history, and random state before appending
+new particles. A forced-splitting future-trajectory regression brings the focused
+target to 40 tests. All six affected facade/worker/selection/CLI groups passed
+after that fix in 36.30 seconds, peaking at 736.9 MiB with no elevated pressure
+or added swap. The unmodified 27 editing cases also passed on the existing
+NVIDIA CUDA baseline.
+
+Sequential real-scene checks each advanced six GPU steps. The common sequence
+moves/rotates, drags, relaxes, glues, reconnects, cuts, and then deletes the
+selection before continuing. A complex sequence additionally edits a cell,
+injects a one-node genome, and creates/selects a connected pair:
+
+| Starting objects | Sequence | Sampled process peak | Interaction time |
+| --- | --- | ---: | ---: |
+| 215,379 | Common, 120 direct selections | 919.5 MiB | 66.3 ms |
+| 215,379 | Common plus complex; 11 creatures injected | 1,489.0 MiB | 76.8 ms common + 1,740.0 ms complex |
+| 806,537 | Common, 1,120 direct selections | 2,415.5 MiB | 303.2 ms |
+| 806,537 | Common plus complex; 126 creatures injected | 3,208.0 MiB | 300.5 ms common + 4,274.5 ms complex |
+
+All four completed runs used API/shader validation, retained normal memory
+pressure, and added no swap. Common sequences did not reconstruct the full CPU
+scene. Timings cover multiple public operations and their synchronization, not
+isolated GPU kernels, sustained TPS, or live GUI FPS. Evidence uses `editing-*`
+under the same local validation directory. A subsequent 2,419,611-object common
+attempt stopped during loading/first-step preparation on warning memory pressure
+at 5,608.8 MiB, with no added swap. It does not establish that size for these new
+controls; no further large retry was started in that memory state.
+
+Reducing world-sized storage for creation, cell inspection, and genome injection
+remains optimization work. Those operations require more memory headroom than
+compact movement/topology controls, and the packaged resource guard still applies.
+GPU geometry generation, broader GUI stress, hour-scale runs, more hardware, and
+long-term CUDA/Metal biological comparisons also remain open. Packaging does not
 establish completion of those tasks.

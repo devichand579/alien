@@ -29,8 +29,11 @@ An ad-hoc Apple Silicon app bundle, DMG, and ZIP can now be built with
 resource guards, verification, and release limitations. Recoloring, sticky/static
 flags, detachment, and uniform velocity now use compact GPU edits. Selection
 deletion also uses bounded GPU compaction, with energy receiver identity
-preserved through both manual and normal cell removal. Object creation,
-dragging, other structural edits, and the remaining functional gaps stay open.
+preserved through both manual and normal cell removal. The remaining public
+editing controls now run as described in the packaging guide, including dragging,
+transforms, creation, inspectors, genome injection, and topology edits. Creation,
+cell inspection, and injection still rebuild scene storage; broader interaction
+and memory validation remain open.
 
 ## Current implementation
 
@@ -5619,7 +5622,11 @@ Reports and private fixtures are under `build-agent-tools/cloud-scene-audit/`;
 focused checks are `cloud-scene-final-tests.{log,xml}` and builds are recorded in
 `cloud-scene-final-build.log` and `readback-optimization-build.log`.
 
-## Remaining migration gates
+## Original migration gates (historical)
+
+These original gates predate the subsequent implementation checkpoints. Use the
+current [package and editing scope](macos-package.md) and
+[optimization status](macos-optimization.md) for the present remaining work.
 
 1. Expand the CUDA/Metal engine reference corpus into representative full
    scenes and performance baselines on supported NVIDIA hardware. The current

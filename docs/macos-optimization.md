@@ -20,8 +20,13 @@ The subsequent [Mac preview package](macos-package.md) includes a native 16 GiB
 launcher guard, source-versioned portable Metal library, six GPU-backed
 selection controls, and bounded selection deletion.
 Its read-only/relocated package checks and all 57 regression groups passed.
-Packaging remains separate from completing structural editing and the broader
-validation in the table above.
+The remaining public editing controls subsequently passed 40 focused checks,
+including 27 unchanged upstream editing tests and a split-particle state/order
+regression. A full 58-group pass preceded the final split-order fix; all six
+affected test groups passed again after it. Movement, dragging, topology edits, and the
+energy inspector use compact live buffers. Creation, the cell inspector, and
+genome injection still rebuild scene storage; eliminating their world-sized
+transient allocations remains open alongside the validation above.
 
 ## Compact rendering workspace
 

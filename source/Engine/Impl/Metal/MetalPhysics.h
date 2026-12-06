@@ -247,6 +247,10 @@ namespace AlienMetal
 
     struct SceneBuffers;
     struct SelectionEditData;
+    struct SelectionPosition;
+    struct SelectionTransform;
+    struct DragForce;
+    struct TopologyEdit;
 
     class MetalPhysics
     {
@@ -288,6 +292,12 @@ namespace AlienMetal
         void step(UInt numSteps = 1);
         void editSelectedEntities(std::span<UInt const> objects, std::span<UInt const> energies, SelectionEditData edit);
         void removeEntities(std::span<UInt const> objects, std::span<UInt const> energies);
+        void transformEntities(std::span<SelectionPosition const> objects, std::span<SelectionPosition const> energies, SelectionTransform transform);
+        void applyForce(DragForce force);
+        void changeEnergy(std::uint64_t id, EnergyParticle particle);
+        void editTopology(std::span<UInt const> selection, TopologyEdit const& edit);
+        void preserveEditRuntime(MetalPhysics const& previous);
+        std::uint64_t getNextEntityId() const;
         void setEnergyParticles(std::span<EnergyParticle const> particles, std::span<std::uint64_t const> ids = {}, std::optional<std::uint64_t> nextId = {});
         std::vector<EnergyParticle> getEnergyParticles() const;
         std::vector<std::uint64_t> getEnergyIds() const;

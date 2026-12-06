@@ -696,7 +696,31 @@ void SimulationSelection::setSelection(SelectionSceneSource const& scene, IntVec
     update(scene);
 }
 
+void SimulationSelection::selectIds(SelectionSceneSource const& scene, std::vector<uint64_t> const& objects, std::vector<uint64_t> const& energies)
+{
+    clear();
+    for (auto id : objects)
+    {
+        _objects.emplace(id, 1);
+    }
+    _energies.insert(energies.begin(), energies.end());
+    update(scene);
+}
+
+SimulationSelection::TransformData SimulationSelection::getTransformData(SelectionSceneSource const& scene, IntVector2D const& worldSize) const
+{
+    TransformData result;
+    result.shallow = getShallowData(scene, worldSize, true, &result);
+    return result;
+}
+
 SelectionShallowData SimulationSelection::getShallowData(SelectionSceneSource const& scene, IntVector2D const& worldSize, bool borderlessRendering) const
+{
+    return getShallowData(scene, worldSize, borderlessRendering, nullptr);
+}
+
+SelectionShallowData SimulationSelection::getShallowData(
+    SelectionSceneSource const& scene, IntVector2D const& worldSize, bool borderlessRendering, TransformData* transform) const
 {
     validateWorld(worldSize);
     if (scene.getNumObjects() > std::numeric_limits<uint32_t>::max())
@@ -860,6 +884,10 @@ SelectionShallowData SimulationSelection::getShallowData(SelectionSceneSource co
         if (selected)
         {
             collect(positions.at(i).value(), object.velocity, selected == 1, true);
+            if (transform != nullptr)
+            {
+                transform->objects.push_back({object.id, positions.at(i).value()});
+            }
             if (selected == 1 && object.type == ObjectType_Cell)
             {
                 creatures.insert(object.creatureId);
@@ -871,6 +899,10 @@ SelectionShallowData SimulationSelection::getShallowData(SelectionSceneSource co
         if (getEnergySelection(energy.id))
         {
             collect(flatten(energy.position, reference, worldSize), energy.velocity, true, false);
+            if (transform != nullptr)
+            {
+                transform->energies.push_back({energy.id, flatten(energy.position, reference, worldSize)});
+            }
         }
     }
     result.numCreatures = static_cast<int>(creatures.size());

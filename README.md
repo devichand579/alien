@@ -4,8 +4,8 @@
 
 > **Experimental Apple Silicon migration fork.** This fork contains the macOS
 > Metal backend, desktop port, and an installable Apple Silicon preview. Parts
-> of editing, dragging, broader large-world GUI testing, and hour-scale
-> validation remain unfinished. See the
+> of large-world memory optimization, GUI testing, and hour-scale validation
+> remain unfinished. See the
 > [migration guide](docs/macos-migration.md) for build instructions, validation,
 > and remaining work. The feature descriptions below describe upstream ALIEN.
 

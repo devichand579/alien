@@ -1,5 +1,6 @@
 #include "MetalPhysics.h"
 #include "MetalEditData.h"
+#include "MetalTopologyEditor.h"
 #include "MetalPackedCellStorage.h"
 #include "MetalBiologyValidation.h"
 #include "MetalGenomeValidation.h"
@@ -1001,6 +1002,8 @@ namespace AlienMetal
         id<MTLComputePipelineState> innerFrictionPipeline;
         id<MTLComputePipelineState> frictionPipeline;
         id<MTLComputePipelineState> selectionEditPipeline;
+        id<MTLComputePipelineState> selectionTransformPipeline;
+        id<MTLComputePipelineState> dragForcePipeline;
         id<MTLComputePipelineState> markDeletionPipeline;
         id<MTLComputePipelineState> forceDecayPipeline;
         id<MTLComputePipelineState> fusionDetectionPipeline;
@@ -1232,6 +1235,8 @@ namespace AlienMetal
             innerFrictionPipeline = makePipeline(library, @"applyInnerFriction");
             frictionPipeline = makePipeline(library, @"applyFriction");
             selectionEditPipeline = makePipeline(library, @"editSelectedEntities");
+            selectionTransformPipeline = makePipeline(library, @"transformSelectedEntities");
+            dragForcePipeline = makePipeline(library, @"applyDragForce");
             markDeletionPipeline = makePipeline(library, @"markConnectionDeletions");
             forceDecayPipeline = makePipeline(library, @"detectForceDecay");
             fusionDetectionPipeline = makePipeline(library, @"detectFusionCandidates");
@@ -6149,6 +6154,266 @@ namespace AlienMetal
             state.encodeArguments(commands, state.selectionEditPipeline, std::max(edit.objectCount, edit.energyCount),
                 {state.particles, state.properties, state.densities, state.energyParticles, objectIndices, energyIndices}, edit);
             state.complete(commands);
+        }
+    }
+
+    void MetalPhysics::transformEntities(
+        std::span<SelectionPosition const> objects, std::span<SelectionPosition const> energies, SelectionTransform transform)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto finite = [](Float2 v) { return std::isfinite(v.x) && std::isfinite(v.y); };
+            auto validate = [&](std::span<SelectionPosition const> selected, UInt count)
+            {
+                if (selected.size() > count)
+                {
+                    throw std::invalid_argument("Metal transformation exceeds the live entity count");
+                }
+                for (std::size_t i = 0; i < selected.size(); ++i)
+                {
+                    if (selected[i].index >= count || !finite(selected[i].position) || (i != 0 && selected[i - 1].index >= selected[i].index))
+                    {
+                        throw std::invalid_argument("Metal transformation requires finite positions and ordered unique live indices");
+                    }
+                }
+            };
+            validate(objects, state.parameters.particleCount);
+            validate(energies, state.energyCount);
+            if (!finite(transform.center) || !finite(transform.translation) || !finite(transform.velocity)
+                || !std::isfinite(transform.angle) || !std::isfinite(transform.angularVelocity))
+            {
+                throw std::invalid_argument("Metal transformation values must be finite");
+            }
+            transform.objectCount = UInt(objects.size());
+            transform.energyCount = UInt(energies.size());
+            transform.worldSize = state.parameters.worldSize;
+            auto objectPositions = state.makeBuffer(objects.size_bytes());
+            auto energyPositions = state.makeBuffer(energies.size_bytes());
+            if (!objects.empty())
+            {
+                std::memcpy(objectPositions.contents, objects.data(), objects.size_bytes());
+            }
+            if (!energies.empty())
+            {
+                std::memcpy(energyPositions.contents, energies.data(), energies.size_bytes());
+            }
+            auto commands = state.makeCommandBuffer();
+            state.encodeArguments(commands, state.selectionTransformPipeline, std::max(transform.objectCount, transform.energyCount),
+                {state.particles, state.energyParticles, objectPositions, energyPositions}, transform);
+            state.complete(commands);
+        }
+    }
+
+    void MetalPhysics::applyForce(DragForce force)
+    {
+        @autoreleasepool
+        {
+            auto finite = [](Float2 v) { return std::isfinite(v.x) && std::isfinite(v.y); };
+            if (!finite(force.start) || !finite(force.end) || !finite(force.force) || !std::isfinite(force.radius) || force.radius < 0)
+            {
+                throw std::invalid_argument("Metal dragging requires finite coordinates, force, and a nonnegative radius");
+            }
+            auto& state = *_impl;
+            force.worldSize = state.parameters.worldSize;
+            force.objectCount = state.parameters.particleCount;
+            force.energyCount = state.energyCount;
+            auto commands = state.makeCommandBuffer();
+            state.encodeArguments(commands, state.dragForcePipeline, std::max(force.objectCount, force.energyCount),
+                {state.particles, state.energyParticles}, force);
+            state.complete(commands);
+        }
+    }
+
+    void MetalPhysics::changeEnergy(std::uint64_t id, EnergyParticle particle)
+    {
+        auto& state = *_impl;
+        if (!std::isfinite(particle.position.x) || !std::isfinite(particle.position.y) || !std::isfinite(particle.energy)
+            || particle.energy < 0 || particle.color >= COLOR_COUNT)
+        {
+            throw std::invalid_argument("Energy editing requires finite positions, nonnegative energy, and a valid color");
+        }
+        auto metadata = static_cast<EnergyMetadata const*>(state.energyMetadata.contents);
+        auto energies = static_cast<EnergyParticle*>(state.energyParticles.contents);
+        for (UInt i = 0; i < state.energyCount; ++i)
+        {
+            if (metadata[i].id == id)
+            {
+                auto wrap = [](float value, float size) { auto v = std::fmod(value, size); return v < 0 ? v + size : v; };
+                energies[i].position = {wrap(particle.position.x, state.parameters.worldSize.x), wrap(particle.position.y, state.parameters.worldSize.y)};
+                energies[i].energy = particle.energy;
+                energies[i].color = particle.color;
+                return;
+            }
+        }
+    }
+
+    std::uint64_t MetalPhysics::getNextEntityId() const
+    {
+        return _impl->nextEntityId;
+    }
+
+    void MetalPhysics::preserveEditRuntime(MetalPhysics const& previous)
+    {
+        auto& state = *_impl;
+        auto const& old = *previous._impl;
+        if (state.parameters.particleCount < old.parameters.particleCount || state.energyCount < old.energyCount)
+        {
+            throw std::invalid_argument("A structural edit must preserve the original entity prefix");
+        }
+        auto particles = static_cast<Particle*>(state.particles.contents);
+        auto oldParticles = static_cast<Particle const*>(old.particles.contents);
+        auto objects = static_cast<ObjectEnergy const*>(state.objectEnergies.contents);
+        auto oldObjects = static_cast<ObjectEnergy const*>(old.objectEnergies.contents);
+        for (UInt i = 0; i < old.parameters.particleCount; ++i)
+        {
+            if (objects[i].id != oldObjects[i].id)
+            {
+                throw std::invalid_argument("A structural edit reordered original objects");
+            }
+        }
+        for (UInt i = 0; i < old.parameters.particleCount; ++i)
+        {
+            particles[i].flags = (particles[i].flags & ~UInt(DETACHED_PARTICLE)) | (oldParticles[i].flags & DETACHED_PARTICLE);
+        }
+        auto energies = static_cast<EnergyMetadata*>(state.energyMetadata.contents);
+        auto oldEnergies = static_cast<EnergyMetadata const*>(old.energyMetadata.contents);
+        auto particlesForEnergy = static_cast<EnergyParticle*>(state.energyParticles.contents);
+        auto energyRandom = static_cast<RandomState*>(state.energyRandomStates.contents);
+        auto oldEnergyRandom = static_cast<RandomState const*>(old.energyRandomStates.contents);
+        std::unordered_map<UInt64, UInt> energyIndices;
+        for (UInt i = 0; i < state.energyCount; ++i)
+        {
+            energyIndices.emplace(energies[i].id, i);
+        }
+        std::vector<EnergyParticle> orderedParticles;
+        std::vector<EnergyMetadata> orderedMetadata;
+        std::vector<RandomState> orderedRandom;
+        orderedParticles.reserve(state.energyCount);
+        orderedMetadata.reserve(state.energyCount);
+        orderedRandom.reserve(state.energyCount);
+        std::vector<bool> retained(state.energyCount);
+        for (UInt i = 0; i < old.energyCount; ++i)
+        {
+            auto found = energyIndices.find(oldEnergies[i].id);
+            if (found == energyIndices.end())
+            {
+                throw std::invalid_argument("A structural edit removed an original energy particle");
+            }
+            auto index = found->second;
+            retained.at(index) = true;
+            orderedParticles.push_back(particlesForEnergy[index]);
+            orderedMetadata.push_back(oldEnergies[i]);
+            orderedRandom.push_back(oldEnergyRandom[i]);
+        }
+        for (UInt i = 0; i < state.energyCount; ++i)
+        {
+            if (!retained.at(i))
+            {
+                orderedParticles.push_back(particlesForEnergy[i]);
+                orderedMetadata.push_back(energies[i]);
+                orderedRandom.push_back(energyRandom[i]);
+            }
+        }
+        if (state.energyCount != 0)
+        {
+            std::memcpy(particlesForEnergy, orderedParticles.data(), orderedParticles.size() * sizeof(EnergyParticle));
+            std::memcpy(energies, orderedMetadata.data(), orderedMetadata.size() * sizeof(EnergyMetadata));
+            std::memcpy(energyRandom, orderedRandom.data(), orderedRandom.size() * sizeof(RandomState));
+        }
+        auto copy = [](id<MTLBuffer> target, id<MTLBuffer> source, std::size_t size)
+        {
+            if (size != 0 && target.length >= size && source.length >= size)
+            {
+                std::memcpy(target.contents, source.contents, size);
+            }
+        };
+        auto objectRandomBytes = std::size_t(old.parameters.particleCount) * sizeof(RandomState);
+        copy(state.randomStates, old.randomStates, objectRandomBytes);
+        copy(state.radiationRandomStates, old.radiationRandomStates, objectRandomBytes);
+        copy(state.removalRandomStates, old.removalRandomStates, objectRandomBytes);
+        copy(state.attackerRandomStates, old.attackerRandomStates, objectRandomBytes);
+        copy(state.injectorRandomStates, old.injectorRandomStates, objectRandomBytes);
+        copy(state.muscleRandomStates, old.muscleRandomStates, objectRandomBytes);
+        copy(state.densities, old.densities, std::size_t(old.parameters.particleCount) * sizeof(float));
+        auto before = previous.getSceneView();
+        auto after = getSceneView();
+        std::unordered_map<UInt64, CreatureStateData const*> oldCreatures;
+        for (auto const& creature : before.creatureStates)
+        {
+            oldCreatures.emplace(creature.id, &creature);
+        }
+        auto creatures = static_cast<CreatureStateData*>(state.creatureStates.contents);
+        for (UInt i = 0; i < state.creatureCount; ++i)
+        {
+            if (auto found = oldCreatures.find(creatures[i].id); found != oldCreatures.end())
+            {
+                creatures[i].frontAngle = found->second->frontAngle;
+                creatures[i].constructorInflowCellId = found->second->constructorInflowCellId;
+                creatures[i].constructorInflowLock = found->second->constructorInflowLock;
+            }
+        }
+        std::unordered_map<UInt64, UInt64> oldGenomeAncestors;
+        for (auto const& genome : before.genomeStates)
+        {
+            oldGenomeAncestors.emplace(genome.id, genome.ancestorId);
+        }
+        auto genomes = static_cast<GenomeStateData*>(state.genomeStates.contents);
+        for (UInt i = 0; i < state.genomeCount; ++i)
+        {
+            if (auto found = oldGenomeAncestors.find(genomes[i].id); found != oldGenomeAncestors.end())
+            {
+                genomes[i].ancestorId = found->second;
+            }
+        }
+        auto sensorRandom = static_cast<RandomState*>(state.sensorRandomStates.contents);
+        auto oldSensorRandom = static_cast<RandomState const*>(old.sensorRandomStates.contents);
+        if (state.enableSensors && old.enableSensors)
+        {
+            for (UInt i = 0; i < old.parameters.particleCount; ++i)
+            {
+                auto source = before.sensorCellIndices[i];
+                auto target = after.sensorCellIndices[i];
+                if (source >= PACKED_CELL_SHARED_SLOTS && target >= PACKED_CELL_SHARED_SLOTS
+                    && before.signalCells[i].type == SIGNAL_SENSOR_CELL && after.signalCells[i].type == SIGNAL_SENSOR_CELL)
+                {
+                    sensorRandom[target] = oldSensorRandom[source];
+                }
+            }
+        }
+        state.nextEntityId = old.nextEntityId == 0 || state.nextEntityId == 0 ? 0 : std::max(state.nextEntityId, old.nextEntityId);
+        state.maxObjectId = std::max(state.maxObjectId, old.maxObjectId);
+        state.nextLineageId = std::max(state.nextLineageId, old.nextLineageId);
+    }
+
+    void MetalPhysics::editTopology(std::span<UInt const> selection, TopologyEdit const& edit)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            if (!state.usesConnectionSlots() || !std::isfinite(edit.start.x) || !std::isfinite(edit.start.y)
+                || !std::isfinite(edit.end.x) || !std::isfinite(edit.end.y))
+            {
+                throw std::invalid_argument("Metal topology editing requires mutable connection slots and finite cut coordinates");
+            }
+            if (state.parameters.particleCount == 0 && selection.empty())
+            {
+                return;
+            }
+            MetalTopologyEditor editor(
+                {static_cast<Particle*>(state.particles.contents), state.parameters.particleCount},
+                {static_cast<Connection*>(state.connections.contents), state.connections.length / sizeof(Connection)},
+                {static_cast<ParticleProperties const*>(state.properties.contents), state.parameters.particleCount},
+                selection, state.parameters.worldSize, state.configuration.maxBindingDistance);
+            editor.apply(edit);
+            UInt count = 0;
+            auto objects = static_cast<Particle const*>(state.particles.contents);
+            for (UInt i = 0; i < state.parameters.particleCount; ++i)
+            {
+                count += objects[i].connectionCount;
+            }
+            state.liveConnectionCount = count;
+            state.rebuildIncomingConnections();
         }
     }
 

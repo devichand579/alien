@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
+#include <functional>
+#include <unordered_map>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -19,6 +21,8 @@
 #include <utility>
 
 #include <Base/GlobalSettings.h>
+#include <Base/NumberGenerator.h>
+#include <Base/Math.h>
 #include <Base/ExitScopeGuard.h>
 #include <Engine/Interface/PreviewSimulationSettings.h>
 #include <Engine/Interface/InspectedEntityIds.h>
@@ -140,6 +144,7 @@ namespace AlienMetal
     private:
         struct ReadState
         {
+            uint64_t generation = 0;
             bool open = false;
             bool running = false;
             bool syncRendering = false;
@@ -156,6 +161,7 @@ namespace AlienMetal
         void publishReadState()
         {
             auto state = std::make_shared<ReadState>();
+            state->generation = _forceGeneration.load();
             state->running = _running;
             state->syncRendering = _syncRendering;
             state->renderRatio = _renderRatio;
@@ -363,7 +369,7 @@ namespace AlienMetal
             return result;
         }
 
-        void replaceData(ContentDesc const& content, ContentDesc* owned = nullptr)
+        void replaceData(ContentDesc const& content, ContentDesc* owned = nullptr, bool preserveRuntime = false)
         {
             auto settings = _settingsForSimulation;
             settings.simulationParameters = currentParameters();
@@ -371,6 +377,10 @@ namespace AlienMetal
             {
                 auto buffers = MetalSceneConverter::toBuffers(content);
                 uploadScene(*physics, std::move(buffers));
+            }
+            if (preserveRuntime)
+            {
+                physics->preserveEditRuntime(*_physics);
             }
             auto count = content._objects.size();
             ContentDesc description;
@@ -391,6 +401,10 @@ namespace AlienMetal
             description = readScene(*physics, std::move(description));
             auto objectMetadata = MetalSceneConverter::captureObjectMetadata(description);
             auto totals = eventTotals();
+            if (!preserveRuntime)
+            {
+                invalidateForceJobs();
+            }
             _objectMetadata = std::move(objectMetadata);
             _physics = std::move(physics);
             _description = std::move(description);
@@ -402,6 +416,73 @@ namespace AlienMetal
             updateHostServices();
             _geometryExtractor.reset(_description);
             publishReadState();
+        }
+
+        void editDescription(std::function<void(ContentDesc&)> const& edit)
+        {
+            processForceJobs();
+            refreshScene();
+            ContentDesc recovery;
+            recovery._creatures = _description._creatures;
+            recovery._genomes = _description._genomes;
+            _objectMetadata = MetalSceneConverter::captureObjectMetadata(_description);
+            auto content = std::move(_description);
+            _description = std::move(recovery);
+            _sceneObjectsDiscarded = true;
+            _sceneDirty = true;
+            auto selection = _selection;
+            edit(content);
+            replaceData(content, &content, true);
+            _selection = std::move(selection);
+            refreshSelection();
+            publishReadState();
+        }
+
+        void editTopology(TopologyEdit const& edit)
+        {
+            auto view = _physics->getSceneView();
+            std::vector<UInt> selected;
+            selected.reserve(view.particles.size());
+            for (auto const& object : view.objectEnergies)
+            {
+                selected.push_back(_selection.getObjectSelection(object.id));
+            }
+            _physics->editTopology(selected, edit);
+            MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+            _selection.update(source);
+            _sceneDirty = true;
+            _geometryDirty = true;
+            refreshSelection();
+            publishReadState();
+        }
+
+        void invalidateForceJobs()
+        {
+            std::lock_guard lock(_forceMutex);
+            _forceJobs.clear();
+            _forceJobCount.store(0);
+            _forceGeneration.fetch_add(1);
+        }
+
+        void processForceJobs()
+        {
+            std::vector<DragForce> jobs;
+            {
+                std::lock_guard lock(_forceMutex);
+                jobs.swap(_forceJobs);
+                _forceJobCount.store(0);
+            }
+            for (auto const& job : jobs)
+            {
+                _physics->applyForce(job);
+            }
+            if (!jobs.empty())
+            {
+                _sceneDirty = true;
+                _geometryDirty = true;
+                refreshSelection();
+                publishReadState();
+            }
         }
 
         void refreshScene()
@@ -488,6 +569,7 @@ namespace AlienMetal
 
         UInt step(UInt maxSteps = 1, bool allowPause = false)
         {
+            processForceJobs();
             if (_physics->getTimestep() == std::numeric_limits<uint64_t>::max())
             {
                 throw std::overflow_error("The Metal simulation timestep is exhausted");
@@ -534,6 +616,10 @@ namespace AlienMetal
             return steps;
         }
 
+        std::mutex _forceMutex;
+        std::vector<DragForce> _forceJobs;
+        std::atomic<UInt> _forceJobCount = 0;
+        std::atomic<uint64_t> _forceGeneration = 0;
         mutable std::mutex _readMutex;
         std::shared_ptr<ReadState const> _readState = std::make_shared<ReadState>();
         mutable std::timed_mutex _mutex;
@@ -588,6 +674,7 @@ namespace AlienMetal
         }
         auto config = makeSettings(_settings, timestep);
         auto physics = std::make_unique<MetalPhysics>(config);
+        invalidateForceJobs();
         _settingsForSimulation = _settings;
         _physics = std::move(physics);
         _description = {};
@@ -921,7 +1008,34 @@ namespace AlienMetal
 
     void MetalSimulationWorker::addAndSelectSimulationData(ContentDesc&& dataToUpdate)
     {
-        unsupported("addAndSelectSimulationData");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        if (dataToUpdate.isEmpty())
+        {
+            return;
+        }
+        auto nextId = _physics->getNextEntityId();
+        if (nextId == 0)
+        {
+            throw std::overflow_error("Metal entity IDs are exhausted");
+        }
+        NumberGenerator::get().adaptMaxEntityId(nextId - 1);
+        dataToUpdate.assignNewEntityIds();
+        std::vector<uint64_t> objects;
+        std::vector<uint64_t> energies;
+        for (auto const& object : dataToUpdate._objects)
+        {
+            objects.push_back(object._id);
+        }
+        for (auto const& energy : dataToUpdate._energies)
+        {
+            energies.push_back(energy._id);
+        }
+        editDescription([&](ContentDesc& content) { content.add(std::move(dataToUpdate), false); });
+        MetalSelectionSource source(_physics->getSceneView(), _physics->getEnergyIds(), _geometryEnergyOrder);
+        _selection.selectIds(source, objects, energies);
+        refreshSelection();
+        publishReadState();
     }
 
     void MetalSimulationWorker::setSimulationData(ContentDesc const& dataToUpdate)
@@ -975,7 +1089,9 @@ namespace AlienMetal
 
     void MetalSimulationWorker::relaxSelectedObjects(bool includeClusters)
     {
-        unsupported("relaxSelectedObjects");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editTopology({.operation = TopologyOperation::Relax, .includeClusters = includeClusters});
     }
 
     void MetalSimulationWorker::uniformVelocitiesForSelectedObjects(bool includeClusters)
@@ -1012,17 +1128,112 @@ namespace AlienMetal
 
     void MetalSimulationWorker::changeCell(ExtendedObjectDesc const& changedCell)
     {
-        unsupported("changeCell");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        if (std::ranges::find(_physics->getSceneView().objectEnergies, changedCell.object._id, &ObjectEnergy::id)
+            == _physics->getSceneView().objectEnergies.end())
+        {
+            return;
+        }
+        editDescription([&](ContentDesc& content)
+        {
+            auto found = std::ranges::find(content._objects, changedCell.object._id, &ObjectDesc::_id);
+            if (found == content._objects.end())
+            {
+                return;
+            }
+            auto connections = std::move(found->_connections);
+            auto originalCreature = found->getObjectType() == ObjectType_Cell ? std::optional(found->getCellRef()._creatureId) : std::nullopt;
+            *found = changedCell.object;
+            found->_connections = std::move(connections);
+            found->_pos.x = Math::modulo(found->_pos.x, float(_settingsForSimulation.worldSizeX));
+            found->_pos.y = Math::modulo(found->_pos.y, float(_settingsForSimulation.worldSizeY));
+            if (found->getObjectType() == ObjectType_Cell)
+            {
+                if (originalCreature)
+                {
+                    found->getCellRef()._creatureId = *originalCreature;
+                }
+                auto creature = std::ranges::find(content._creatures, found->getCellRef()._creatureId, &CreatureDesc::_id);
+                if (creature == content._creatures.end())
+                {
+                    if (!changedCell.creature || !changedCell.genome || changedCell.creature->_id != found->getCellRef()._creatureId)
+                    {
+                        throw std::invalid_argument("A new cell type requires its creature and genome");
+                    }
+                    content._creatures.push_back(*changedCell.creature);
+                    if (std::ranges::find(content._genomes, changedCell.genome->_id, &GenomeDesc::_id) == content._genomes.end())
+                    {
+                        content._genomes.push_back(*changedCell.genome);
+                    }
+                }
+                else if (changedCell.creature)
+                {
+                    auto id = creature->_id;
+                    auto genome = creature->_genomeId;
+                    *creature = *changedCell.creature;
+                    creature->_id = id;
+                    creature->_genomeId = genome;
+                }
+            }
+        });
     }
 
     void MetalSimulationWorker::changeParticle(EnergyDesc const& changedParticle)
     {
-        unsupported("changeParticle");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        _physics->changeEnergy(changedParticle._id,
+            {{changedParticle._pos.x, changedParticle._pos.y}, {}, changedParticle._energy, UInt(changedParticle._color)});
+        _sceneDirty = true;
+        _geometryDirty = true;
+        refreshSelection();
+        _statistics = MetalStatisticsCollector::collect(*_physics, eventTotals());
+        publishReadState();
     }
 
     int MetalSimulationWorker::injectGenomeToSelectedCreatures(GenomeDesc const& genome)
     {
-        unsupported("injectGenomeToSelectedCreatures");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        if (_selectionShallowData.numCreatures == 0)
+        {
+            return 0;
+        }
+        int count = 0;
+        editDescription([&](ContentDesc& content)
+        {
+            std::unordered_set<uint64_t> creatures;
+            for (auto const& object : content._objects)
+            {
+                if (object.getObjectType() == ObjectType_Cell && _selection.getObjectSelection(object._id) == 1)
+                {
+                    creatures.insert(object.getCellRef()._creatureId);
+                }
+            }
+            if (creatures.empty())
+            {
+                return;
+            }
+            auto nextId = _physics->getNextEntityId();
+            if (nextId == 0)
+            {
+                throw std::overflow_error("Metal entity IDs are exhausted");
+            }
+            NumberGenerator::get().adaptMaxEntityId(nextId - 1);
+            auto injected = genome;
+            injected._id = NumberGenerator::get().createEntityId();
+            for (auto& creature : content._creatures)
+            {
+                if (creatures.contains(creature._id))
+                {
+                    creature._genomeId = injected._id;
+                    ++count;
+                }
+            }
+            content._genomes.push_back(std::move(injected));
+        });
+        return count;
     }
 
     void MetalSimulationWorker::calcTimesteps(uint64_t timesteps)
@@ -1063,7 +1274,9 @@ namespace AlienMetal
 
     void MetalSimulationWorker::applyCataclysm(int power)
     {
-        unsupported("applyCataclysm");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        // The upstream CUDA cataclysm kernel currently has no active operations.
     }
 
     void MetalSimulationWorker::beginShutdown()
@@ -1081,6 +1294,7 @@ namespace AlienMetal
     void MetalSimulationWorker::endShutdown()
     {
         std::lock_guard lock(_mutex);
+        invalidateForceJobs();
         _physics.reset();
         _description = {};
         _sceneObjectsDiscarded = false;
@@ -1175,7 +1389,26 @@ namespace AlienMetal
 
     void MetalSimulationWorker::applyForce_async(RealVector2D const& start, RealVector2D const& end, RealVector2D const& force, float radius)
     {
-        unsupported("applyForce_async");
+        auto finite = [](RealVector2D v) { return std::isfinite(v.x) && std::isfinite(v.y); };
+        if (!finite(start) || !finite(end) || !finite(force) || !std::isfinite(radius) || radius < 0)
+        {
+            throw std::invalid_argument("Dragging requires finite coordinates, force, and a nonnegative radius");
+        }
+        auto state = readSimulationState();
+        {
+            std::lock_guard lock(_forceMutex);
+            if (state->generation != _forceGeneration.load())
+            {
+                return;
+            }
+            if (_forceJobs.size() == 256)
+            {
+                throw std::runtime_error("The Metal drag queue is full");
+            }
+            _forceJobs.push_back({{start.x, start.y}, {end.x, end.y}, {force.x, force.y}, {}, radius, 0, 0});
+            _forceJobCount.store(UInt(_forceJobs.size()));
+        }
+        _condition.notify_all();
     }
 
     void MetalSimulationWorker::switchSelection(RealVector2D const& pos, float radius)
@@ -1269,7 +1502,92 @@ namespace AlienMetal
 
     void MetalSimulationWorker::shallowUpdateSelectedObjects(ShallowUpdateSelectionData const& updateData)
     {
-        unsupported("shallowUpdateSelectedObjects");
+        auto finite = [](float value) { return std::isfinite(value); };
+        if (!finite(updateData.posDeltaX) || !finite(updateData.posDeltaY) || !finite(updateData.angleDelta)
+            || (updateData.velocity && (!finite(updateData.velocity->x) || !finite(updateData.velocity->y)))
+            || (updateData.angularVel && !finite(*updateData.angularVel)))
+        {
+            throw std::invalid_argument("Selection transformation values must be finite");
+        }
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        processForceJobs();
+        auto view = _physics->getSceneView();
+        auto ids = _physics->getEnergyIds();
+        MetalSelectionSource source(view, ids, _geometryEnergyOrder);
+        std::vector<SelectionPosition> objects;
+        std::vector<SelectionPosition> energies;
+        SelectionTransform transform;
+        if (updateData.angleDelta != 0 || updateData.angularVel)
+        {
+            auto positions = _selection.getTransformData(source, {_settingsForSimulation.worldSizeX, _settingsForSimulation.worldSizeY});
+            auto center = updateData.considerClusters
+                ? RealVector2D{positions.shallow.clusterCenterPosX, positions.shallow.clusterCenterPosY}
+                : RealVector2D{positions.shallow.centerPosX, positions.shallow.centerPosY};
+            transform.center = {center.x, center.y};
+            std::unordered_map<uint64_t, RealVector2D> flattened;
+            for (auto const& entry : positions.objects)
+            {
+                flattened.emplace(entry.id, entry.position);
+            }
+            for (std::size_t i = 0; i < view.particles.size(); ++i)
+            {
+                auto id = view.objectEnergies[i].id;
+                if (auto selected = _selection.getObjectSelection(id); selected == 1 || (updateData.considerClusters && selected != 0))
+                {
+                    auto position = flattened.at(id);
+                    objects.push_back({UInt(i), 0, {position.x, position.y}});
+                }
+            }
+            flattened.clear();
+            for (auto const& entry : positions.energies)
+            {
+                flattened.emplace(entry.id, entry.position);
+            }
+            for (std::size_t i = 0; i < ids.size(); ++i)
+            {
+                if (auto found = flattened.find(ids[i]); found != flattened.end())
+                {
+                    energies.push_back({UInt(i), 0, {found->second.x, found->second.y}});
+                }
+            }
+        }
+        else
+        {
+            auto [selectedObjects, selectedEnergies] = selectedIndices(updateData.considerClusters);
+            for (auto index : selectedObjects)
+            {
+                objects.push_back({index, 0, view.particles[index].position});
+            }
+            for (auto index : selectedEnergies)
+            {
+                energies.push_back({index, 0, view.energies[index].position});
+            }
+        }
+        transform.translation = {std::remainder(updateData.posDeltaX, float(_settingsForSimulation.worldSizeX)),
+            std::remainder(updateData.posDeltaY, float(_settingsForSimulation.worldSizeY))};
+        transform.angle = std::remainder(updateData.angleDelta, 360.0f) * Const::DegToRad;
+        transform.setVelocity = updateData.velocity.has_value();
+        transform.setAngularVelocity = updateData.angularVel.has_value();
+        if (updateData.velocity)
+        {
+            transform.velocity = {updateData.velocity->x, updateData.velocity->y};
+        }
+        transform.angularVelocity = updateData.angularVel.value_or(0) * Const::DegToRad;
+        _physics->transformEntities(objects, energies, transform);
+        auto positionsChanged = updateData.posDeltaX != 0 || updateData.posDeltaY != 0 || updateData.angleDelta != 0;
+        if (positionsChanged && !updateData.considerClusters)
+        {
+            editTopology({.operation = TopologyOperation::Tear});
+        }
+        if (positionsChanged && updateData.glueOnContact)
+        {
+            editTopology({.operation = TopologyOperation::GlueExternal, .includeClusters = updateData.considerClusters});
+        }
+        _sceneDirty = true;
+        _geometryDirty = true;
+        refreshSelection();
+        publishReadState();
     }
 
     void MetalSimulationWorker::colorSelectedObjects(unsigned char color, bool includeClusters)
@@ -1281,17 +1599,24 @@ namespace AlienMetal
 
     void MetalSimulationWorker::reconnectSelectedObjects()
     {
-        unsupported("reconnectSelectedObjects");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editTopology({.operation = TopologyOperation::Reconnect});
     }
 
     void MetalSimulationWorker::glueSelectedObjects(bool includeClusters)
     {
-        unsupported("glueSelectedObjects");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editTopology({.operation = TopologyOperation::Glue, .includeClusters = includeClusters});
     }
 
     void MetalSimulationWorker::cutConnections(RealVector2D const& start, RealVector2D const& end, bool onlySelected, bool includeClusters)
     {
-        unsupported("cutConnections");
+        std::lock_guard lock(_mutex);
+        requireSimulation();
+        editTopology({.operation = TopologyOperation::Cut, .includeClusters = includeClusters, .onlySelected = onlySelected,
+            .start = {start.x, start.y}, .end = {end.x, end.y}});
     }
 
     void MetalSimulationWorker::setDetached(bool value)
@@ -1306,7 +1631,7 @@ namespace AlienMetal
         std::unique_lock lock(_mutex);
         while (!_shutdown)
         {
-            _condition.wait(lock, [&] { return _shutdown || (_running && !_syncRendering && !_pauseRequested.load()); });
+            _condition.wait(lock, [&] { return _shutdown || _forceJobCount.load() != 0 || (_running && !_syncRendering && !_pauseRequested.load()); });
             if (_shutdown)
             {
                 break;
@@ -1316,6 +1641,11 @@ namespace AlienMetal
             try
             {
                 requireSimulation();
+                processForceJobs();
+                if (!_running || _syncRendering || _pauseRequested.load())
+                {
+                    continue;
+                }
                 steps = step(_tpsRestriction > 0 ? 1 : MAX_HOST_REFRESH_STEPS, true);
             }
             catch (...)
