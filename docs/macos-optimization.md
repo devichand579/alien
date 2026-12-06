@@ -1322,6 +1322,48 @@ check validates reuse and the save path, not sustained memory or GUI throughput.
 Reports use the `genome-reserve-*` prefix under
 `build-agent-tools/mac-package-validation/`.
 
+The next guarded run completed a five-minute simulation loop (300.21 s,
+820 GPU steps), saved its final 2,413,145-object world, and wrote one periodic
+checkpoint. Its ten statistics samples and end marker were complete. All 136
+mutation batches reused existing genome storage. Peak footprint was 6,145.5 MiB,
+pressure stayed normal, and no swap was added. The preceding run without this
+reserve stopped on pressure after 706 steps during a genome-buffer replacement;
+the different stopping points are not a matched throughput comparison.
+
+A separate native-lighting check then rendered fifteen 1920 x 1080 frames while
+advancing fifteen GPU steps in the 2,419,611-object world. It alternated full,
+4x, and 16x views and peaked at 7,750.0 MiB, with normal pressure and no added
+swap. All three initial matched PNGs were byte-identical to the earlier capture.
+Full-world picture rendering still took about 1.85 seconds per sampled frame;
+the check includes pixel readback and does not establish live 60 FPS. Both checks
+retained API/shader validation and the original simulation operators.
+
+The native camera recorder subsequently completed 3,600 GPU steps in 1,708.18 s
+(28 minutes 28 seconds of recording-loop wall time). The 2,419,611-object starting
+world ended with 2,372,290 objects and 91,735 energy particles. All 3,601 encoded
+frames decoded at 1920 x 1080 / 60 FPS, producing 60.02 seconds of video. Its
+final simulation checkpoint also saved successfully. The camera panned and
+zoomed, and the test resized its window during recording while keeping the
+export resolution fixed.
+
+Combined footprint peaked at 7,603.3 MiB (7.43 GiB), pressure stayed normal, and
+swap did not increase. Of 600 mutation batches, only one needed genome-plane
+growth (16.85 MiB); the large node table retained its initial reserved allocation.
+All imported geometry ownership was released at shutdown. API/shader validation
+remained enabled. The dense camera view traced at most 3,080 spheres, 3,807
+connections, and 1,171 triangles while the complete world continued simulating;
+this is not millions of simultaneously visible ray-traced primitives or live
+60 FPS. Evidence uses `genome-reserve-native-long-encoder-2420k`, with the video
+and checkpoint under `build-agent-tools/local-stability/genome-reserve/`.
+
+An experimental import limit of 4,096 objects with a 16 MiB estimated genome
+payload budget reduced the large world's upload batches from 2,363 to 1,176.
+The first GPU step nevertheless arrived at 142.78 s versus 129.05 s, and peak
+footprint rose from 5,777.2 to 5,927.8 MiB. This single comparison did not
+establish a speedup, so the experiment was discarded and import retained its
+1,024-object batches. Reports use `adaptive-import-*`; those reports do not
+describe the retained implementation.
+
 ## Borrowed topology and compact geometry workspace
 
 Metal geometry extraction now borrows the live, strided connection table while
