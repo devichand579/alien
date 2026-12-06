@@ -10,6 +10,7 @@
 #include <Engine/Interface/TestData/DescTestDataFactory.h>
 
 #include <Persister/Interface/SerializerService.h>
+#include <Persister/Interface/ContentSpool.h>
 #include <Persister/Interface/ZstdStream.h>
 
 class SerializerServiceTests : public ::testing::Test
@@ -247,6 +248,23 @@ TEST_F(SerializerServiceTests, borrowedContentKeepsTheExistingSimulationWireForm
     std::ostringstream historyBytes;
     historyBytes << historyStream.rdbuf();
     EXPECT_EQ(legacyBytes.str(), historyBytes.str());
+    auto streamedFilename = _testDirectory / "streamed-history.sim";
+    DescContentSource streamed(content);
+    ASSERT_TRUE(_serializerService->serializeSimulationToFiles(streamedFilename, metadata, streamed, expected._statistics));
+    zstd::ifstream streamedHistory(streamedFilename, std::ios::binary);
+    std::ostringstream streamedBytes;
+    streamedBytes << streamedHistory.rdbuf();
+    EXPECT_EQ(legacyBytes.str(), streamedBytes.str());
+    std::string streamedCloudBytes;
+    ASSERT_TRUE(_serializerService->serializeSimulationToString(streamedCloudBytes, metadata, streamed, expected._statistics));
+    SimulationDesc fromCloud;
+    auto cloudSource = ContentSpool::fromSimulationString(streamedCloudBytes, fromCloud);
+    compare(expected._statistics, fromCloud._statistics);
+    EXPECT_TRUE(_descTestDataFactory->compare(content, cloudSource->readAll()));
+    SimulationDesc streamedMetadata;
+    auto spool = ContentSpool::fromSimulationFile(streamedFilename, streamedMetadata);
+    compare(expected._statistics, streamedMetadata._statistics);
+    EXPECT_TRUE(_descTestDataFactory->compare(content, spool->readAll()));
     EXPECT_TRUE(metadata._statistics.colors.empty());
     EXPECT_TRUE(metadata._statistics.lineages.empty());
 }
@@ -518,4 +536,66 @@ TEST_P(SerializerServiceTests_AllNodeTypes, objectWithNonEmptyGenome)
     auto data = ContentDesc().addCreature({ObjectDesc()}, creature, genome);
 
     testSerializationAndDeserialization(data);
+}
+
+TEST_F(SerializerServiceTests, streamedContentUsesTheExistingSnapshotAndSimulationFormats)
+{
+    ContentDesc content;
+    content.addCreature({ObjectDesc().id(1000001).pos({12, 13}).type(CellDesc().usableEnergy(123)),
+        ObjectDesc().id(1000002).pos({14, 13}).type(CellDesc().rawEnergy(17))}, CreatureDesc().lineageId(9),
+        GenomeDesc().genes({GeneDesc().nodes({NodeDesc(), NodeDesc()})}));
+    content.addConnection(1000001, 1000002);
+    content._energies.push_back(EnergyDesc().id(1000003).pos({11, 12}).vel({0.25f, -0.5f}).energy(19).color(3));
+    DescContentSource source(content);
+    std::ostringstream encoded(std::ios::binary);
+    _serializerService->serializeContentSnapshot(source, encoded);
+    EXPECT_EQ(content, _serializerService->deserializeContentSnapshot(encoded.str()));
+    auto legacy = _serializerService->serializeContentSnapshot(content);
+    std::istringstream legacyInput(legacy, std::ios::binary);
+    auto spool = ContentSpool::fromSnapshot(legacyInput);
+    EXPECT_EQ(content, spool->readAll());
+    SimulationDesc simulation;
+    simulation._timestep = 123;
+    simulation._worldSize = {256, 256};
+    simulation._mainData = content;
+    auto oldFile = _testDirectory / "stream-reference.sim";
+    auto newFile = _testDirectory / "stream-new.sim";
+    ASSERT_TRUE(_serializerService->serializeSimulationToFiles(oldFile, simulation));
+    ASSERT_TRUE(_serializerService->serializeSimulationToFiles(newFile, simulation, source, simulation._statistics));
+    auto decompressed = [](std::filesystem::path const& path)
+    {
+        zstd::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(decompressed(oldFile), decompressed(newFile));
+    SimulationDesc metadata;
+    auto loaded = ContentSpool::fromSimulationFile(oldFile, metadata);
+    EXPECT_EQ(123, metadata._timestep);
+    EXPECT_TRUE(metadata._mainData.isEmpty());
+    EXPECT_EQ(content, loaded->readAll());
+    std::string cloudBytes;
+    ASSERT_TRUE(_serializerService->serializeSimulationToString(cloudBytes, simulation));
+    SimulationDesc cloudMetadata;
+    auto cloudSource = ContentSpool::fromSimulationString(cloudBytes, cloudMetadata);
+    EXPECT_TRUE(_descTestDataFactory->compare(content, cloudSource->readAll()));
+    EXPECT_EQ(123, cloudMetadata._timestep);
+    SimulationDesc normal;
+    ASSERT_TRUE(_serializerService->deserializeSimulationFromFiles(normal, newFile));
+    EXPECT_TRUE(_descTestDataFactory->compare(content, normal._mainData));
+}
+
+TEST_F(SerializerServiceTests, streamedSnapshotRejectsTruncationAndCanBeReadRepeatedly)
+{
+    auto content = ContentDesc().addObjects({ObjectDesc().id(1000001).type(FluidDesc().energy(17))});
+    DescContentSource source(content);
+    std::ostringstream encoded(std::ios::binary);
+    _serializerService->serializeContentSnapshot(source, encoded);
+    auto bytes = encoded.str();
+    std::istringstream input(bytes, std::ios::binary);
+    auto spool = ContentSpool::fromSnapshot(input);
+    EXPECT_EQ(content, spool->readAll());
+    EXPECT_EQ(content, spool->readAll());
+    bytes.resize(bytes.size() / 2);
+    std::istringstream truncated(bytes, std::ios::binary);
+    EXPECT_THROW(ContentSpool::fromSnapshot(truncated), std::exception);
 }

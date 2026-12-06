@@ -322,3 +322,11 @@ void McpController::addCommandLogEntry(std::string const& toolName, boost::json:
         _commandLog.pop_front();
     }
 }
+
+void McpController::applyStreamedSimulation(SimulationDesc simulation, std::shared_ptr<ContentSource> source)
+{
+    if (auto errorMessage = NewSimulationService::get().loadSimulation(std::move(simulation), std::nullopt, std::nullopt, std::nullopt, std::move(source)))
+    {
+        throw std::runtime_error(*errorMessage);
+    }
+}

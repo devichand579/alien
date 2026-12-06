@@ -34,7 +34,7 @@ case "${1:-}" in
     --gui|--quality-gui|--native-rt-gui)
         qualityMode="$1"
         shift
-        printf '%s\n' 'Starting the experimental desktop app. Editing and dragging operations are still being migrated.' \
+        printf '%s\n' 'Starting the experimental macOS desktop app. Editing and dragging controls are available.' \
             'The first launch downloads a startup simulation. F1 toggles the documentation window.'
         cd "$buildDir"
         if [[ "$qualityMode" == --quality-gui || "$qualityMode" == --native-rt-gui ]]; then
@@ -55,7 +55,8 @@ case "${1:-}" in
             printf '%s\n' 'Experimental lighting enabled. The guard stops ALIEN at 16 GiB, elevated system pressure, or 256 MiB of added swap.'
             exec python3 "$repoRoot/tools/run_macos_guarded.py" -- "$buildDir/alien" --no-interop "$@"
         fi
-        exec "$buildDir/alien" --no-interop "$@"
+        printf '%s\n' 'The guard stops ALIEN at 16 GiB, elevated system pressure, or 256 MiB of added swap.'
+        exec python3 "$repoRoot/tools/run_macos_guarded.py" -- "$buildDir/alien" --no-interop "$@"
         ;;
     '')
         export MTL_DEBUG_LAYER="${MTL_DEBUG_LAYER:-1}"

@@ -39,12 +39,15 @@ public:
 
     ContentDesc getSimulationData() override;
     void readSimulationData(std::function<void(ContentDesc const&)> const& reader) override;
+    void readContentSource(std::function<void(ContentSource const&)> const& reader) override;
     ContentDesc getSelectedSimulationData(bool includeClusters) override;
     ContentDesc getInspectedSimulationData(std::vector<uint64_t> objectIds) override;
 
     void addAndSelectSimulationData(ContentDesc&& dataToAdd) override;
     void setSimulationData(ContentDesc const& dataToUpdate) override;
     void setSimulationDataOwned(ContentDesc dataToUpdate) override;
+    void setContentSource(ContentSource const& source) override;
+    bool supportsStreamedContent() const override;
     void removeSelectedObjects(bool includeClusters) override;
     void relaxSelectedObjects(bool includeClusters) override;
     void uniformVelocitiesForSelectedObjects(bool includeClusters) override;

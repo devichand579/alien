@@ -289,6 +289,18 @@ namespace AlienMetal
             std::span<GenomeStateData const> genomeStates = {},
             std::span<std::uint64_t const> objectIds = {});
         void setScene(SceneBuffers buffers);
+        void appendScene(SceneBuffers buffers);
+        struct ImportSizes
+        {
+            UInt objects = 0, energies = 0, sensors = 0, attackers = 0, injectors = 0, muscles = 0;
+            UInt networks = 0, sensorStates = 0, entries = 0;
+        };
+        void reserveSceneImport(ImportSizes sizes);
+        void appendImportedScene(SceneBuffers buffers, std::span<UInt const> creatureIndices);
+        void setImportedConnections(UInt first, std::span<UInt const> counts, std::span<Connection const> connections);
+        void finishSceneImport();
+        void patchObject(std::uint64_t id, SceneBuffers buffers, bool updateCreature = false);
+        void injectGenome(SceneBuffers buffers, std::span<UInt const> creatures);
         void step(UInt numSteps = 1);
         void editSelectedEntities(std::span<UInt const> objects, std::span<UInt const> energies, SelectionEditData edit);
         void removeEntities(std::span<UInt const> objects, std::span<UInt const> energies);
@@ -342,6 +354,7 @@ namespace AlienMetal
         GridAnalysis analyzeGrid();
 
     private:
+        void appendSceneImpl(SceneBuffers buffers, bool reuseMetadata, std::span<UInt const> creatureIndices);
         struct Impl;
         std::unique_ptr<Impl> _impl;
     };

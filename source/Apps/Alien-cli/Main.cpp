@@ -1,3 +1,5 @@
+#include <Data/ContentSource.h>
+#include <Persister/Interface/ContentSpool.h>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -95,14 +97,26 @@ namespace
         return true;
     }
 
-    bool readSimulation(SimulationDesc& simData, std::string const& inputFilename)
+    bool readSimulation(SimulationDesc& simData, std::string const& inputFilename, std::shared_ptr<ContentSource>& source, bool streamed)
     {
         if (inputFilename.empty()) {
             ConsoleOutput::printError("No input file given.");
             return false;
         }
         auto startTimepoint = std::chrono::steady_clock::now();
-        if (!SerializerService::get().deserializeSimulationFromFiles(simData, inputFilename)) {
+        if (streamed)
+        {
+            try
+            {
+                source = ContentSpool::fromSimulationFile(inputFilename, simData);
+            }
+            catch (std::exception const& error)
+            {
+                ConsoleOutput::printError(std::string("Could not read from input files. ") + error.what());
+                return false;
+            }
+        }
+        else if (!SerializerService::get().deserializeSimulationFromFiles(simData, inputFilename)) {
             ConsoleOutput::printError("Could not read from input files.");
             return false;
         }
@@ -111,10 +125,17 @@ namespace
         return true;
     }
 
-    void initSimulation(SimulationFacade const& simulationFacade, SimulationDesc& simData, std::optional<uint64_t> timesteps)
+    void initSimulation(SimulationFacade const& simulationFacade, SimulationDesc& simData, std::optional<uint64_t> timesteps, std::shared_ptr<ContentSource> const& source)
     {
         simulationFacade->newSimulation(simData._timestep, simData._worldSize, simData._simulationParameters);
-        simulationFacade->setSimulationDataOwned(std::move(simData._mainData));
+        if (source)
+        {
+            simulationFacade->setContentSource(*source);
+        }
+        else
+        {
+            simulationFacade->setSimulationDataOwned(std::move(simData._mainData));
+        }
         simulationFacade->setStatisticsHistory(simData._statistics);
         simulationFacade->setRealTime(simData._realTime);
         ConsoleOutput::printStep("device", simulationFacade->getGpuName());
@@ -190,7 +211,7 @@ namespace
             .realTime(simulationFacade->getRealTime());
         auto const& history = simulationFacade->getStatisticsHistory();
         bool written = false;
-        simulationFacade->readSimulationData([&](ContentDesc const& content)
+        simulationFacade->readContentSource([&](ContentSource const& content)
         {
             std::lock_guard lock(history.getMutex());
             written = SerializerService::get().serializeSimulationToFiles(outputFilename, simData, content, history.getDataRef());
@@ -244,10 +265,12 @@ int main(int argc, char** argv)
         }
 
         SimulationDesc simData;
-        if (!readSimulation(simData, arguments.inputFilename)) {
+        std::shared_ptr<ContentSource> source;
+        if (!readSimulation(simData, arguments.inputFilename, source, simulationFacade->supportsStreamedContent())) {
             return 1;
         }
-        initSimulation(simulationFacade, simData, arguments.timesteps);
+        initSimulation(simulationFacade, simData, arguments.timesteps, source);
+        source.reset();
         // The worker owns the loaded data; release the redundant decoded input.
         simData._mainData = {};
         simData._statistics = {};

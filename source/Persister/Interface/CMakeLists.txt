@@ -1,5 +1,7 @@
 
 add_library(PersisterInterface
+    ContentSpool.h
+    ContentSpool.cpp
     ContentSnapshot.cpp
     ContentSnapshot.h
     Definitions.h

@@ -217,7 +217,7 @@ void MainLoopController::scheduleReadingAutosave()
         [](auto const& senderId) {
             return _PersisterFacade::get()->scheduleReadSimulation(
                 SenderInfo{.senderId = senderId, .wishResultData = true, .wishErrorInfo = true},
-                ReadSimulationRequestData{.filename = Const::AutosaveFile, .initSimulation = true});
+                ReadSimulationRequestData{.filename = Const::AutosaveFile, .initSimulation = true, .streamContent = _SimulationFacade::get()->supportsStreamedContent()});
         },
         [this](auto const& requestId) {
             auto const& data = _PersisterFacade::get()->fetchReadSimulationData(requestId);
@@ -260,23 +260,31 @@ void MainLoopController::scheduleDownloadingStartupSimulation(NetworkResourceRaw
                     .resourceName = resourceTO->resourceName,
                     .resourceVersion = resourceTO->version,
                     .resourceType = NetworkResourceType_Simulation,
-                    .downloadCache = BrowserWindow::get().getSimulationCache()});
+                    .downloadCache = BrowserWindow::get().getSimulationCache(),
+                    .streamContent = _SimulationFacade::get()->supportsStreamedContent()});
         },
         [this](auto const& requestId) {
             auto const& data = _PersisterFacade::get()->fetchDownloadNetworkResourcesData(requestId);
             auto const& deserializedSim = std::get<SimulationDesc>(data.resourceData);
             _loadedSimulationName = data.resourceName;
-            setupSimulation(deserializedSim);
+            setupSimulation(deserializedSim, data.contentSource);
             NewSimulationService::get().setOriginResourceId(data.resourceId);
             finishSimulationLoading(deserializedSim);
         },
         [this](auto const&) { setupEmptySimulation(); });
 }
 
-void MainLoopController::setupSimulation(SimulationDesc const& simulationDesc)
+void MainLoopController::setupSimulation(SimulationDesc const& simulationDesc, std::shared_ptr<ContentSource> const& contentSource)
 {
     _SimulationFacade::get()->newSimulation(simulationDesc._timestep, simulationDesc._worldSize, simulationDesc._simulationParameters);
-    _SimulationFacade::get()->setSimulationData(simulationDesc._mainData);
+    if (contentSource)
+    {
+        _SimulationFacade::get()->setContentSource(*contentSource);
+    }
+    else
+    {
+        _SimulationFacade::get()->setSimulationData(simulationDesc._mainData);
+    }
     _SimulationFacade::get()->setStatisticsHistory(simulationDesc._statistics);
     _SimulationFacade::get()->setRealTime(simulationDesc._realTime);
 }

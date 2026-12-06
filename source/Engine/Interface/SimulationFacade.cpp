@@ -1,6 +1,7 @@
 #include "SimulationFacade.h"
 
 #include <Data/Descs.h>
+#include <Data/ContentSource.h>
 
 SimulationFacade _SimulationFacade::_instance;
 
@@ -18,4 +19,18 @@ void _SimulationFacade::readSimulationData(std::function<void(ContentDesc const&
 void _SimulationFacade::setSimulationDataOwned(ContentDesc dataToUpdate)
 {
     setSimulationData(dataToUpdate);
+}
+
+void _SimulationFacade::readContentSource(std::function<void(ContentSource const&)> const& reader)
+{
+    readSimulationData([&](ContentDesc const& content)
+    {
+        DescContentSource source(content);
+        reader(source);
+    });
+}
+
+void _SimulationFacade::setContentSource(ContentSource const& source)
+{
+    setSimulationDataOwned(source.readAll());
 }

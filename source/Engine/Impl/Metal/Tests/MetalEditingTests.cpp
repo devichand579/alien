@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
+#include <Data/ContentSource.h>
+#include <Persister/Interface/ContentSnapshot.h>
 
+#include <array>
 #include <chrono>
+#include <cstring>
 #include <cmath>
 #include <thread>
 #include <limits>
@@ -350,4 +354,249 @@ TEST(MetalEditingTests, structuralRebuildKeepsSplitParticleOrderAndFutureRandomS
         EXPECT_FLOAT_EQ(a.at(i).velocity.y, b.at(i).velocity.y);
         EXPECT_FLOAT_EQ(a.at(i).energy, b.at(i).energy);
     }
+}
+
+TEST(MetalEditingTests, incrementalCreationRelocatesCellMetadataAndKeepsLargeWorldPositions)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {512, 512}, editingParameters());
+    auto memory = CellDesc().cellType(MemoryDesc().signalEntries({SignalEntryDesc().channels({0.25f, 0, 0, 0, 0, 0, 0, 0})}));
+    auto sensor = CellDesc().cellType(SensorDesc().autoTrigger(false));
+    auto genome = GenomeDesc().applyMetaMutations(false).genes({GeneDesc().nodes({NodeDesc().cellType(MemoryGenomeDesc()), NodeDesc()})});
+    ContentDesc original;
+    original.addCreature({ObjectDesc().id(1).pos({200, 200}).type(memory), ObjectDesc().id(2).pos({201, 200}).type(sensor)}, CreatureDesc(), genome);
+    original.addConnection(1, 2);
+    facade.setSimulationData(original);
+    auto before = facade.getSimulationData();
+    ContentDesc added;
+    added.addCreature({ObjectDesc().id(3).pos({450, 450}).type(memory), ObjectDesc().id(4).pos({451, 450}).type(sensor)}, CreatureDesc(), genome);
+    added.addConnection(3, 4);
+    facade.addAndSelectSimulationData(std::move(added));
+    auto selected = facade.getSelectedSimulationData(false);
+    ASSERT_EQ(2, selected._objects.size());
+    ASSERT_EQ(1, selected._creatures.size());
+    ASSERT_EQ(1, selected._genomes.size());
+    EXPECT_FLOAT_EQ(450, selected._objects.at(0)._pos.x);
+    EXPECT_FLOAT_EQ(450, selected._objects.at(0)._pos.y);
+    EXPECT_NE(before._creatures.at(0)._id, selected._creatures.at(0)._id);
+    EXPECT_NE(before._genomes.at(0)._id, selected._genomes.at(0)._id);
+    EXPECT_EQ(2, selected._genomes.at(0)._genes.at(0)._nodes.size());
+    EXPECT_FLOAT_EQ(0.25f, std::get<MemoryDesc>(selected._objects.at(0).getCellRef()._cellType)._signalEntries.at(0)._channels.at(0));
+    auto after = facade.getSimulationData();
+    EXPECT_EQ(before.getObjectRef(1), after.getObjectRef(1));
+    EXPECT_EQ(before.getObjectRef(2), after.getObjectRef(2));
+    EXPECT_NO_THROW(facade.calcTimesteps(7));
+    EXPECT_NO_THROW(facade.getSimulationData());
+}
+
+TEST(MetalEditingTests, incrementalInspectorReusesMemoryAndKeepsOtherSensorStreams)
+{
+    using namespace AlienMetal;
+    auto input = ContentDesc().addCreature({ObjectDesc().id(1).pos({200, 200}).type(CellDesc().cellType(SensorDesc().autoTrigger(false))),
+        ObjectDesc().id(2).pos({220, 220}).type(CellDesc().cellType(SensorDesc().autoTrigger(false)))});
+    auto config = MetalPhysicsSettingsConverter::convert({512, 512}, editingParameters());
+    MetalPhysics physics(config);
+    physics.setScene(MetalSceneConverter::toBuffers(input));
+    auto random = physics.getSensorRandomState(1);
+    auto patch = ContentDesc().addCreature({input._objects.at(0)}, input._creatures.at(0), input._genomes.at(0));
+    patch._objects.at(0).getCellRef()._cellType = MemoryDesc().signalEntries({SignalEntryDesc()});
+    physics.patchObject(1, MetalSceneConverter::toBuffers(patch));
+    auto entries = physics.getSceneView().signalEntries.size();
+    auto start = physics.getSceneView().signalCells[0].entryStart;
+    for (int iteration = 0; iteration < 4; ++iteration)
+    {
+        physics.patchObject(1, MetalSceneConverter::toBuffers(patch));
+        EXPECT_EQ(entries, physics.getSceneView().signalEntries.size());
+        EXPECT_EQ(start, physics.getSceneView().signalCells[0].entryStart);
+    }
+    auto after = physics.getSensorRandomState(1);
+    EXPECT_EQ(random.state, after.state);
+    EXPECT_EQ(random.increment, after.increment);
+    EXPECT_NO_THROW(physics.step());
+}
+
+TEST(MetalEditingTests, incrementalInjectionKeepsCellStateAndEnergyOrdering)
+{
+    using namespace AlienMetal;
+    auto input = ContentDesc().addCreature({ObjectDesc().id(1).pos({20, 20})});
+    input._energies = {EnergyDesc().id(100).pos({30, 30}).energy(10), EnergyDesc().id(101).pos({40, 40}).energy(20)};
+    MetalPhysics physics(MetalPhysicsSettingsConverter::convert({128, 128}, editingParameters()));
+    physics.setScene(MetalSceneConverter::toBuffers(input));
+    auto before = physics.getCellStates();
+    auto ids = physics.getEnergyIds();
+    ContentDesc injected;
+    injected._genomes.push_back(GenomeDesc().id(9000).genes({GeneDesc().nodes({NodeDesc(), NodeDesc()})}));
+    physics.injectGenome(MetalSceneConverter::toBuffers(injected), std::array<UInt, 1>{0});
+    auto after = physics.getCellStates();
+    ASSERT_EQ(before.size(), after.size());
+    EXPECT_EQ(0, std::memcmp(before.data(), after.data(), before.size() * sizeof(CellStateData)));
+    EXPECT_EQ(ids, physics.getEnergyIds());
+    EXPECT_EQ(9000, physics.getCreatureStates().at(0).genomeId);
+    EXPECT_NO_THROW(physics.step());
+}
+
+TEST(MetalEditingTests, streamedRestoreKeepsCrossBatchTopologyAndLiveCellMetadata)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(123, {512, 512}, editingParameters());
+    ContentDesc scene;
+    auto genome = GenomeDesc().id(9001).genes({GeneDesc().nodes({NodeDesc()})});
+    scene._genomes.push_back(genome);
+    scene._creatures.push_back(CreatureDesc().id(9000).genomeId(9001).numCells(2));
+    for (uint64_t i = 0; i < 2053; ++i)
+    {
+        scene._objects.push_back(ObjectDesc().id(i + 1).pos({float(i % 100) * 2 + 200, float(i / 100) * 2 + 200}).type(SolidDesc().energy(10)));
+    }
+    scene._objects.at(1023)._type = CellDesc().creatureId(9000).cellType(MemoryDesc());
+    scene._objects.at(1024)._type = CellDesc().creatureId(9000).cellType(SensorDesc());
+    scene.addConnection(1, 2053);
+    scene.addConnection(1024, 1025);
+    scene._energies = {EnergyDesc().id(8000).pos({450, 450}).energy(19), EnergyDesc().id(7000).pos({400, 400}).energy(17)};
+    facade.setSimulationDataOwned(std::move(scene));
+    auto expected = facade.getSimulationData();
+    std::shared_ptr<ContentSnapshot> snapshot;
+    facade.readContentSource([&](ContentSource const& source)
+    {
+        EXPECT_EQ(expected, source.readAll());
+        snapshot = ContentSnapshot::create(source);
+    });
+    auto source = snapshot->readSource();
+    ASSERT_EQ(2053, source->getNumObjects());
+    facade.calcTimesteps(2);
+    facade.setContentSource(*source);
+    EXPECT_EQ(125, facade.getCurrentTimestep());
+    EXPECT_EQ(expected, facade.getSimulationData());
+    EXPECT_NO_THROW(facade.calcTimesteps(3));
+    EXPECT_EQ(2053, facade.getSimulationData()._objects.size());
+}
+
+TEST(MetalEditingTests, streamedRestoreRejectsBadTopologyBeforeReplacingTheWorld)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(27, {128, 128}, editingParameters());
+    facade.setSimulationData(editingScene());
+    auto expected = facade.getSimulationData();
+    auto invalid = expected;
+    invalid._objects.at(0)._connections.at(0)._objectId = 999999;
+    DescContentSource source(invalid);
+    EXPECT_THROW(facade.setContentSource(source), std::invalid_argument);
+    EXPECT_EQ(expected, facade.getSimulationData());
+    EXPECT_EQ(27, facade.getCurrentTimestep());
+    EXPECT_THROW(facade.readContentSource([](ContentSource const&) { throw std::runtime_error("Consumer failed"); }), std::runtime_error);
+    EXPECT_EQ(expected, facade.getSimulationData());
+    EXPECT_NO_THROW(facade.calcTimesteps(2));
+}
+
+TEST(MetalEditingTests, streamedZeroIdGenomeCanBeSavedRestoredAndInspected)
+{
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(0, {256, 256}, editingParameters());
+    ContentDesc input;
+    input._genomes.push_back(GenomeDesc().id(0).genes({GeneDesc().nodes({NodeDesc()})}));
+    input._creatures.push_back(CreatureDesc().id(8).genomeId(0).numCells(1));
+    input._objects.push_back(ObjectDesc().id(7).pos({200, 200}).type(CellDesc().creatureId(8)));
+    facade.setSimulationData(input);
+    std::shared_ptr<ContentSnapshot> snapshot;
+    facade.readContentSource([&](ContentSource const& source) { snapshot = ContentSnapshot::create(source); });
+    auto source = snapshot->readSource();
+    facade.setContentSource(*source);
+    auto data = facade.getSimulationData();
+    ASSERT_EQ(1, data._objects.size());
+    auto changed = data._objects.at(0);
+    changed._color = 3;
+    EXPECT_NO_THROW(facade.changeCell({changed, {}, {}}));
+    EXPECT_EQ(3, facade.getSimulationData()._objects.at(0)._color);
+}
+
+TEST(MetalEditingTests, streamedRestoreRecoversThePreviousWorldAfterAnUploadFailure)
+{
+    class FailingSource final : public ContentSource
+    {
+    public:
+        explicit FailingSource(ContentDesc const& value) : source(value) {}
+        std::size_t getNumObjects() const override { return source.getNumObjects(); }
+        std::size_t getNumEnergies() const override { return source.getNumEnergies(); }
+        std::size_t getNumCreatures() const override { return source.getNumCreatures(); }
+        std::size_t getNumGenomes() const override { return source.getNumGenomes(); }
+        void forEachObject(std::function<void(ObjectDesc const&)> const& visitor) const override { source.forEachObject(visitor); }
+        void forEachCreature(std::function<void(CreatureDesc const&)> const& visitor) const override { source.forEachCreature(visitor); }
+        void forEachGenome(std::function<void(GenomeDesc const&)> const& visitor) const override { source.forEachGenome(visitor); }
+        void forEachEnergy(std::function<void(EnergyDesc const&)> const& visitor) const override
+        {
+            if (++energyReads == 3)
+            {
+                throw std::runtime_error("Injected read failure during upload");
+            }
+            source.forEachEnergy(visitor);
+        }
+        DescContentSource source;
+        mutable int energyReads = 0;
+    };
+    _SimulationFacadeImpl facade;
+    facade.newSimulation(123, {128, 128}, editingParameters());
+    facade.setSimulationData(editingScene());
+    auto previous = facade.getSimulationData();
+    auto changed = previous;
+    changed._objects.at(0)._color = 4;
+    FailingSource source(changed);
+    EXPECT_THROW(facade.setContentSource(source), std::runtime_error);
+    EXPECT_EQ(previous, facade.getSimulationData());
+    EXPECT_EQ(123, facade.getCurrentTimestep());
+    EXPECT_NO_THROW(facade.calcTimesteps(2));
+}
+
+TEST(MetalEditingTests, incrementalEditsPreserveOtherSensorsCachedDetectionTags)
+{
+    using namespace AlienMetal;
+    ContentDesc input;
+    input.addCreature({ObjectDesc().id(1).pos({30, 30}), ObjectDesc().id(2).pos({31, 30})});
+    input.addCreature({ObjectDesc().id(3).pos({34, 30})});
+    for (auto& creature : input._creatures)
+    {
+        creature._numCells = 30;
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        input._objects.at(i).getCellRef()._frontAngle = 0;
+        input._objects.at(i).getCellRef()._cellType = SensorDesc().autoTrigger(true).tagForAttackers(true).maxRange(40);
+    }
+    auto config = MetalPhysicsSettingsConverter::convert({128, 128}, editingParameters());
+    config.forceCellFunctionExecution = true;
+    MetalPhysics physics(config);
+    physics.setScene(MetalSceneConverter::toBuffers(input));
+    physics.step();
+    auto before = physics.getSensorDetections();
+    ASSERT_EQ(2 * SENSOR_TAG_LIMIT, before.size());
+    ASSERT_TRUE(std::ranges::any_of(before, [](auto const& tag) { return tag.targetCreatureIndex != INVALID_INDEX; }));
+    ContentDesc delta;
+    delta.addCreature({ObjectDesc().id(100).pos({80, 80})});
+    delta._objects.at(0).getCellRef()._cellType = SensorDesc().autoTrigger(true).tagForAttackers(true);
+    physics.appendScene(MetalSceneConverter::toBuffers(delta));
+    auto appended = physics.getSensorDetections();
+    ASSERT_EQ(3 * SENSOR_TAG_LIMIT, appended.size());
+    EXPECT_EQ(0, std::memcmp(before.data(), appended.data(), before.size() * sizeof(SensorDetectionData)));
+    ContentDesc replacement;
+    replacement._objects.push_back(ObjectDesc().id(1).pos({30, 30}).type(SolidDesc().energy(10)));
+    physics.patchObject(1, MetalSceneConverter::toBuffers(replacement));
+    auto after = physics.getSensorDetections();
+    ASSERT_EQ(2 * SENSOR_TAG_LIMIT, after.size());
+    EXPECT_EQ(0, std::memcmp(before.data() + SENSOR_TAG_LIMIT, after.data(), SENSOR_TAG_LIMIT * sizeof(SensorDetectionData)));
+    EXPECT_NO_THROW(physics.step());
+}
+
+TEST(MetalEditingTests, incrementalCreationRejectsIdsAlreadyUsedByTheOtherEntityKind)
+{
+    using namespace AlienMetal;
+    MetalPhysics physics(MetalPhysicsSettingsConverter::convert({128, 128}, editingParameters()));
+    auto input = editingScene();
+    physics.setScene(MetalSceneConverter::toBuffers(input));
+    ContentDesc object;
+    object._objects.push_back(ObjectDesc().id(4).pos({50, 50}).type(SolidDesc()));
+    EXPECT_THROW(physics.appendScene(MetalSceneConverter::toBuffers(object)), std::invalid_argument);
+    ContentDesc energy;
+    energy._energies.push_back(EnergyDesc().id(1).pos({60, 60}).energy(10));
+    EXPECT_THROW(physics.appendScene(MetalSceneConverter::toBuffers(energy)), std::invalid_argument);
+    EXPECT_EQ(3, physics.getSceneView().particles.size());
+    EXPECT_EQ(1, physics.getSceneView().energies.size());
+    EXPECT_NO_THROW(physics.step());
 }

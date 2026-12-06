@@ -19,6 +19,8 @@
 #include "SimulationParametersUpdateConfig.h"
 #include "StatisticsEntry.h"
 
+class ContentSource;
+
 class SimulationWorker
 {
 public:
@@ -36,6 +38,18 @@ public:
     virtual void setSyncSimulationWithRenderingRatio(int value) = 0;
     virtual ContentDesc getSimulationData(IntVector2D const& rectUpperLeft, IntVector2D const& rectLowerRight) = 0;
     virtual bool tryReadSimulationData(std::function<void(ContentDesc const&)> const&) { return false; }
+    virtual bool supportsStreamedContent() const
+    {
+        return false;
+    }
+    virtual bool trySetContentSource(ContentSource const&)
+    {
+        return false;
+    }
+    virtual bool tryReadContentSource(std::function<void(ContentSource const&)> const&)
+    {
+        return false;
+    }
     virtual ContentDesc getSelectedSimulationData(bool includeClusters) = 0;
     virtual ContentDesc getInspectedSimulationData(std::vector<uint64_t> objectsIds) = 0;
     virtual StatisticsHistory const& getStatisticsHistory() const = 0;

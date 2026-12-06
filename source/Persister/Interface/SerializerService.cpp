@@ -43,6 +43,29 @@
 /************************************************************************/
 namespace
 {
+    struct ContentArchiveView
+    {
+        ContentSource const* source = nullptr;
+        ContentSink* sink = nullptr;
+    };
+
+    struct SimulationArchiveView
+    {
+        SimulationDesc& metadata;
+        ContentArchiveView content;
+        StatisticsHistoryData const* statistics = nullptr;
+    };
+
+    template <typename T>
+    struct StreamingRecords
+    {
+        using Visitor = std::function<void(T const&)>;
+        std::size_t count = 0;
+        std::function<void(Visitor const&)> enumerate;
+        std::function<void(std::size_t)> begin;
+        Visitor consume;
+    };
+
     struct SimulationSaveView
     {
         SimulationDesc const& metadata;
@@ -1873,6 +1896,85 @@ namespace cereal
         scope.addDesc(Id_Desc_Genomes, description._genomes);
     }
     SPLIT_SERIALIZATION(ContentDesc)
+
+    template <class Archive, typename T>
+    void save(Archive& archive, StreamingRecords<T> const& records)
+    {
+        archive(make_size_tag(size_type(records.count)));
+        std::size_t count = 0;
+        records.enumerate([&](T const& value)
+        {
+            if (count++ >= records.count)
+            {
+                throw std::runtime_error("The simulation source emitted more records than declared");
+            }
+            archive(value);
+        });
+        if (count != records.count)
+        {
+            throw std::runtime_error("The simulation source emitted fewer records than declared");
+        }
+    }
+
+    template <class Archive, typename T>
+    void load(Archive& archive, StreamingRecords<T>& records)
+    {
+        if (!records.begin || !records.consume)
+        {
+            throw std::logic_error("The simulation stream has no record sink");
+        }
+        size_type count = 0;
+        archive(make_size_tag(count));
+        if (count > std::numeric_limits<uint32_t>::max())
+        {
+            throw std::length_error("The simulation record count exceeds the engine index range");
+        }
+        records.begin(std::size_t(count));
+        for (size_type i = 0; i < count; ++i)
+        {
+            T value;
+            archive(value);
+            records.consume(value);
+        }
+    }
+
+    template <class Archive>
+    void save(Archive& archive, ContentArchiveView const& view)
+    {
+        if (view.source == nullptr)
+        {
+            throw std::logic_error("The simulation stream has no content source");
+        }
+        auto const& source = *view.source;
+        StreamingRecords<ObjectDesc> objects{source.getNumObjects(), [&](auto const& visitor) { source.forEachObject(visitor); }, {}, {}};
+        StreamingRecords<EnergyDesc> energies{source.getNumEnergies(), [&](auto const& visitor) { source.forEachEnergy(visitor); }, {}, {}};
+        StreamingRecords<CreatureDesc> creatures{source.getNumCreatures(), [&](auto const& visitor) { source.forEachCreature(visitor); }, {}, {}};
+        StreamingRecords<GenomeDesc> genomes{source.getNumGenomes(), [&](auto const& visitor) { source.forEachGenome(visitor); }, {}, {}};
+        auto scope = getSerializationScope(SerializationTask::Save, archive);
+        scope.addDesc(Id_Desc_Objects, objects);
+        scope.addDesc(Id_Desc_Energies, energies);
+        scope.addDesc(Id_Desc_Creatures, creatures);
+        scope.addDesc(Id_Desc_Genomes, genomes);
+    }
+
+    template <class Archive>
+    void load(Archive& archive, ContentArchiveView& view)
+    {
+        if (view.sink == nullptr)
+        {
+            throw std::logic_error("The simulation stream has no content sink");
+        }
+        auto& sink = *view.sink;
+        StreamingRecords<ObjectDesc> objects{0, {}, [&](auto count) { sink.beginObjects(count); }, [&](auto const& value) { sink.object(value); }};
+        StreamingRecords<EnergyDesc> energies{0, {}, [&](auto count) { sink.beginEnergies(count); }, [&](auto const& value) { sink.energy(value); }};
+        StreamingRecords<CreatureDesc> creatures{0, {}, [&](auto count) { sink.beginCreatures(count); }, [&](auto const& value) { sink.creature(value); }};
+        StreamingRecords<GenomeDesc> genomes{0, {}, [&](auto count) { sink.beginGenomes(count); }, [&](auto const& value) { sink.genome(value); }};
+        auto scope = getSerializationScope(SerializationTask::Load, archive);
+        scope.addDesc(Id_Desc_Objects, objects);
+        scope.addDesc(Id_Desc_Energies, energies);
+        scope.addDesc(Id_Desc_Creatures, creatures);
+        scope.addDesc(Id_Desc_Genomes, genomes);
+    }
 }
 
 bool SerializerService::serializeSimulationToFiles(std::filesystem::path const& filename, SimulationDesc const& data) const
@@ -2777,6 +2879,19 @@ namespace
         }
         return result;
     }
+    StatisticsTimelines selectStatisticsTimelinesToSave(StatisticsHistoryData const& statistics, ContentSource const& content)
+    {
+        std::unordered_map<uint32_t, double> counts;
+        content.forEachCreature([&](CreatureDesc const& creature) { ++counts[uint32_t(creature._lineageId)]; });
+        StatisticsTimelines result;
+        result.overallTimeline = convertToTimeline(statistics.colors);
+        for (auto lineage : selectLineagesToSave(statistics.lineages, counts))
+        {
+            result.lineageTimelines.emplace(lineage, convertToTimeline(statistics.lineages.at(lineage)));
+        }
+        return result;
+    }
+
 }
 
 namespace cereal
@@ -2837,6 +2952,45 @@ namespace cereal
         loadSave(task, ar, data, data._mainData);
     }
     SPLIT_SERIALIZATION(SimulationDesc)
+
+    template <class Archive>
+    void save(Archive& archive, SimulationArchiveView const& view)
+    {
+        if (view.content.source == nullptr)
+        {
+            throw std::logic_error("The simulation archive has no content source");
+        }
+        auto& data = view.metadata;
+        auto content = view.content;
+        auto statistics = selectStatisticsTimelinesToSave(view.statistics ? *view.statistics : data._statistics, *content.source);
+        SimulationDesc defaults;
+        auto scope = getSerializationScope(SerializationTask::Save, archive);
+        scope.addMember(Id_Simulation_Timestep, data._timestep, defaults._timestep);
+        scope.addMember(Id_Simulation_RealTime, data._realTime, defaults._realTime);
+        scope.addMember(Id_Simulation_Zoom, data._zoom, defaults._zoom);
+        scope.addMember(Id_Simulation_Center, data._center, defaults._center);
+        scope.addMember(Id_Simulation_WorldSize, data._worldSize, defaults._worldSize);
+        scope.addDesc(Id_Simulation_SimulationParameters, data._simulationParameters);
+        scope.addDesc(Id_Simulation_Content, content);
+        scope.addDesc(Id_Simulation_Statistics, statistics);
+    }
+
+    template <class Archive>
+    void load(Archive& archive, SimulationArchiveView& view)
+    {
+        auto& data = view.metadata;
+        auto content = view.content;
+        SimulationDesc defaults;
+        auto scope = getSerializationScope(SerializationTask::Load, archive);
+        scope.addMember(Id_Simulation_Timestep, data._timestep, defaults._timestep);
+        scope.addMember(Id_Simulation_RealTime, data._realTime, defaults._realTime);
+        scope.addMember(Id_Simulation_Zoom, data._zoom, defaults._zoom);
+        scope.addMember(Id_Simulation_Center, data._center, defaults._center);
+        scope.addMember(Id_Simulation_WorldSize, data._worldSize, defaults._worldSize);
+        scope.addDesc(Id_Simulation_SimulationParameters, data._simulationParameters);
+        scope.addDesc(Id_Simulation_Content, content);
+        scope.addDesc(Id_Simulation_Statistics, data._statistics);
+    }
 
     template <class Archive>
     void save(Archive& ar, SimulationSaveView const& view)
@@ -2936,4 +3090,187 @@ bool SerializerService::unwrapGenome(GenomeDesc& output, ContentDesc& input) con
     }
     output = input._genomes.front();
     return true;
+}
+
+void SerializerService::serializeContentSnapshot(ContentSource const& content, std::ostream& output) const
+{
+    zstd::ostream stream(output, 1, 2);
+    cereal::BinaryOutputArchive archive(stream);
+    archive(ContentArchiveView{&content, nullptr});
+    stream.flush();
+    if (!stream || !output)
+    {
+        throw std::runtime_error("Could not finish writing the streamed simulation snapshot");
+    }
+}
+
+void SerializerService::deserializeContentSnapshot(ContentSink& sink, std::istream& input) const
+{
+    zstd::istream stream(input);
+    cereal::BinaryInputArchive archive(stream);
+    ContentArchiveView view{nullptr, &sink};
+    archive(view);
+}
+
+bool SerializerService::serializeSimulationToFiles(
+    std::filesystem::path const& filename, SimulationDesc const& metadata, ContentSource const& content, StatisticsHistoryData const& statistics) const
+{
+    try
+    {
+        if (filename.has_parent_path())
+        {
+            std::filesystem::create_directories(filename.parent_path());
+        }
+        zstd::ofstream stream(filename, std::ios::binary, zstd::DefaultCompressionLevel, zstd::recommendedWorkerCount());
+        if (!stream)
+        {
+            return false;
+        }
+        SerializationContext context;
+        {
+            cereal::PortableBinaryOutputArchive archive(stream);
+            archive(Const::ProgramVersion);
+            archive(SimulationArchiveView{const_cast<SimulationDesc&>(metadata), {&content, nullptr}, &statistics});
+        }
+        context.throwOnFailure();
+        stream.close();
+        return bool(stream);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool SerializerService::serializeSimulationToString(std::string& output, SimulationDesc const& metadata, ContentSource const& content,
+    StatisticsHistoryData const& statistics) const
+{
+    try
+    {
+        std::ostringstream bytes(std::ios::binary);
+        zstd::ostream stream(bytes, zstd::DefaultCompressionLevel, zstd::recommendedWorkerCount());
+        SerializationContext context;
+        {
+            cereal::PortableBinaryOutputArchive archive(stream);
+            archive(Const::ProgramVersion);
+            archive(SimulationArchiveView{const_cast<SimulationDesc&>(metadata), {&content, nullptr}, &statistics});
+        }
+        context.throwOnFailure();
+        stream.flush();
+        if (!stream || !bytes)
+        {
+            return false;
+        }
+        output = std::move(bytes).str();
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool SerializerService::deserializeSimulationToSink(SimulationDesc& metadata, ContentSink& sink, std::filesystem::path const& filename) const
+{
+    try
+    {
+        zstd::ifstream stream(filename, std::ios::binary);
+        if (!stream)
+        {
+            return false;
+        }
+        deserializeSimulationToSinkStream(metadata, sink, stream);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+void SerializerService::deserializeSimulationToSinkStream(SimulationDesc& metadata, ContentSink& sink, std::istream& stream) const
+{
+    cereal::PortableBinaryInputArchive archive(stream);
+    std::string version;
+    archive(version);
+    if (!VersionParserService::get().isVersionValid(version) || VersionParserService::get().isVersionOutdated(version))
+    {
+        throw std::runtime_error("Unsupported simulation version");
+    }
+    DeserializationContext context;
+    SimulationArchiveView view{metadata, {nullptr, &sink}};
+    archive(view);
+    context.throwOnFailure();
+    ParametersValidationService::get().validateAndCorrect({metadata._worldSize}, metadata._simulationParameters);
+}
+
+bool SerializerService::deserializeSimulationStringToSink(SimulationDesc& metadata, ContentSink& sink, std::string const& input) const
+{
+    try
+    {
+        std::istringstream bytes(input, std::ios::binary);
+        zstd::istream stream(bytes);
+        deserializeSimulationToSinkStream(metadata, sink, stream);
+        return true;
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+void SerializerService::serializeObjectRecord(ObjectDesc const& value, std::ostream& output) const
+{
+    cereal::BinaryOutputArchive archive(output);
+    archive(value);
+}
+
+ObjectDesc SerializerService::deserializeObjectRecord(std::istream& input) const
+{
+    cereal::BinaryInputArchive archive(input);
+    ObjectDesc value;
+    archive(value);
+    return value;
+}
+
+void SerializerService::serializeEnergyRecord(EnergyDesc const& value, std::ostream& output) const
+{
+    cereal::BinaryOutputArchive archive(output);
+    archive(value);
+}
+
+EnergyDesc SerializerService::deserializeEnergyRecord(std::istream& input) const
+{
+    cereal::BinaryInputArchive archive(input);
+    EnergyDesc value;
+    archive(value);
+    return value;
+}
+
+void SerializerService::serializeCreatureRecord(CreatureDesc const& value, std::ostream& output) const
+{
+    cereal::BinaryOutputArchive archive(output);
+    archive(value);
+}
+
+CreatureDesc SerializerService::deserializeCreatureRecord(std::istream& input) const
+{
+    cereal::BinaryInputArchive archive(input);
+    CreatureDesc value;
+    archive(value);
+    return value;
+}
+
+void SerializerService::serializeGenomeRecord(GenomeDesc const& value, std::ostream& output) const
+{
+    cereal::BinaryOutputArchive archive(output);
+    archive(value);
+}
+
+GenomeDesc SerializerService::deserializeGenomeRecord(std::istream& input) const
+{
+    cereal::BinaryInputArchive archive(input);
+    GenomeDesc value;
+    archive(value);
+    return value;
 }

@@ -386,6 +386,10 @@ if(TARGET Data)
         MetalStatisticsCollector.h
         MetalStatisticsEnergy.h
         MetalGeometrySource.cpp
+        MetalContentSource.h
+        MetalContentSource.cpp
+        MetalSceneImport.h
+        MetalSceneImport.cpp
         MetalGeometrySource.h
         MetalSelectionSource.h
         MetalEnergyOrder.h)

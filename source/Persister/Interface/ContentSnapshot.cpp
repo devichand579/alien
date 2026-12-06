@@ -8,6 +8,7 @@
 #include <streambuf>
 
 #include "SerializerService.h"
+#include "ContentSpool.h"
 
 namespace
 {
@@ -97,6 +98,11 @@ namespace
 
 std::unique_ptr<ContentSnapshot> ContentSnapshot::create(ContentDesc const& content, std::uint64_t maxBytes)
 {
+    return create(DescContentSource(content), maxBytes);
+}
+
+std::unique_ptr<ContentSnapshot> ContentSnapshot::create(ContentSource const& content, std::uint64_t maxBytes)
+{
     if (maxBytes > MAX_COMPRESSED_BYTES)
     {
         throw std::invalid_argument("Simulation snapshot limit exceeds the maximum compressed size.");
@@ -152,4 +158,18 @@ std::uint64_t ContentSnapshot::getSize() const
 std::filesystem::path ContentSnapshot::getPath() const
 {
     return _directory / "content.zst";
+}
+
+std::shared_ptr<ContentSource> ContentSnapshot::readSource() const
+{
+    if (std::filesystem::file_size(getPath()) != _size)
+    {
+        throw std::runtime_error("The saved simulation snapshot has an unexpected size");
+    }
+    std::ifstream input(getPath(), std::ios::binary);
+    if (!input)
+    {
+        throw std::runtime_error("Could not open the saved simulation snapshot");
+    }
+    return ContentSpool::fromSnapshot(input);
 }

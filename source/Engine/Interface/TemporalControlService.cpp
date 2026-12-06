@@ -1,5 +1,7 @@
 #include "TemporalControlService.h"
 
+#include <Data/ContentSource.h>
+
 #include <cmath>
 #include <ranges>
 
@@ -95,7 +97,7 @@ TemporalControlService::Snapshot TemporalControlService::createSnapshot() const
         result.timestep = facade->getCurrentTimestep();
         result.realTime = facade->getRealTime();
         result.parameters = facade->getSimulationParameters();
-        facade->readSimulationData([&](ContentDesc const& data)
+        facade->readContentSource([&](ContentSource const& data)
         {
             result.data = ContentSnapshot::create(data);
         });
@@ -133,10 +135,10 @@ void TemporalControlService::applySnapshot(Snapshot const& snapshot) const
     {
         facade->pauseSimulation();
     }
-    ContentDesc content;
+    std::shared_ptr<ContentSource> content;
     try
     {
-        content = snapshot.data->read();
+        content = snapshot.data->readSource();
     }
     catch (...)
     {
@@ -170,11 +172,21 @@ void TemporalControlService::applySnapshot(Snapshot const& snapshot) const
     }
 
     parameters.externalEnergy = origParameters.externalEnergy;
-    _SimulationFacade::get()->setCurrentTimestep(snapshot.timestep);
-    _SimulationFacade::get()->setRealTime(snapshot.realTime);
-    _SimulationFacade::get()->clear();
-    _SimulationFacade::get()->setSimulationDataOwned(std::move(content));
-    _SimulationFacade::get()->setSimulationParameters(parameters);
+    try
+    {
+        facade->setContentSource(*content);
+        facade->setSimulationParameters(parameters);
+        facade->setCurrentTimestep(snapshot.timestep);
+        facade->setRealTime(snapshot.realTime);
+    }
+    catch (...)
+    {
+        if (simRunning)
+        {
+            facade->runSimulation();
+        }
+        throw;
+    }
     if (simRunning) {
         _SimulationFacade::get()->runSimulation();
     }

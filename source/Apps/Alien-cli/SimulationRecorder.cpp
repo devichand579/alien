@@ -1,5 +1,7 @@
 #include "SimulationRecorder.h"
 
+#include <Data/ContentSource.h>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -207,8 +209,8 @@ void SimulationRecorder::writeCheckpoint(std::chrono::milliseconds elapsed)
     _metadata._simulationParameters = _facade->getSimulationParameters();
     auto const& history = _facade->getStatisticsHistory();
     bool written = false;
-    _facade->readSimulationData(
-        [&](ContentDesc const& content)
+    _facade->readContentSource(
+        [&](ContentSource const& content)
         {
             std::lock_guard lock(history.getMutex());
             written = SerializerService::get().serializeSimulationToFiles(pending, _metadata, content, history.getDataRef());

@@ -9,11 +9,11 @@ smooth large-world GUI rendering or hour-long stability.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saving and region queries still reconstruct the full description. |
+| Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saves now stream 1,024-object batches. Region queries and explicit legacy full-description APIs still materialize their requested data. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads and sensor state use packed slots and recycled birth slots. Sensor random streams follow those private slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
 | Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage; its per-object cache is compact and visible-only fields stay separate. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; broader GUI and hour-scale recording validation. |
 | Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. Three matched still views were compared with NVIDIA, and a 2.42-million-object camera run completed over seventeen minutes. | Hour-scale large-world validation, profiling of rebuild-heavy views, broader matched scenes, and motion comparisons. |
-| History and checkpoints | Undo and flashback stream compressed borrowed scene data to temporary files. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Restore still materializes a decoded world; larger GUI and long-duration checkpoint validation remain. |
+| History and checkpoints | Undo and flashback stream compressed GPU-backed object batches to temporary files. Restore validates disk-backed records and fills one GPU world in batches, retaining a disk rollback snapshot. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Larger GUI and long-duration checkpoint validation; persistent genome metadata and compact ID indices still scale with world size. |
 | Recording and analysis | Video queues at most four frames. macOS FFmpeg also limits conversion to one thread and video encoding to two threads. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, larger recording headroom, GUI recording stress, and bounded statistics-encoding scratch. |
 
 The subsequent [Mac preview package](macos-package.md) includes a native 16 GiB
@@ -24,9 +24,11 @@ The remaining public editing controls subsequently passed 40 focused checks,
 including 27 unchanged upstream editing tests and a split-particle state/order
 regression. A full 58-group pass preceded the final split-order fix; all six
 affected test groups passed again after it. Movement, dragging, topology edits, and the
-energy inspector use compact live buffers. Creation, the cell inspector, and
-genome injection still rebuild scene storage; eliminating their world-sized
-transient allocations remains open alongside the validation above.
+energy inspector use compact live buffers. Creation, the cell inspector, and genome injection now update only their changed
+payloads. Save/restore also avoids full CPU object descriptions and simultaneous
+old/new GPU worlds. The [incremental editing and persistence evidence](#incremental-editing-and-streamed-persistence)
+below records the new implementation and guarded large-scene checks; the broader
+GUI and duration validation above remains open.
 
 ## Compact rendering workspace
 
@@ -1194,3 +1196,97 @@ per run. Peak process footprint stayed about 4.65 GiB, with normal pressure and
 no added swap. The two-minute output included 21,240 streamed lineage records;
 a retained checkpoint reloaded and passed descriptor checksum restore checks.
 Million-object sustained GUI and high-quality recording validation remains open.
+
+
+## Incremental editing and streamed persistence
+
+Creation, inspector changes, and genome injection now update the existing Metal
+world. Creation uploads only the added objects and metadata; inspection replaces
+one object's planes while retaining its connections; injection uploads one genome
+and changes selected creatures' genome roots. Existing objects' random streams
+and unrelated sensor detection tags are retained. Capacity growth still replaces
+individual buffers, so these operations do not have a fixed total memory ceiling.
+They no longer require a complete CPU object description and a second GPU world.
+
+`readContentSource` exposes a synchronous, borrowed view of the live simulation.
+Objects are converted in batches of 1,024, including connections to objects outside
+the current batch. Normal GUI saves, CLI output and checkpoints, undo/flashback
+capture, local loads, startup loads, cloud saves/downloads, and agent-triggered loads
+use the streamed path on Metal. Statistics are borrowed while saving instead of
+copying the history. The cloud HTTP interface still holds one compressed request
+body in memory; it no longer requires an uncompressed CPU world on Metal. Existing portable simulation files and snapshot bytes remain
+compatible with the non-streaming readers.
+
+Loading decodes records to an owned disk spool. A replay validates IDs, metadata,
+cell state, and all connection targets before replacing the live world. Upload
+reserves object and specialized-function capacities once, then fills them in
+batches and restores cross-batch connections. The old GPU world is released before
+the replacement is allocated; a compressed disk snapshot permits recovery after
+an unexpected upload failure. This trades disk space and extra sequential reads
+for lower RAM peaks. Spools and rollback snapshots are removed when their owners
+are released normally. Restore retains the serialized descriptor state; the existing
+file formats do not capture every backend random generator, so identical future
+stochastic trajectories are not guaranteed. Genomes, persistent metadata, and compact ID indices still
+scale with world size; the implementation does not promise constant total RAM.
+
+Genome mutation growth also copies and releases replacement planes individually,
+rather than retaining every old plane until all growth copies and mutation work
+finish. This changes allocation lifetime, without disabling mutation operators.
+
+Guarded checks on the M5 Pro with 24 GiB memory use Metal API and shader validation:
+
+| Starting objects | Operations | Sampled process peak |
+| --- | --- | ---: |
+| 215,379 | Common and complex edits, save, restore, eight GPU steps | 1,448.7 MiB |
+| 806,537 | Common and complex edits, save, restore, eight GPU steps | 2,418.1 MiB |
+| 2,419,611 | Common and complex edits, save, restore, eight GPU steps | 6,410.9 MiB |
+
+The earlier 806,537-object editing-only check peaked at 3,208.0 MiB; the new check
+includes an additional save/restore cycle and two further GPU steps. These are
+single composite runs, not isolated kernel or sustained TPS benchmarks. All three
+stayed at normal system pressure and added no swap. The 806,537-object complex
+editing sequence took 192.3 ms in this check, compared with 4,274.5 ms previously;
+this includes inspector, injection, and creation rather than a live GUI FPS test.
+
+Focused regressions cover unchanged file bytes, old/new readers, downloaded
+simulation bytes, snapshot limits and truncation, connections across the 1,024-
+object boundary, large-world positions, metadata growth, reusable undo/flashback,
+recovery after an injected upload failure, and unaffected sensor caches. Local
+reports use the `streamed-*` prefix under
+`build-agent-tools/mac-package-validation/`. Larger-scene and complete-suite
+results are recorded after their checks finish; these short runs do not certify
+hour-long operation or CUDA/Metal stochastic equivalence.
+
+The 2,419,611-object check saved and restored 2,419,608 objects plus 42,379 energy
+particles, then completed two further GPU steps. The composite run took 336.9
+seconds, including disk replay and validation; this is not 336.9 seconds of
+continuous simulation. Its common edits took 774.5 ms and its inspector/injection/
+creation sequence took 428.7 ms. An earlier attempt stopped on warning pressure
+at 5,979.4 MiB during growth, without added swap. The successful retry used the
+sequential genome-growth change and ran without a concurrent Mac build, so the
+difference cannot be attributed solely to the code change. The 16 GiB process
+ceiling never overrides the system-pressure or swap guards.
+
+
+Final regression checks cover all 58 Mac CTest groups: the full run found only
+a CLI missing-input diagnostic regression, and the corrected CLI plus six other
+affected groups passed afterward. The focused editor suite now contains 49
+checks, including the 27 unchanged upstream editing cases. The full capture and
+saved-CUDA-reference comparison passed, as did rendering and video checks.
+The final affected runs also cover streamed cloud encoding with nonempty history.
+
+The same source files were rebuilt on `apache_proxy` using its NVIDIA RTX 4500
+Ada GPU. There, 2,294 engine tests, 19 interface tests, 203 persistence tests,
+and 42 MCP tests passed. Two parameterized energy cases were skipped; the engine
+suite also retains two disabled cases and persistence retains one disabled case.
+The source hashes matched the Mac worktree. These results establish regression
+coverage, not long-duration CUDA/Metal biological equivalence.
+
+
+An additional offline cloud-format check on 806,537 starting objects saved
+806,525 objects and 14,210 energy particles, restored the encoded world, and
+continued for two further GPU steps. Streamed 64-bit checksums of every object,
+energy, creature, and genome record matched before encoding, after decoding,
+and after GPU restore. It peaked at 2,433.9 MiB with normal pressure and no added
+swap. This validates the cloud codec without publishing a resource; reports use
+`streamed-806k-cloud-checksum`.

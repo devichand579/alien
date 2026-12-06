@@ -3137,6 +3137,287 @@ namespace AlienMetal
             }
         }
 
+        PhysicsSettings editValidationSettings() const
+        {
+            auto settings = configuration;
+            auto extent = UInt(std::ceil(std::max({128.0f, configuration.neighborRadius * 4, configuration.smoothingLength})));
+            settings.worldWidth = extent;
+            settings.worldHeight = extent;
+            settings.layers.clear();
+            settings.sources.clear();
+            return settings;
+        }
+
+        static UInt addEditCount(UInt count, std::uint64_t additional)
+        {
+            if (additional >= INVALID_INDEX || count >= INVALID_INDEX - additional)
+            {
+                throw std::length_error("Metal edit exceeds the storage index limit");
+            }
+            return count + UInt(additional);
+        }
+
+        void growEditBuffer(id<MTLBuffer> __strong& buffer, std::size_t bytes, std::size_t copied)
+        {
+            if (bytes <= buffer.length)
+            {
+                return;
+            }
+            auto replacement = makeBuffer(bytes);
+            std::memset(replacement.contents, 0, replacement.length);
+            if (copied != 0)
+            {
+                if (copied > buffer.length || copied > bytes)
+                {
+                    throw std::logic_error("Metal edit growth exceeds its source buffer");
+                }
+                std::memcpy(replacement.contents, buffer.contents, copied);
+            }
+            buffer = replacement;
+        }
+
+        template <typename T>
+        void growEditPlane(id<MTLBuffer> __strong& buffer, UInt previous, UInt required)
+        {
+            growEditBuffer(buffer, std::size_t(required) * sizeof(T), std::size_t(previous) * sizeof(T));
+        }
+
+        struct EditOffsets
+        {
+            UInt creatures;
+            UInt genomes;
+            UInt genes;
+            UInt nodes;
+            UInt genomeEntries;
+            UInt entries;
+        };
+
+        EditOffsets reserveEditMetadata(Impl const& added)
+        {
+            EditOffsets offsets{creatureCount, genomeCount, genomeGeneCount, genomeNodeCount, genomeEntryCount, signalEntryCount};
+            auto creatures = addEditCount(creatureCount, added.creatureCount);
+            auto genomes = addEditCount(genomeCount, added.genomeCount);
+            auto genes = addEditCount(genomeGeneCount, added.genomeGeneCount);
+            auto nodes = addEditCount(genomeNodeCount, added.genomeNodeCount);
+            auto entries = addEditCount(genomeEntryCount, added.genomeEntryCount);
+            auto signals = addEditCount(signalEntryCount, added.signalEntryCount);
+            growEditPlane<CreatureStateData>(creatureStates, creatureCount, creatures);
+            if (creatures > creatureCapacity)
+            {
+                growEditPlane<IndexRange>(sensorDetectionRanges, creatureCount, creatures);
+                growEditPlane<UInt>(sensorDetectionCounts, creatureCount, creatures);
+                growEditPlane<UInt>(sensorDetectionCursors, creatureCount, creatures);
+                creatureCapacity = creatures;
+            }
+            growEditPlane<GenomeStateData>(genomeStates, genomeCount, genomes);
+            growEditPlane<ConstructorGeneData>(constructorGenes, genomeGeneCount, genes);
+            growEditPlane<UInt>(geneNodeCounts, genomeGeneCount, genes);
+            growEditPlane<GenomeGeneData>(genomeGenes, genomeGeneCount, genes);
+            growEditPlane<ConstructorNodeData>(constructorNodes, genomeNodeCount, nodes);
+            growEditPlane<GenomeNodeTemplate>(genomeNodes, genomeNodeCount, nodes);
+            growEditPlane<SignalEntryData>(genomeEntries, genomeEntryCount, entries);
+            growEditPlane<SignalEntryData>(signalEntries, signalEntryCount, signals);
+            return offsets;
+        }
+
+        template <typename T>
+        static void copyEditPlane(id<MTLBuffer> target, UInt offset, id<MTLBuffer> source, UInt count)
+        {
+            if (count != 0)
+            {
+                std::memcpy(static_cast<T*>(target.contents) + offset, source.contents, std::size_t(count) * sizeof(T));
+            }
+        }
+
+        void appendEditMetadata(Impl const& added, EditOffsets offsets)
+        {
+            copyEditPlane<CreatureStateData>(creatureStates, offsets.creatures, added.creatureStates, added.creatureCount);
+            copyEditPlane<GenomeStateData>(genomeStates, offsets.genomes, added.genomeStates, added.genomeCount);
+            copyEditPlane<ConstructorGeneData>(constructorGenes, offsets.genes, added.constructorGenes, added.genomeGeneCount);
+            copyEditPlane<UInt>(geneNodeCounts, offsets.genes, added.geneNodeCounts, added.genomeGeneCount);
+            copyEditPlane<GenomeGeneData>(genomeGenes, offsets.genes, added.genomeGenes, added.genomeGeneCount);
+            copyEditPlane<ConstructorNodeData>(constructorNodes, offsets.nodes, added.constructorNodes, added.genomeNodeCount);
+            copyEditPlane<GenomeNodeTemplate>(genomeNodes, offsets.nodes, added.genomeNodes, added.genomeNodeCount);
+            copyEditPlane<SignalEntryData>(genomeEntries, offsets.genomeEntries, added.genomeEntries, added.genomeEntryCount);
+            copyEditPlane<SignalEntryData>(signalEntries, offsets.entries, added.signalEntries, added.signalEntryCount);
+            auto creatures = static_cast<CreatureStateData*>(creatureStates.contents);
+            for (UInt i = 0; i < added.creatureCount; ++i)
+            {
+                auto& creature = creatures[offsets.creatures + i];
+                creature.geneStart += offsets.genes;
+                nextLineageId = std::max(nextLineageId, creature.lineageId + 1);
+            }
+            auto genomes = static_cast<GenomeStateData*>(genomeStates.contents);
+            for (UInt i = 0; i < added.genomeCount; ++i)
+            {
+                auto& genome = genomes[offsets.genomes + i];
+                genome.geneStart += offsets.genes;
+                genome.nodeStart += offsets.nodes;
+                genome.entryStart += offsets.genomeEntries;
+            }
+            auto constructors = static_cast<ConstructorGeneData*>(constructorGenes.contents);
+            auto genes = static_cast<GenomeGeneData*>(genomeGenes.contents);
+            for (UInt i = 0; i < added.genomeGeneCount; ++i)
+            {
+                constructors[offsets.genes + i].nodeStart += offsets.nodes;
+                genes[offsets.genes + i].genomeStart += offsets.genes;
+            }
+            auto nodes = static_cast<GenomeNodeTemplate*>(genomeNodes.contents);
+            for (UInt i = 0; i < added.genomeNodeCount; ++i)
+            {
+                nodes[offsets.nodes + i].signal.entryStart += offsets.genomeEntries;
+            }
+            creatureCount += added.creatureCount;
+            genomeCount += added.genomeCount;
+            genomeGeneCount += added.genomeGeneCount;
+            genomeNodeCount += added.genomeNodeCount;
+            genomeEntryCount += added.genomeEntryCount;
+            signalEntryCount += added.signalEntryCount;
+            if (added.nextEntityId == 0)
+            {
+                nextEntityId = 0;
+            }
+            else if (nextEntityId != 0)
+            {
+                nextEntityId = std::max(nextEntityId, added.nextEntityId);
+            }
+            maxObjectId = std::max(maxObjectId, added.maxObjectId);
+        }
+
+        void reserveEditedRoles(UInt sensors, UInt attackers, UInt injectors, UInt muscles)
+        {
+            reserveCompactCapacity(sensors, sensorCapacity, (INVALID_INDEX - 1u) / SENSOR_TAG_LIMIT,
+                {{&sensorIndices, sizeof(UInt)}, {&sensorDetections, SENSOR_TAG_LIMIT * sizeof(SensorDetectionData)},
+                 {&sensorDetectionIndices, SENSOR_TAG_LIMIT * sizeof(UInt)}});
+            if (enableAttackers)
+            {
+                reserveCompactCapacity(attackers, attackerOutputCapacity, objectCapacity,
+                    {{&attackerCostParticles, sizeof(EnergyParticle)}, {&attackerCostMetadata, sizeof(EnergyMetadata)},
+                     {&attackerCostRandomOutput, sizeof(RandomState)}});
+            }
+            if (enableInjectors)
+            {
+                reserveCompactCapacity(injectors, injectorOutputCapacity, objectCapacity,
+                    {{&injectorCostParticles, sizeof(EnergyParticle)}, {&injectorCostMetadata, sizeof(EnergyMetadata)},
+                     {&injectorCostRandomOutput, sizeof(RandomState)}});
+            }
+            if (enableMuscles)
+            {
+                reserveCompactCapacity(muscles, muscleOutputCapacity, objectCapacity,
+                    {{&muscleCostParticles, sizeof(EnergyParticle)}, {&muscleCostMetadata, sizeof(EnergyMetadata)},
+                     {&muscleCostRandomOutput, sizeof(RandomState)}});
+            }
+        }
+
+        bool importingScene = false;
+        ImportSizes importSizes;
+
+        std::vector<UInt> editedSensorOrder() const
+        {
+            auto indices = static_cast<UInt const*>(sensorIndices.contents);
+            return {indices, indices + sensorCount};
+        }
+
+        void refreshEditedParticipants(std::span<UInt const> previous = {}, bool preserve = false, UInt resetSensor = INVALID_INDEX)
+        {
+            auto count = parameters.particleCount;
+            auto types = static_cast<ParticleProperties const*>(properties.contents);
+            auto signals = static_cast<SignalCellData const*>(signalCells.contents);
+            UInt sensors = 0, attackers = 0, injectors = 0, muscles = 0, senders = 0, receivers = 0, range = 0;
+            for (UInt i = 0; i < count; ++i)
+            {
+                if (types[i].type != CELL_PARTICLE)
+                {
+                    continue;
+                }
+                auto const& signal = signals[i];
+                sensors += signal.type == SIGNAL_SENSOR_CELL;
+                attackers += signal.type == SIGNAL_ATTACKER_CELL;
+                injectors += signal.type == SIGNAL_INJECTOR_CELL;
+                muscles += signal.type == SIGNAL_MUSCLE_CELL;
+                if (signal.type == SIGNAL_COMMUNICATOR_CELL)
+                {
+                    senders += signal.mode == COMMUNICATOR_SENDER;
+                    receivers += signal.mode != COMMUNICATOR_SENDER;
+                    range = std::max(range, signal.senderRange);
+                }
+            }
+            reserveEditedRoles(sensors, attackers, injectors, muscles);
+            std::vector<UInt> next;
+            next.reserve(sensors);
+            for (UInt i = 0; i < count; ++i)
+            {
+                if (types[i].type == CELL_PARTICLE && signals[i].type == SIGNAL_SENSOR_CELL)
+                {
+                    next.push_back(i);
+                }
+            }
+            auto tags = static_cast<SensorDetectionData*>(sensorDetections.contents);
+            auto relocate = [&](std::size_t index)
+            {
+                auto object = next.at(index);
+                auto found = std::ranges::lower_bound(previous, object);
+                auto destination = tags + index * SENSOR_TAG_LIMIT;
+                if (preserve && object != resetSensor && found != previous.end() && *found == object)
+                {
+                    auto rank = std::size_t(found - previous.begin());
+                    if (rank != index)
+                    {
+                        std::memmove(destination, tags + rank * SENSOR_TAG_LIMIT, SENSOR_TAG_LIMIT * sizeof(SensorDetectionData));
+                    }
+                }
+                else
+                {
+                    for (UInt j = 0; j < SENSOR_TAG_LIMIT; ++j)
+                    {
+                        destination[j] = {INVALID_INDEX, 0, 0, 0};
+                    }
+                }
+            };
+            if (next.size() >= previous.size())
+            {
+                for (std::size_t i = next.size(); i != 0; --i)
+                {
+                    relocate(i - 1);
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < next.size(); ++i)
+                {
+                    relocate(i);
+                }
+            }
+            std::copy(next.begin(), next.end(), static_cast<UInt*>(sensorIndices.contents));
+            sensorCount = sensors;
+            attackerCount = attackers;
+            injectorCount = injectors;
+            muscleCount = muscles;
+            communicationSenders = senders;
+            communicationReceivers = receivers;
+            communicationRange = range;
+            std::memset(sensorDetectionRanges.contents, 0, std::size_t(creatureCount) * sizeof(IndexRange));
+            std::memset(sensorDetectionCounts.contents, 0, std::size_t(creatureCount) * sizeof(UInt));
+            if (preserve && creatureCount != 0 && sensorCount != 0 && enableSensors)
+            {
+                auto forced = forceCellFunctionExecution;
+                forceCellFunctionExecution = true;
+                try
+                {
+                    auto commands = makeCommandBuffer();
+                    encodeSensorDetectionIndex(commands);
+                    complete(commands);
+                    forceCellFunctionExecution = forced;
+                }
+                catch (...)
+                {
+                    forceCellFunctionExecution = forced;
+                    throw;
+                }
+            }
+            hasRigidityResult = false;
+        }
+
         id<MTLCommandBuffer> makeCommandBuffer()
         {
             auto commands = [queue commandBuffer];
@@ -4835,23 +5116,28 @@ namespace AlienMetal
                           << " entry_capacity=" << newEntries << " growth_mib=" << double(growthBytes) / (1024 * 1024)
                           << " scratch_mib=" << double(scratchBytes) / (1024 * 1024) << std::endl;
             }
-            auto commands = makeCommandBuffer();
-            auto blit = [commands blitCommandEncoder];
-            if (blit == nil)
-            {
-                throw std::runtime_error("Could not create the Metal genome growth encoder");
-            }
             auto grow = [&](id<MTLBuffer> __strong& buffer, std::uint64_t required, UInt previous, std::size_t size)
             {
-                auto bytes = std::max(std::uint64_t(size), required * size);
-                if (bytes > buffer.length)
+                @autoreleasepool
                 {
-                    auto replacement = makeBuffer(std::size_t(bytes));
-                    if (previous != 0)
+                    auto bytes = std::max(std::uint64_t(size), required * size);
+                    if (bytes > buffer.length)
                     {
-                        [blit copyFromBuffer:buffer sourceOffset:0 toBuffer:replacement destinationOffset:0 size:std::size_t(previous) * size];
+                        auto replacement = makeBuffer(std::size_t(bytes));
+                        if (previous != 0)
+                        {
+                            auto growth = makeCommandBuffer();
+                            auto blit = [growth blitCommandEncoder];
+                            if (blit == nil)
+                            {
+                                throw std::runtime_error("Could not create the Metal genome growth encoder");
+                            }
+                            [blit copyFromBuffer:buffer sourceOffset:0 toBuffer:replacement destinationOffset:0 size:std::size_t(previous) * size];
+                            [blit endEncoding];
+                            complete(growth);
+                        }
+                        buffer = replacement;
                     }
-                    buffer = replacement;
                 }
             };
             grow(genomeStates, newGenomes, genomeCount, sizeof(GenomeStateData));
@@ -4861,7 +5147,7 @@ namespace AlienMetal
             grow(constructorNodes, newNodes, genomeNodeCount, sizeof(ConstructorNodeData));
             grow(genomeNodes, newNodes, genomeNodeCount, sizeof(GenomeNodeTemplate));
             grow(genomeEntries, newEntries, genomeEntryCount, sizeof(SignalEntryData));
-            [blit endEncoding];
+            auto commands = makeCommandBuffer();
             GenomeAllocationParameters arguments{
                 parameters.particleCount,
                 creatureCount,
@@ -5787,6 +6073,661 @@ namespace AlienMetal
                 genomeEntries,
                 genomeStates,
                 objectIds);
+        }
+    }
+
+    void MetalPhysics::appendScene(SceneBuffers buffers)
+    {
+        appendSceneImpl(std::move(buffers), false, {});
+    }
+
+    void MetalPhysics::appendImportedScene(SceneBuffers buffers, std::span<UInt const> creatures)
+    {
+        if (!_impl->importingScene)
+        {
+            throw std::logic_error("No Metal scene import is active");
+        }
+        appendSceneImpl(std::move(buffers), true, creatures);
+    }
+
+    void MetalPhysics::appendSceneImpl(SceneBuffers buffers, bool reuseMetadata, std::span<UInt const> creatureIndices)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto oldSensors = reuseMetadata ? std::vector<UInt>{} : state.editedSensorOrder();
+            std::vector<Float2> positions;
+            positions.reserve(buffers.particles.size());
+            for (auto const& particle : buffers.particles)
+            {
+                positions.push_back(particle.position);
+            }
+            std::vector<Float2> energyPositions;
+            energyPositions.reserve(buffers.energies.size());
+            for (auto const& energy : buffers.energies)
+            {
+                energyPositions.push_back(energy.position);
+            }
+            MetalPhysics staging(state.editValidationSettings());
+            staging.setScene(std::move(buffers));
+            auto& added = *staging._impl;
+            auto count = added.parameters.particleCount;
+            auto first = state.parameters.particleCount;
+            auto nextCount = Impl::addEditCount(first, count);
+            auto nextEnergies = Impl::addEditCount(state.energyCount, added.energyCount);
+            if (!state.usesConnectionSlots() || nextCount > (INVALID_INDEX - 1u) / CONNECTION_LIMIT)
+            {
+                throw std::invalid_argument("Incremental Metal creation requires mutable connection slots within the index limit");
+            }
+            auto checkIds = [&]<typename Existing, typename Incoming>(id<MTLBuffer> oldBuffer, UInt oldCount, id<MTLBuffer> newBuffer, UInt newCount)
+            {
+                std::unordered_set<UInt64> ids;
+                auto incoming = static_cast<Incoming const*>(newBuffer.contents);
+                for (UInt i = 0; i < newCount; ++i)
+                {
+                    if (state.nextEntityId == 0 || incoming[i].id < state.nextEntityId)
+                    {
+                        ids.insert(incoming[i].id);
+                    }
+                }
+                if (!ids.empty())
+                {
+                    auto existing = static_cast<Existing const*>(oldBuffer.contents);
+                    for (UInt i = 0; i < oldCount; ++i)
+                    {
+                        if (ids.contains(existing[i].id))
+                        {
+                            throw std::invalid_argument("Incremental Metal creation contains an existing entity ID");
+                        }
+                    }
+                }
+            };
+            if (!reuseMetadata)
+            {
+                checkIds.template operator()<ObjectEnergy, ObjectEnergy>(state.objectEnergies, first, added.objectEnergies, count);
+                checkIds.template operator()<EnergyMetadata, EnergyMetadata>(state.energyMetadata, state.energyCount, added.energyMetadata, added.energyCount);
+                checkIds.template operator()<EnergyMetadata, ObjectEnergy>(state.energyMetadata, state.energyCount, added.objectEnergies, count);
+                checkIds.template operator()<ObjectEnergy, EnergyMetadata>(state.objectEnergies, first, added.energyMetadata, added.energyCount);
+                checkIds.template operator()<CreatureStateData, CreatureStateData>(state.creatureStates, state.creatureCount, added.creatureStates, added.creatureCount);
+                checkIds.template operator()<GenomeStateData, GenomeStateData>(state.genomeStates, state.genomeCount, added.genomeStates, added.genomeCount);
+            }
+            else
+            {
+                if (creatureIndices.size() != added.creatureCount || nextCount > state.importSizes.objects || nextEnergies > state.importSizes.energies)
+                {
+                    throw std::invalid_argument("The Metal import chunk exceeds its validated counts");
+                }
+                auto old = static_cast<CreatureStateData const*>(state.creatureStates.contents);
+                auto incoming = static_cast<CreatureStateData const*>(added.creatureStates.contents);
+                for (UInt i = 0; i < added.creatureCount; ++i)
+                {
+                    auto destination = creatureIndices[i];
+                    if (destination >= state.creatureCount || old[destination].id != incoming[i].id || old[destination].genomeId != incoming[i].genomeId)
+                    {
+                        throw std::invalid_argument("The Metal import chunk has inconsistent creature metadata");
+                    }
+                }
+            }
+            state.reserveObjectCapacity(count);
+            state.reserveEnergyCapacity(nextEnergies);
+            Impl::EditOffsets offsets{};
+            if (reuseMetadata)
+            {
+                offsets.entries = state.signalEntryCount;
+                state.growEditPlane<SignalEntryData>(state.signalEntries, state.signalEntryCount,
+                    Impl::addEditCount(state.signalEntryCount, added.signalEntryCount));
+            }
+            else
+            {
+                offsets = state.reserveEditMetadata(added);
+            }
+            auto source = staging.getSceneView();
+            UInt networks = 0;
+            UInt sensors = 0;
+            for (UInt i = 0; i < count; ++i)
+            {
+                networks += source.neuralNetworkIndices[i] != 0;
+                sensors += source.sensorCellIndices[i] >= PACKED_CELL_SHARED_SLOTS;
+            }
+            state.reserveEditedRoles(Impl::addEditCount(state.sensorCount, added.sensorCount), Impl::addEditCount(state.attackerCount, added.attackerCount),
+                Impl::addEditCount(state.injectorCount, added.injectorCount), Impl::addEditCount(state.muscleCount, added.muscleCount));
+            state.reserveSensorStateStorage(state.objectCapacity, sensors);
+            state.reserveBirthNeuralNetworks(networks);
+            auto neuralSlots = static_cast<UInt const*>(state.birthNeuralNetworkIndices.contents);
+            auto sensorHeader = static_cast<PackedCellStorageHeader*>(state.sensorCells.contents);
+            auto sensorSlots = reinterpret_cast<UInt*>(sensorHeader + 1);
+            auto sensorData = reinterpret_cast<SensorCellData*>(static_cast<UInt*>(state.sensorCells.contents) + sensorHeader->dataOffsetWords);
+            auto sensorRandom = static_cast<RandomState*>(state.sensorRandomStates.contents);
+            auto oldSensorHeader = static_cast<PackedCellStorageHeader const*>(added.sensorCells.contents);
+            auto oldSensorRandom = static_cast<RandomState const*>(added.sensorRandomStates.contents);
+            auto particleData = static_cast<Particle*>(state.particles.contents);
+            auto connectionData = static_cast<Connection*>(state.connections.contents);
+            auto properties = static_cast<ParticleProperties*>(state.properties.contents);
+            auto energies = static_cast<ObjectEnergy*>(state.objectEnergies.contents);
+            auto cells = static_cast<CellStateData*>(state.cellStates.contents);
+            auto neural = static_cast<NeuralStateData*>(state.neuralStates.contents);
+            auto neuralIndices = static_cast<UInt*>(state.neuralNetworkIndices.contents);
+            auto neuralData = static_cast<NeuralNetworkData*>(state.neuralNetworks.contents);
+            auto signals = static_cast<SignalCellData*>(state.signalCells.contents);
+            auto muscles = static_cast<MuscleCellData*>(state.muscleCells.contents);
+            if (reuseMetadata)
+            {
+                Impl::copyEditPlane<SignalEntryData>(state.signalEntries, offsets.entries, added.signalEntries, added.signalEntryCount);
+                state.signalEntryCount += added.signalEntryCount;
+                if (state.nextEntityId != 0)
+                {
+                    state.nextEntityId = added.nextEntityId == 0 ? 0 : std::max(state.nextEntityId, added.nextEntityId);
+                }
+                state.maxObjectId = std::max(state.maxObjectId, added.maxObjectId);
+            }
+            else
+            {
+                state.appendEditMetadata(added, offsets);
+            }
+            UInt network = 0;
+            for (UInt i = 0; i < count; ++i)
+            {
+                auto destination = first + i;
+                auto particle = source.particles[i];
+                auto wrap = [](float v, float size) { auto value = std::fmod(v, size); return value < 0 ? value + size : value; };
+                particle.position = {wrap(positions.at(i).x, state.parameters.worldSize.x), wrap(positions.at(i).y, state.parameters.worldSize.y)};
+                particle.connectionStart = destination * CONNECTION_LIMIT;
+                particleData[destination] = particle;
+                std::fill_n(connectionData + particle.connectionStart, CONNECTION_LIMIT, Connection{});
+                for (UInt j = 0; j < particle.connectionCount; ++j)
+                {
+                    auto connection = source.connections[source.particles[i].connectionStart + j];
+                    connection.particleIndex += first;
+                    connectionData[particle.connectionStart + j] = connection;
+                }
+                properties[destination] = source.properties[i];
+                energies[destination] = source.objectEnergies[i];
+                cells[destination] = source.cellStates[i];
+                if (cells[destination].creatureIndex != INVALID_INDEX)
+                {
+                    cells[destination].creatureIndex = reuseMetadata ? creatureIndices[cells[destination].creatureIndex] : cells[destination].creatureIndex + offsets.creatures;
+                }
+                if (cells[destination].constructorOffspringIndex != INVALID_INDEX)
+                {
+                    cells[destination].constructorOffspringIndex = reuseMetadata ? creatureIndices[cells[destination].constructorOffspringIndex] : cells[destination].constructorOffspringIndex + offsets.creatures;
+                }
+                neural[destination] = source.neuralStates[i];
+                auto slot = source.neuralNetworkIndices[i] == 0 ? 0 : neuralSlots[network++];
+                neuralIndices[destination] = slot;
+                if (slot != 0)
+                {
+                    neuralData[slot] = source.getNeuralNetwork(i);
+                }
+                auto sensor = source.sensorCellIndices[i];
+                if (sensor >= PACKED_CELL_SHARED_SLOTS)
+                {
+                    auto target = state.freeSensorStateIndices.empty() ? sensorHeader->slotCount++ : state.freeSensorStateIndices.back();
+                    if (!state.freeSensorStateIndices.empty())
+                    {
+                        state.freeSensorStateIndices.pop_back();
+                    }
+                    sensorData[target] = source.getSensorCell(i);
+                    if (state.enableSensors && sensor < oldSensorHeader->slotCount)
+                    {
+                        sensorRandom[target] = oldSensorRandom[sensor];
+                    }
+                    sensor = target;
+                }
+                sensorSlots[destination] = sensor;
+                signals[destination] = source.signalCells[i];
+                signals[destination].entryStart += offsets.entries;
+                muscles[destination] = source.muscleCells[i];
+                auto initialize = [&](id<MTLBuffer> target, id<MTLBuffer> original)
+                {
+                    if (target.length >= std::size_t(destination + 1) * sizeof(RandomState) && original.length >= std::size_t(i + 1) * sizeof(RandomState))
+                    {
+                        static_cast<RandomState*>(target.contents)[destination] = static_cast<RandomState const*>(original.contents)[i];
+                    }
+                };
+                initialize(state.randomStates, added.randomStates);
+                initialize(state.radiationRandomStates, added.radiationRandomStates);
+                initialize(state.removalRandomStates, added.removalRandomStates);
+                initialize(state.attackerRandomStates, added.attackerRandomStates);
+                initialize(state.injectorRandomStates, added.injectorRandomStates);
+                initialize(state.muscleRandomStates, added.muscleRandomStates);
+                static_cast<RandomState*>(state.randomStates.contents)[destination] = makeRandom(state.randomSeed, destination);
+                if (state.enableRadiation)
+                {
+                    auto id = energies[destination].id;
+                    static_cast<RandomState*>(state.radiationRandomStates.contents)[destination] =
+                        makeRandom(state.randomSeed ^ id ^ 0x9e3779b97f4a7c15ull, destination);
+                }
+                auto clearResult = [&]<typename T>(id<MTLBuffer> buffer)
+                {
+                    if (buffer.length >= std::size_t(destination + 1) * sizeof(T))
+                    {
+                        static_cast<T*>(buffer.contents)[destination] = {};
+                    }
+                };
+                clearResult.template operator()<AttackerResult>(state.attackerResults);
+                clearResult.template operator()<InjectorResult>(state.injectorResults);
+                clearResult.template operator()<MuscleResult>(state.muscleResults);
+                static_cast<float*>(state.densities.contents)[destination] = 1;
+                static_cast<UInt*>(state.forceDecayFlags.contents)[destination] = 0;
+                state.liveConnectionCount += particle.connectionCount;
+            }
+            Impl::copyEditPlane<EnergyParticle>(state.energyParticles, state.energyCount, added.energyParticles, added.energyCount);
+            Impl::copyEditPlane<EnergyMetadata>(state.energyMetadata, state.energyCount, added.energyMetadata, added.energyCount);
+            Impl::copyEditPlane<RandomState>(state.energyRandomStates, state.energyCount, added.energyRandomStates, added.energyCount);
+            auto energyData = static_cast<EnergyParticle*>(state.energyParticles.contents);
+            for (UInt i = 0; i < added.energyCount; ++i)
+            {
+                auto wrap = [](float value, float size) { auto result = std::fmod(value, size); return result < 0 ? result + size : result; };
+                energyData[state.energyCount + i].position = {wrap(energyPositions.at(i).x, state.parameters.worldSize.x),
+                    wrap(energyPositions.at(i).y, state.parameters.worldSize.y)};
+            }
+            state.parameters.particleCount = nextCount;
+            state.parameters.connectionCount = nextCount * CONNECTION_LIMIT;
+            state.parameters.fusionCandidateCapacity = state.enableFusion ? 1000 + nextCount / 2 : 0;
+            state.energyCount = nextEnergies;
+            if (reuseMetadata)
+            {
+                auto indices = static_cast<UInt*>(state.sensorIndices.contents);
+                for (UInt i = 0; i < count; ++i)
+                {
+                    if (source.properties[i].type == CELL_PARTICLE && source.signalCells[i].type == SIGNAL_SENSOR_CELL)
+                    {
+                        indices[state.sensorCount++] = first + i;
+                    }
+                }
+                state.attackerCount += added.attackerCount;
+                state.injectorCount += added.injectorCount;
+                state.muscleCount += added.muscleCount;
+            }
+            else
+            {
+                state.scanLevels = state.makeScanLevels(nextCount);
+                state.energyScanLevels = state.makeScanLevels(nextEnergies);
+                state.sensorDetectionScanLevels = state.makeScanLevels(state.creatureCount);
+                state.refreshEditedParticipants(oldSensors, true);
+                if (nextCount != 0)
+                {
+                    state.rebuildIncomingConnections();
+                }
+            }
+            if (state.profileSteps)
+            {
+                std::clog << "metal_incremental_creation objects=" << count << " energies=" << added.energyCount
+                          << " genomes=" << added.genomeCount << " full_scene_rebuild=0\n";
+            }
+        }
+    }
+
+    void MetalPhysics::reserveSceneImport(ImportSizes sizes)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            if (state.parameters.particleCount != 0 || state.energyCount != 0 || state.importingScene)
+            {
+                throw std::logic_error("A Metal scene import requires empty object and energy storage");
+            }
+            state.reserveObjectCapacity(sizes.objects);
+            state.reserveEnergyCapacity(sizes.energies);
+            state.reserveEditedRoles(sizes.sensors, sizes.attackers, sizes.injectors, sizes.muscles);
+            state.reserveSensorStateStorage(state.objectCapacity, sizes.sensorStates);
+            auto networks = Impl::addEditCount(state.neuralNetworkCount, sizes.networks);
+            state.growEditPlane<NeuralNetworkData>(state.neuralNetworks, state.neuralNetworkCount, networks);
+            state.neuralNetworkCapacity = std::max(state.neuralNetworkCapacity, networks);
+            state.growEditPlane<SignalEntryData>(state.signalEntries, state.signalEntryCount, sizes.entries);
+            state.scanLevels = state.makeScanLevels(sizes.objects);
+            state.energyScanLevels = state.makeScanLevels(sizes.energies);
+            state.sensorDetectionScanLevels = state.makeScanLevels(state.creatureCount);
+            state.importSizes = sizes;
+            state.importingScene = true;
+        }
+    }
+
+    void MetalPhysics::setImportedConnections(UInt first, std::span<UInt const> counts, std::span<Connection const> connections)
+    {
+        auto& state = *_impl;
+        if (!state.importingScene || std::uint64_t(first) + counts.size() > state.parameters.particleCount
+            || connections.size() != counts.size() * CONNECTION_LIMIT)
+        {
+            throw std::invalid_argument("The Metal import connection batch has invalid dimensions");
+        }
+        auto target = static_cast<Connection*>(state.connections.contents);
+        auto particles = static_cast<Particle*>(state.particles.contents);
+        for (std::size_t i = 0; i < counts.size(); ++i)
+        {
+            if (counts[i] > CONNECTION_LIMIT)
+            {
+                throw std::invalid_argument("The Metal import connection count exceeds the limit");
+            }
+            for (UInt j = 0; j < counts[i]; ++j)
+            {
+                auto const& value = connections[i * CONNECTION_LIMIT + j];
+                if (value.particleIndex >= state.parameters.particleCount || !std::isfinite(value.distance) || value.distance < 0
+                    || !std::isfinite(value.angleFromPrevious) || value.angleFromPrevious < 0)
+                {
+                    throw std::invalid_argument("The Metal import contains an invalid connection");
+                }
+            }
+        }
+        for (std::size_t i = 0; i < counts.size(); ++i)
+        {
+            auto& particle = particles[first + i];
+            particle.connectionStart = (first + UInt(i)) * CONNECTION_LIMIT;
+            particle.connectionCount = counts[i];
+            std::copy_n(connections.data() + i * CONNECTION_LIMIT, CONNECTION_LIMIT, target + particle.connectionStart);
+        }
+    }
+
+    void MetalPhysics::finishSceneImport()
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            if (!state.importingScene || state.parameters.particleCount != state.importSizes.objects || state.energyCount != state.importSizes.energies)
+            {
+                throw std::runtime_error("The Metal scene import is incomplete");
+            }
+            state.refreshEditedParticipants();
+            state.liveConnectionCount = 0;
+            auto particles = static_cast<Particle const*>(state.particles.contents);
+            for (UInt i = 0; i < state.parameters.particleCount; ++i)
+            {
+                state.liveConnectionCount += particles[i].connectionCount;
+            }
+            state.rebuildIncomingConnections();
+            state.importingScene = false;
+        }
+    }
+
+    void MetalPhysics::patchObject(std::uint64_t id, SceneBuffers buffers, bool updateCreature)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            auto oldSensors = state.editedSensorOrder();
+            auto current = getSceneView();
+            auto found = std::ranges::find(current.objectEnergies, id, &ObjectEnergy::id);
+            if (found == current.objectEnergies.end())
+            {
+                return;
+            }
+            auto index = UInt(found - current.objectEnergies.begin());
+            if (buffers.particles.size() != 1)
+            {
+                throw std::invalid_argument("Metal cell editing requires exactly one object");
+            }
+            auto position = buffers.particles.at(0).position;
+            MetalPhysics staging(state.editValidationSettings());
+            staging.setScene(std::move(buffers));
+            auto& added = *staging._impl;
+            auto source = staging.getSceneView();
+            if (source.particles.size() != 1 || source.objectEnergies[0].id != id || added.energyCount != 0 || added.creatureCount > 1)
+            {
+                throw std::invalid_argument("Metal cell editing has an invalid object or metadata context");
+            }
+            UInt targetCreature = INVALID_INDEX;
+            bool newCreature = false;
+            bool newGenome = false;
+            UInt genomeIndex = INVALID_INDEX;
+            auto creatureData = static_cast<CreatureStateData*>(state.creatureStates.contents);
+            if (source.properties[0].type == CELL_PARTICLE)
+            {
+                auto const& incoming = source.creatureStates[source.cellStates[0].creatureIndex];
+                for (UInt i = 0; i < state.creatureCount; ++i)
+                {
+                    if (creatureData[i].id == incoming.id)
+                    {
+                        targetCreature = i;
+                        break;
+                    }
+                }
+                newCreature = targetCreature == INVALID_INDEX;
+                if (newCreature)
+                {
+                    targetCreature = state.creatureCount;
+                    auto genomes = static_cast<GenomeStateData const*>(state.genomeStates.contents);
+                    for (UInt i = 0; i < state.genomeCount; ++i)
+                    {
+                        if (genomes[i].id == incoming.genomeId)
+                        {
+                            genomeIndex = i;
+                            break;
+                        }
+                    }
+                    newGenome = genomeIndex == INVALID_INDEX;
+                    if (newGenome && added.genomeCount != 1)
+                    {
+                        throw std::invalid_argument("A new Metal creature requires its genome");
+                    }
+                }
+                else
+                {
+                    if (creatureData[targetCreature].genomeId != incoming.genomeId)
+                    {
+                        throw std::invalid_argument("Metal cell inspection cannot replace an existing creature genome");
+                    }
+                    UInt members = current.properties[index].type == CELL_PARTICLE
+                        && current.cellStates[index].creatureIndex == targetCreature ? 0 : 1;
+                    for (UInt i = 0; i < state.parameters.particleCount; ++i)
+                    {
+                        members += current.properties[i].type == CELL_PARTICLE && current.cellStates[i].creatureIndex == targetCreature;
+                    }
+                    if (updateCreature && incoming.numCells < members)
+                    {
+                        throw std::invalid_argument("Metal creature cell count is smaller than its live membership");
+                    }
+                }
+            }
+            auto nextCreatureCount = Impl::addEditCount(state.creatureCount, newCreature ? 1 : 0);
+            auto creatureScan = newCreature ? state.makeScanLevels(nextCreatureCount) : decltype(state.sensorDetectionScanLevels){};
+            Impl::EditOffsets offsets{state.creatureCount, state.genomeCount, state.genomeGeneCount, state.genomeNodeCount, state.genomeEntryCount, state.signalEntryCount};
+            if (newCreature && newGenome)
+            {
+                offsets = state.reserveEditMetadata(added);
+            }
+            else if (newCreature)
+            {
+                state.growEditPlane<CreatureStateData>(state.creatureStates, state.creatureCount, nextCreatureCount);
+                state.growEditPlane<IndexRange>(state.sensorDetectionRanges, state.creatureCount, nextCreatureCount);
+                state.growEditPlane<UInt>(state.sensorDetectionCounts, state.creatureCount, nextCreatureCount);
+                state.growEditPlane<UInt>(state.sensorDetectionCursors, state.creatureCount, nextCreatureCount);
+                state.creatureCapacity = std::max(state.creatureCapacity, nextCreatureCount);
+            }
+            auto signal = source.signalCells[0];
+            auto oldSignal = current.signalCells[index];
+            bool reuseMemory = signal.type == SIGNAL_MEMORY_CELL && oldSignal.type == SIGNAL_MEMORY_CELL;
+            if (signal.type == SIGNAL_MEMORY_CELL && !reuseMemory && !(newCreature && newGenome))
+            {
+                auto required = Impl::addEditCount(state.signalEntryCount, added.signalEntryCount);
+                state.growEditPlane<SignalEntryData>(state.signalEntries, state.signalEntryCount, required);
+            }
+            auto sensorSlot = current.sensorCellIndices[index];
+            auto privateSensor = source.sensorCellIndices[0] >= PACKED_CELL_SHARED_SLOTS;
+            if (privateSensor && sensorSlot < PACKED_CELL_SHARED_SLOTS)
+            {
+                state.reserveSensorStateStorage(state.objectCapacity, 1);
+            }
+            auto networkSlot = current.neuralNetworkIndices[index];
+            auto privateNetwork = source.neuralNetworkIndices[0] != 0;
+            if (privateNetwork && networkSlot == 0)
+            {
+                state.reserveBirthNeuralNetworks(1);
+                networkSlot = *static_cast<UInt const*>(state.birthNeuralNetworkIndices.contents);
+            }
+            auto oldRole = current.properties[index].type == CELL_PARTICLE ? oldSignal.type : INVALID_INDEX;
+            auto newRole = source.properties[0].type == CELL_PARTICLE ? signal.type : INVALID_INDEX;
+            state.reserveEditedRoles(state.sensorCount + (newRole == SIGNAL_SENSOR_CELL && oldRole != newRole),
+                state.attackerCount + (newRole == SIGNAL_ATTACKER_CELL && oldRole != newRole),
+                state.injectorCount + (newRole == SIGNAL_INJECTOR_CELL && oldRole != newRole),
+                state.muscleCount + (newRole == SIGNAL_MUSCLE_CELL && oldRole != newRole));
+            state.freeNeuralNetworkIndices.reserve(state.freeNeuralNetworkIndices.size() + 1);
+            state.freeSensorStateIndices.reserve(state.freeSensorStateIndices.size() + 1);
+            auto oldParticle = static_cast<Particle*>(state.particles.contents)[index];
+            auto oldNetworkSlot = static_cast<UInt*>(state.neuralNetworkIndices.contents)[index];
+            if (newCreature && newGenome)
+            {
+                state.appendEditMetadata(added, offsets);
+            }
+            else if (newCreature)
+            {
+                auto value = source.creatureStates[source.cellStates[0].creatureIndex];
+                auto genome = static_cast<GenomeStateData const*>(state.genomeStates.contents)[genomeIndex];
+                value.geneStart = genome.geneStart;
+                value.geneCount = genome.geneCount;
+                value.resistanceToInjection = genome.resistanceToInjection;
+                static_cast<CreatureStateData*>(state.creatureStates.contents)[targetCreature] = value;
+                state.creatureCount = nextCreatureCount;
+            }
+            else if (targetCreature != INVALID_INDEX && updateCreature)
+            {
+                auto& target = static_cast<CreatureStateData*>(state.creatureStates.contents)[targetCreature];
+                auto incoming = source.creatureStates[source.cellStates[0].creatureIndex];
+                incoming.id = target.id;
+                incoming.genomeId = target.genomeId;
+                incoming.geneStart = target.geneStart;
+                incoming.geneCount = target.geneCount;
+                incoming.resistanceToInjection = target.resistanceToInjection;
+                incoming.frontAngle = target.frontAngle;
+                incoming.active = target.active;
+                incoming.hostConfirmed = target.hostConfirmed;
+                incoming.constructorInflowCellId = BIOLOGY_NO_CONSTRUCTED_CELL;
+                target = incoming;
+            }
+            auto particle = source.particles[0];
+            auto wrap = [](float value, float size) { auto v = std::fmod(value, size); return v < 0 ? v + size : v; };
+            particle.position = {wrap(position.x, state.parameters.worldSize.x), wrap(position.y, state.parameters.worldSize.y)};
+            particle.flags = (particle.flags & ~UInt(DETACHED_PARTICLE)) | (oldParticle.flags & DETACHED_PARTICLE);
+            particle.connectionStart = oldParticle.connectionStart;
+            particle.connectionCount = oldParticle.connectionCount;
+            static_cast<Particle*>(state.particles.contents)[index] = particle;
+            static_cast<ParticleProperties*>(state.properties.contents)[index] = source.properties[0];
+            static_cast<ObjectEnergy*>(state.objectEnergies.contents)[index] = source.objectEnergies[0];
+            auto cell = source.cellStates[0];
+            cell.creatureIndex = targetCreature;
+            static_cast<CellStateData*>(state.cellStates.contents)[index] = cell;
+            static_cast<NeuralStateData*>(state.neuralStates.contents)[index] = source.neuralStates[0];
+            if (!privateNetwork)
+            {
+                networkSlot = 0;
+            }
+            if (oldNetworkSlot != 0 && oldNetworkSlot != networkSlot)
+            {
+                state.freeNeuralNetworkIndices.push_back(oldNetworkSlot);
+            }
+            static_cast<UInt*>(state.neuralNetworkIndices.contents)[index] = networkSlot;
+            if (networkSlot != 0)
+            {
+                static_cast<NeuralNetworkData*>(state.neuralNetworks.contents)[networkSlot] = source.getNeuralNetwork(0);
+            }
+            auto header = static_cast<PackedCellStorageHeader*>(state.sensorCells.contents);
+            auto indices = reinterpret_cast<UInt*>(header + 1);
+            auto oldSlot = indices[index];
+            if (privateSensor)
+            {
+                if (oldSlot >= PACKED_CELL_SHARED_SLOTS)
+                {
+                    sensorSlot = oldSlot;
+                }
+                else if (state.freeSensorStateIndices.empty())
+                {
+                    sensorSlot = header->slotCount++;
+                }
+                else
+                {
+                    sensorSlot = state.freeSensorStateIndices.back();
+                    state.freeSensorStateIndices.pop_back();
+                }
+                auto values = reinterpret_cast<SensorCellData*>(static_cast<UInt*>(state.sensorCells.contents) + header->dataOffsetWords);
+                values[sensorSlot] = source.getSensorCell(0);
+                if (state.enableSensors && oldSlot < PACKED_CELL_SHARED_SLOTS)
+                {
+                    static_cast<RandomState*>(state.sensorRandomStates.contents)[sensorSlot] = makeRandom(state.randomSeed ^ id ^ 0xd1b54a32d192ed03ull, id);
+                }
+            }
+            else
+            {
+                sensorSlot = source.sensorCellIndices[0];
+                if (oldSlot >= PACKED_CELL_SHARED_SLOTS)
+                {
+                    state.freeSensorStateIndices.push_back(oldSlot);
+                }
+            }
+            indices[index] = sensorSlot;
+            if (signal.type == SIGNAL_MEMORY_CELL)
+            {
+                auto start = reuseMemory ? oldSignal.entryStart : offsets.entries;
+                Impl::copyEditPlane<SignalEntryData>(state.signalEntries, start, added.signalEntries, added.signalEntryCount);
+                signal.entryStart = start;
+                if (!reuseMemory && !(newCreature && newGenome))
+                {
+                    state.signalEntryCount += added.signalEntryCount;
+                }
+            }
+            static_cast<SignalCellData*>(state.signalCells.contents)[index] = signal;
+            static_cast<MuscleCellData*>(state.muscleCells.contents)[index] = source.muscleCells[0];
+            if (newCreature)
+            {
+                state.sensorDetectionScanLevels = std::move(creatureScan);
+            }
+            if (state.nextEntityId != 0)
+            {
+                state.nextEntityId = added.nextEntityId == 0 ? 0 : std::max(state.nextEntityId, added.nextEntityId);
+            }
+            state.refreshEditedParticipants(oldSensors, true, index);
+            if (state.profileSteps)
+            {
+                std::clog << "metal_incremental_inspector objects=1 full_scene_rebuild=0\n";
+            }
+        }
+    }
+
+    void MetalPhysics::injectGenome(SceneBuffers buffers, std::span<UInt const> creatures)
+    {
+        @autoreleasepool
+        {
+            auto& state = *_impl;
+            for (std::size_t i = 0; i < creatures.size(); ++i)
+            {
+                if (creatures[i] >= state.creatureCount || (i != 0 && creatures[i - 1] >= creatures[i]))
+                {
+                    throw std::invalid_argument("Metal genome injection requires valid unique ordered creatures");
+                }
+            }
+            MetalPhysics staging(state.editValidationSettings());
+            staging.setScene(std::move(buffers));
+            auto& added = *staging._impl;
+            if (added.genomeCount != 1 || added.parameters.particleCount != 0 || added.creatureCount != 0 || added.energyCount != 0)
+            {
+                throw std::invalid_argument("Metal injection requires exactly one genome and no entities");
+            }
+            auto id = static_cast<GenomeStateData const*>(added.genomeStates.contents)->id;
+            auto existing = static_cast<GenomeStateData const*>(state.genomeStates.contents);
+            for (UInt i = 0; i < state.genomeCount; ++i)
+            {
+                if (existing[i].id == id)
+                {
+                    throw std::invalid_argument("Metal injection genome ID already exists");
+                }
+            }
+            if (creatures.empty())
+            {
+                return;
+            }
+            auto offsets = state.reserveEditMetadata(added);
+            state.appendEditMetadata(added, offsets);
+            auto genome = static_cast<GenomeStateData const*>(state.genomeStates.contents)[offsets.genomes];
+            auto targets = static_cast<CreatureStateData*>(state.creatureStates.contents);
+            for (auto index : creatures)
+            {
+                targets[index].genomeId = genome.id;
+                targets[index].geneStart = genome.geneStart;
+                targets[index].geneCount = genome.geneCount;
+                targets[index].resistanceToInjection = genome.resistanceToInjection;
+            }
+            if (state.profileSteps)
+            {
+                std::clog << "metal_incremental_injection creatures=" << creatures.size() << " genomes=1 full_scene_rebuild=0\n";
+            }
         }
     }
 

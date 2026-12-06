@@ -520,3 +520,25 @@ void _SimulationFacadeImpl::testOnly_syncNumberGenerator()
 {
     _worker->testOnly_syncNumberGenerator();
 }
+
+void _SimulationFacadeImpl::readContentSource(std::function<void(ContentSource const&)> const& reader)
+{
+    if (!_worker->tryReadContentSource(reader))
+    {
+        _SimulationFacade::readContentSource(reader);
+    }
+}
+
+void _SimulationFacadeImpl::setContentSource(ContentSource const& source)
+{
+    if (!_worker->trySetContentSource(source))
+    {
+        _SimulationFacade::setContentSource(source);
+    }
+    _selectionNeedsUpdate = true;
+}
+
+bool _SimulationFacadeImpl::supportsStreamedContent() const
+{
+    return _worker->supportsStreamedContent();
+}

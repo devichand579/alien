@@ -149,7 +149,7 @@ The application-facing editing controls are now implemented:
 | Dragging | Bounded asynchronous queue feeding GPU force dispatches. Static objects are excluded; paused dragging does not advance simulation time. Segment bounds and energy-particle behavior follow CUDA. |
 | Relax, reconnect, glue, cut | Manual topology edits operate directly on shared live particle/connection slots, followed by GPU incoming-edge rebuilding. They preserve reciprocal bonds and cyclic angle sectors without reconstructing the CPU world. |
 | Energy-particle inspector | Updates shared position, color, and energy fields while preserving velocity and absorption history, matching CUDA. |
-| Creation/paste, cell inspector, genome injection | Transactional reconstruction and upload of an edited description. Untouched entity random streams, absorption history, density, detached flags, creature orientation/inflow state, and ID counters are retained. These operations still require world-sized temporary storage. |
+| Creation/paste, cell inspector, genome injection | Incremental uploads and live-plane changes. Creation uploads its delta, the inspector patches one object, and injection uploads one genome for selected creatures. Unrelated random streams and sensor caches are retained; individual buffer growth still requires headroom. |
 | Cataclysm | Matches the current upstream CUDA kernel, which contains no active operations. It does not invent a new destructive simulation operator. |
 
 Failed input validation leaves the existing GPU world usable. Pasted content
@@ -199,9 +199,14 @@ attempt stopped during loading/first-step preparation on warning memory pressure
 at 5,608.8 MiB, with no added swap. It does not establish that size for these new
 controls; no further large retry was started in that memory state.
 
-Reducing world-sized storage for creation, cell inspection, and genome injection
-remains optimization work. Those operations require more memory headroom than
-compact movement/topology controls, and the packaged resource guard still applies.
+Creation, cell inspection, and genome injection now use incremental updates.
+Saves, checkpoints, undo/flashback, and Metal loads use batched object conversion
+and disk-backed replay. See [memory optimization evidence](macos-optimization.md#incremental-editing-and-streamed-persistence)
+for measurements and the remaining capacity-growth costs. The packaged resource
+guard still applies; source GUI launch modes also use the same 16 GiB, pressure,
+and added-swap limits. A guarded 2,419,611-object check completed edits,
+checkpoint save/restore, and eight GPU steps at a 6,410.9 MiB sampled peak, with
+normal pressure and no added swap. This is a short correctness/memory check.
 GPU geometry generation, broader GUI stress, hour-scale runs, more hardware, and
 long-term CUDA/Metal biological comparisons also remain open. Packaging does not
 establish completion of those tasks.

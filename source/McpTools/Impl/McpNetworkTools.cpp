@@ -1,4 +1,5 @@
 #include "McpNetworkTools.h"
+#include <Engine/Interface/SimulationFacade.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -192,6 +193,7 @@ void McpNetworkTools::downloadResource(boost::json::object const& arguments, Mcp
         .resourceVersion = resource->version,
         .resourceType = resource->resourceType,
         .downloadCache = getDownloadCache(),
+        .streamContent = _SimulationFacade::get()->supportsStreamedContent(),
     };
     _downloadTask.execute(
         [requestData](SenderId const& senderId) {
@@ -207,7 +209,7 @@ void McpNetworkTools::downloadResource(boost::json::object const& arguments, Mcp
             if (data.resourceType == NetworkResourceType_Simulation) {
                 auto& simulation = std::get<SimulationDesc>(data.resourceData);
                 auto worldSize = simulation._worldSize;
-                _context->applySimulation(std::move(simulation));
+                _context->applyStreamedSimulation(std::move(simulation), std::move(data.contentSource));
                 _context->onSelectionChanged();
                 _context->showMessage(data.resourceName);
                 return McpToolResult{

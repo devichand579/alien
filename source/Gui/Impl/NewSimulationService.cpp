@@ -49,7 +49,8 @@ std::optional<std::string> NewSimulationService::loadSimulation(
     SimulationDesc simulation,
     std::optional<std::string> const& originResourceId,
     std::optional<std::string> const& nameInLibrary,
-    std::optional<std::filesystem::path> const& localFile)
+    std::optional<std::filesystem::path> const& localFile,
+    std::shared_ptr<ContentSource> contentSource)
 {
     _PersisterFacade::get()->shutdown();
     TemporalControlService::get().clearSnapshots();
@@ -59,8 +60,16 @@ std::optional<std::string> NewSimulationService::loadSimulation(
     try {
         _SimulationFacade::get()->newSimulation(simulation._timestep, simulation._worldSize, simulation._simulationParameters);
         _SimulationFacade::get()->setRealTime(simulation._realTime);
-        TemporalControlService::get().createFlashback(simulation._mainData);
-        _SimulationFacade::get()->setSimulationDataOwned(std::move(simulation._mainData));
+        if (contentSource)
+        {
+            _SimulationFacade::get()->setContentSource(*contentSource);
+            TemporalControlService::get().createFlashback();
+        }
+        else
+        {
+            TemporalControlService::get().createFlashback(simulation._mainData);
+            _SimulationFacade::get()->setSimulationDataOwned(std::move(simulation._mainData));
+        }
         _SimulationFacade::get()->setStatisticsHistory(simulation._statistics);
     } catch (std::exception const& exception) {
         errorMessage = exception.what();
