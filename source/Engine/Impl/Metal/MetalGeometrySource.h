@@ -24,6 +24,7 @@ namespace AlienMetal
         size_t getNumObjects() const override;
         GeometryObjectData getObject(size_t index) const override;
         bool hasIndexedConnections() const override;
+        std::optional<GeometryIndexedConnectionStorage> getIndexedConnectionStorage() const override;
         uint64_t getConnectionTarget(size_t objectIndex, size_t connectionIndex) const override;
         size_t getNumEnergies() const override;
         GeometryEnergyData getEnergy(size_t index) const override;

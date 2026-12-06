@@ -97,10 +97,11 @@ file, which is not a completed checkpoint.
 
 Statistics and checkpoints are synchronous with stepping. Slow output applies
 backpressure instead of queuing more worlds in memory. Statistics are streamed
-per lineage, and one checkpoint is written at a time. Checkpoints borrow the
-current scene and statistics history; the existing serializer still constructs
-temporary statistics timelines. Checkpoint compression and CPU scene
-materialization can therefore raise the process peak.
+per lineage, and one checkpoint is written at a time. Checkpoints stream 1,024-object batches from the live GPU world and borrow the
+statistics history. The serializer still constructs temporary statistics
+timelines, and persistent genome metadata scales with the scene. Compression,
+metadata refresh, and statistics encoding can therefore raise the process peak;
+checkpoints no longer require a full CPU object description.
 
 GPU integration checks cover exact intervals, checkpoint retention and resume,
 duration and zero-step runs, output collisions, invalid arguments, overflow,

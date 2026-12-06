@@ -4,6 +4,8 @@
 #include <memory>
 #include <unordered_map>
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <Data/Descs.h>
 
 #include "GeometryBuffers.h"
@@ -45,6 +47,6 @@ private:
         uint16_t timestep = 0;
     };
     void clearLiveFlags();
-    std::unordered_map<uint64_t, RenderedActivity> _activities;
+    boost::unordered_flat_map<uint64_t, RenderedActivity> _activities;
     std::unique_ptr<Workspace> _workspace;
 };

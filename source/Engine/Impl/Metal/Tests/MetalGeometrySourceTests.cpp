@@ -281,3 +281,98 @@ TEST(MetalGeometrySourceTests, EnergyCompactionPreservesSurvivorOrderAndAppendsB
     EXPECT_EQ(2, second.getEnergy(1).id);
     EXPECT_EQ(4, second.getEnergy(2).id);
 }
+
+namespace
+{
+    class CheckedConnectionSource : public MetalGeometrySource
+    {
+    public:
+        using MetalGeometrySource::MetalGeometrySource;
+        std::optional<GeometryIndexedConnectionStorage> getIndexedConnectionStorage() const override
+        {
+            if (!borrow)
+            {
+                return std::nullopt;
+            }
+            auto storage = MetalGeometrySource::getIndexedConnectionStorage();
+            if (stride)
+            {
+                storage->stride = *stride;
+            }
+            if (truncate && !storage->data.empty())
+            {
+                storage->data = storage->data.first(storage->data.size() - 1);
+            }
+            return storage;
+        }
+        uint64_t getConnectionTarget(size_t object, size_t connection) const override
+        {
+            ++targetCalls;
+            return MetalGeometrySource::getConnectionTarget(object, connection);
+        }
+        bool borrow = true;
+        bool truncate = false;
+        std::optional<size_t> stride;
+        mutable size_t targetCalls = 0;
+    };
+}
+
+TEST(MetalGeometrySourceTests, BorrowedConnectionRowsMatchFallbackAndDoNotEscapeSnapshots)
+{
+    auto content = richScene();
+    MetalPhysics physics(PhysicsSettings{});
+    physics.setScene(MetalSceneConverter::toBuffers(content));
+    auto view = physics.getSceneView();
+    auto particles = physics.getParticles();
+    view.particles = particles;
+    auto ids = physics.getEnergyIds();
+    SimulationSelection selection;
+    std::unordered_map<uint64_t, float> glow;
+    std::vector<uint64_t> order;
+    CheckedConnectionSource source(view, ids, selection, glow, order);
+    SettingsForSimulation settings{128, 128, {}, {}};
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {128, 128}}, .shadowGrid = {{0, 0}, 2, {64, 64}}};
+    SimulationGeometryExtractor actual, fallback;
+    auto retained = _HostGeometryViewBuffers::create();
+    auto reference = _HostGeometryBuffers::create();
+    actual.copySource(retained, source, settings, 0, request);
+    EXPECT_EQ(0, source.targetCalls);
+    source.borrow = false;
+    fallback.copySource(reference, source, settings, 0, request);
+    EXPECT_GT(source.targetCalls, 0);
+    expectGeometryEqual(reference, retained);
+    particles.at(0).connectionCount = 0;
+    particles.at(1).connectionCount = 0;
+    source.borrow = true;
+    auto changed = _HostGeometryViewBuffers::create();
+    actual.copySource(changed, source, settings, 1, request);
+    EXPECT_LT(changed->getLineIndices().size(), retained->getLineIndices().size());
+    expectGeometryEqual(reference, retained);
+}
+
+TEST(MetalGeometrySourceTests, RejectsMalformedBorrowedConnectionRecords)
+{
+    auto content = richScene();
+    MetalPhysics physics(PhysicsSettings{});
+    physics.setScene(MetalSceneConverter::toBuffers(content));
+    auto ids = physics.getEnergyIds();
+    SimulationSelection selection;
+    std::unordered_map<uint64_t, float> glow;
+    std::vector<uint64_t> order;
+    CheckedConnectionSource source(physics.getSceneView(), ids, selection, glow, order);
+    SimulationGeometryExtractor extractor;
+    auto output = _HostGeometryBuffers::create();
+    SettingsForSimulation settings{128, 128, {}, {}};
+    GeometryRequest request{.visibleWorldRect = {{0, 0}, {128, 128}}};
+    for (auto stride : {size_t(0), size_t(3)})
+    {
+        source.stride = stride;
+        EXPECT_THROW(extractor.copySource(output, source, settings, 0, request), std::invalid_argument);
+    }
+    source.stride.reset();
+    source.truncate = true;
+    EXPECT_THROW(extractor.copySource(output, source, settings, 0, request), std::invalid_argument);
+    source.truncate = false;
+    EXPECT_NO_THROW(extractor.copySource(output, source, settings, 0, request));
+    EXPECT_EQ(0, source.targetCalls);
+}

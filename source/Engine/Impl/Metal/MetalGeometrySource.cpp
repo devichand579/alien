@@ -33,6 +33,12 @@ namespace AlienMetal
     {
         return true;
     }
+    std::optional<GeometryIndexedConnectionStorage> MetalGeometrySource::getIndexedConnectionStorage() const
+    {
+        static_assert(offsetof(Connection, particleIndex) == 0 && sizeof(UInt) == sizeof(uint32_t));
+        return GeometryIndexedConnectionStorage{std::as_bytes(_scene.connections), sizeof(Connection)};
+    }
+
     size_t MetalGeometrySource::getNumEnergies() const
     {
         return _scene.energies.size();
@@ -61,6 +67,7 @@ namespace AlienMetal
             .type = ObjectType(properties.type),
             .color = int(properties.color),
             .connectionCount = particle.connectionCount,
+            .connectionStart = particle.connectionStart,
             .state = {
                 .selected = _selection.getObjectSelection(energy.id),
                 .event = CellEvent(neural.event),

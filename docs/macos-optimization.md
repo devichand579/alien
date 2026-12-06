@@ -11,8 +11,8 @@ smooth large-world GUI rendering or hour-long stability.
 | --- | --- | --- |
 | Simulation readback | GPU counts, energy reductions, creature liveness, and genome color masks feed compact statistics; the CPU completes lineage metadata. Rendering and selection borrow compact shared fields. Running worlds release their CPU object cache. GPU inspection and selected-data export reconstruct only requested subsets. | Further lineage-metadata reduction, GPU selection hit tests/reductions, and GPU geometry generation. Saves now stream 1,024-object batches. Region queries and explicit legacy full-description APIs still materialize their requested data. |
 | Specialized storage | Sensor detection and packed attacker, muscle, and injector outputs grow by participant counts, including births that fit existing object capacity. Sequential emission producers share scratch. Neural payloads and sensor state use packed slots and recycled birth slots. Sensor random streams follow those private slots. | Audit other signal, state, and result planes; dense proposals retain per-object indexing in the shared scratch until it is explicitly redesigned. |
-| Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage; its per-object cache is compact and visible-only fields stay separate. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; broader GUI and hour-scale recording validation. |
-| Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. Three matched still views were compared with NVIDIA, and a 2.42-million-object camera run completed over seventeen minutes. | Hour-scale large-world validation, profiling of rebuild-heavy views, broader matched scenes, and motion comparisons. |
+| Rendering transfers | Supported Apple integrated GPUs import retained, page-aligned geometry snapshots directly, removing the final host-to-Vulkan copy for eligible planes. Other uploads use coherent mapped geometry or staging. Background updates and picture rendering retain immutable extraction storage; its per-object cache is compact, visible fields feed vertices directly, and outline scratch follows eligible solids. Metal connections are borrowed with a small solid-traversal cache. | GPU geometry generation and removal of the remaining CPU topology, culling, smoothing, and output working storage; broader GUI and hour-scale recording validation. |
+| Hardware lighting | A pinned experimental MoltenVK backend runs the existing hardware shaders. Compatible completed scenes refit their acceleration structures, with exact activity-mask checks and periodic rebuilds. Three matched still views were compared with NVIDIA, and a historical 2.42-million-object camera run completed over seventeen minutes. | Hour-scale large-world validation, profiling of rebuild-heavy views, broader matched scenes, and motion comparisons. |
 | History and checkpoints | Undo and flashback stream compressed GPU-backed object batches to temporary files. Restore validates disk-backed records and fills one GPU world in batches, retaining a disk rollback snapshot. Undo retains at most 20 states / 2 GiB, with a separate 2 GiB flashback limit. | Larger GUI and long-duration checkpoint validation; persistent genome metadata and compact ID indices still scale with world size. |
 | Recording and analysis | Video queues at most four frames. macOS FFmpeg also limits conversion to one thread and video encoding to two threads. The CLI streams per-lineage statistics and one checkpoint at a time, with bounded checkpoint retention and a streaming CSV reader. Saving converts selected history directly to encoded timelines and moves unique color timelines into deduplication storage. | Hour-scale validation, larger recording headroom, GUI recording stress, and bounded statistics-encoding scratch. |
 
@@ -1290,3 +1290,64 @@ energy, creature, and genome record matched before encoding, after decoding,
 and after GPU restore. It peaked at 2,433.9 MiB with normal pressure and no added
 swap. This validates the cloud codec without publishing a resource; reports use
 `streamed-806k-cloud-checksum`.
+
+
+## Borrowed topology and compact geometry workspace
+
+Metal geometry extraction now borrows the live, strided connection table while
+holding the simulation lock. It copies only the visible solid rows that benefit
+from repeated outline traversal into a compact 32-bit cache. Other backends and
+sources without the borrowed view retain an indexed fallback. Every live target
+is still checked before topology generation; malformed record strides and ranges
+are rejected. Borrowed simulation storage never escapes into a completed render
+snapshot.
+
+Vertex emission now consumes visible fields directly during object gathering,
+removing the separate world-sized visible-detail array. Activity history uses a
+flat integer-key table and a single lookup per cell. Solid smoothing keeps two
+position arrays only for eligible visible solids, retaining the original four
+passes, bend rules, and maximum displacement. Nonmoving and offscreen objects
+keep their original positions. The compact topology header is 64 bytes per
+object, down from 72 bytes. These changes preserve simulation operators and the
+rendering/shading model; geometry processing is still on the CPU.
+
+A guarded native-ray-query check on the same 806,537-object world rendered 15
+960 x 540 offscreen frames and advanced 15 real Metal physics steps. It cycled
+through full-world, 4x, and 16x camera views. Three matched PNGs were byte-for-byte
+identical before and after the change. API and shader validation were enabled.
+
+| View | Prior median extraction | Compact workspace | Prior median full render | Compact workspace |
+| --- | ---: | ---: | ---: | ---: |
+| Full world | 304.02 ms | 217.94 ms | 727.61 ms | 639.84 ms |
+| 4x | 69.23 ms | 52.55 ms | 213.58 ms | 190.23 ms |
+| 16x | 53.21 ms | 36.21 ms | 140.92 ms | 123.31 ms |
+
+Medians exclude the first three frames and use four samples per view. Sampled
+process peak fell from 3,659.5 to 3,510.5 MiB (149.0 MiB); both runs stayed at
+normal memory pressure and added no swap. This is a short composite GPU-rendering
+check, including offscreen pixel readback, rather than a live desktop FPS or
+sustained throughput guarantee. An intermediate version that borrowed all solid
+rows without a compact traversal cache reduced memory but slowed geometry; that
+version was replaced before publication.
+
+The profiling switch `ALIEN_GEOMETRY_PROFILE=1` reports extraction phases and
+workspace capacities. After vertex emission was merged into gathering, compare
+the sum of gather and vertex time across revisions; total time remains directly
+comparable. Reports and PNGs use the `geometry-borrow-*` and
+`geometry-solid-cache-*` prefixes under
+`build-agent-tools/mac-package-validation/`.
+
+Five affected Mac CTest groups passed, covering geometry, extraction lifetime,
+worker behavior, facade behavior, and rendering. New cases compare borrowed and
+fallback topology, retain snapshots while source connections change, and reject
+malformed shared records. The seven shared geometry-transfer cases also passed
+against actual CUDA geometry on `apache_proxy`, including solid smoothing,
+periodic boundaries, colors, selection/events, shadows, and activity history;
+19 engine-interface checks passed there as well.
+
+A separate 2,419,611-object native-driver attempt rendered four 1920 x 1080 frames
+and advanced at least three GPU steps before warning system pressure stopped the owned
+process. The sampled peak was 6,333.1 MiB and system swap did not increase.
+Pressure returned to normal afterward. This does not establish sustained
+large-world GUI stability. Further GPU geometry generation and longer runs remain
+open; the system-pressure guard takes precedence over the 16 GiB ceiling.
