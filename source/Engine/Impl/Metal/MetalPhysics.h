@@ -181,6 +181,7 @@ namespace AlienMetal
         float attackerSizeProtection = 0;
         std::array<float, COLOR_COUNT> sensorRadius{255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
         bool forceCellFunctionExecution = false;
+        UInt genomeGrowthReserveBytes = 32u * 1024 * 1024;
         std::array<float, COLOR_COUNT> maxRawEnergyConversion{0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
         std::array<float, COLOR_COUNT> minCellEnergy{50, 50, 50, 50, 50, 50, 50, 50, 50, 50};
         std::array<float, COLOR_COUNT> maxRawEnergyConductivity{3, 3, 3, 3, 3, 3, 3, 3, 3, 3};

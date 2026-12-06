@@ -1806,16 +1806,37 @@ namespace AlienMetal
                     }
                 }
             }
-            auto newGenomeGenes = uploadPlane(sourceGenomeGenes, owned != nullptr ? &owned->genomeGenes : nullptr, 0);
-            auto newGenomeStates = uploadPlane(sourceGenomeStates, owned != nullptr ? &owned->genomeStates : nullptr, sizeof(GenomeStateData));
-            auto newGenomeNodes = uploadPlane(sourceGenomeNodes, owned != nullptr ? &owned->genomeNodes : nullptr, sizeof(GenomeNodeTemplate));
-            auto newGenomeEntries = uploadPlane(sourceGenomeEntries, owned != nullptr ? &owned->genomeEntries : nullptr, 0);
-            auto newConstructorGenes = uploadPlane(sourceConstructorGenes, owned != nullptr ? &owned->constructorGenes : nullptr, 0);
-            auto newConstructorNodes = uploadPlane(sourceConstructorNodes, owned != nullptr ? &owned->constructorNodes : nullptr, 0);
+            auto newGenomeGenes = uploadPlane(
+                sourceGenomeGenes,
+                owned != nullptr ? &owned->genomeGenes : nullptr,
+                genomeReservationBytes(sourceGenomeGenes.size(), sizeof(GenomeGeneData)));
+            auto newGenomeStates = uploadPlane(
+                sourceGenomeStates,
+                owned != nullptr ? &owned->genomeStates : nullptr,
+                genomeReservationBytes(sourceGenomeStates.size(), sizeof(GenomeStateData)));
+            auto newGenomeNodes = uploadPlane(
+                sourceGenomeNodes,
+                owned != nullptr ? &owned->genomeNodes : nullptr,
+                genomeReservationBytes(sourceGenomeNodes.size(), sizeof(GenomeNodeTemplate)));
+            auto newGenomeEntries = uploadPlane(
+                sourceGenomeEntries,
+                owned != nullptr ? &owned->genomeEntries : nullptr,
+                genomeReservationBytes(sourceGenomeEntries.size(), sizeof(SignalEntryData)));
+            auto newConstructorGenes = uploadPlane(
+                sourceConstructorGenes,
+                owned != nullptr ? &owned->constructorGenes : nullptr,
+                genomeReservationBytes(sourceConstructorGenes.size(), sizeof(ConstructorGeneData)));
+            auto newConstructorNodes = uploadPlane(
+                sourceConstructorNodes,
+                owned != nullptr ? &owned->constructorNodes : nullptr,
+                genomeReservationBytes(sourceConstructorNodes.size(), sizeof(ConstructorNodeData)));
             auto newConstructorCompleted = makeBuffer(enableConstructorPreparation ? source.size() * sizeof(UInt) : 0);
             auto newConstructorRemaining = makeBuffer(sizeof(UInt));
             auto newConstructorRequests = makeBuffer(CONSTRUCTOR_REQUEST_COUNT * sizeof(UInt));
-            auto newGeneNodeCounts = uploadPlane(sourceGeneNodeCounts, owned != nullptr ? &owned->geneNodeCounts : nullptr, 0);
+            auto newGeneNodeCounts = uploadPlane(
+                sourceGeneNodeCounts,
+                owned != nullptr ? &owned->geneNodeCounts : nullptr,
+                genomeReservationBytes(sourceGeneNodeCounts.size(), sizeof(UInt)));
             UploadVector<CellStateData> newCellData(source.size());
             if (!sourceCellStates.empty())
             {
@@ -3137,6 +3158,22 @@ namespace AlienMetal
             }
         }
 
+        std::size_t genomeReservationBytes(std::uint64_t count, std::size_t stride) const
+        {
+            if (count >= INVALID_INDEX)
+            {
+                throw std::length_error("Metal genome capacity exceeds the index limit");
+            }
+            auto capacity = count;
+            if (enableGenomeMutation && count != 0 && configuration.genomeGrowthReserveBytes != 0)
+            {
+                auto budget = std::min(std::uint64_t(configuration.genomeGrowthReserveBytes), std::uint64_t(32) * 1024 * 1024);
+                auto spare = std::min(std::max(count / 8, std::uint64_t(32)), budget / stride);
+                capacity += std::min(spare, std::uint64_t(INVALID_INDEX - 1) - count);
+            }
+            return std::max(stride, std::size_t(capacity) * stride);
+        }
+
         PhysicsSettings editValidationSettings() const
         {
             auto settings = configuration;
@@ -3145,6 +3182,7 @@ namespace AlienMetal
             settings.worldHeight = extent;
             settings.layers.clear();
             settings.sources.clear();
+            settings.genomeGrowthReserveBytes = 0;
             return settings;
         }
 
@@ -5099,7 +5137,7 @@ namespace AlienMetal
                 {
                     if (required * size > buffer.length)
                     {
-                        growthBytes += required * size;
+                        growthBytes += genomeReservationBytes(required, size);
                     }
                 };
                 accountGrowth(genomeStates, newGenomes, sizeof(GenomeStateData));
@@ -5118,9 +5156,13 @@ namespace AlienMetal
             }
             auto grow = [&](id<MTLBuffer> __strong& buffer, std::uint64_t required, UInt previous, std::size_t size)
             {
+                if (required * size <= buffer.length)
+                {
+                    return;
+                }
                 @autoreleasepool
                 {
-                    auto bytes = std::max(std::uint64_t(size), required * size);
+                    auto bytes = std::max(std::size_t(size), genomeReservationBytes(required, size));
                     if (bytes > buffer.length)
                     {
                         auto replacement = makeBuffer(std::size_t(bytes));

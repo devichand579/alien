@@ -1292,6 +1292,36 @@ swap. This validates the cloud codec without publishing a resource; reports use
 `streamed-806k-cloud-checksum`.
 
 
+## Bounded genome growth headroom
+
+Genome metadata buffers now reserve a small amount of reusable capacity when
+mutation is enabled. Each plane reserves one eighth of its element count, with
+a minimum of 32 extra elements and a maximum of 32 MiB of spare storage. Empty
+planes keep their required binding size. Validation-only staging worlds disable
+the reserve. Live counts, exported data, mutation allocation limits, and random
+streams do not include the spare capacity.
+
+Small mutation batches can therefore reuse the existing buffers instead of
+repeatedly replacing and copying the large genome-node table. A plane grows only
+when the required elements exceed its current capacity, and replacement still
+copies and releases one plane at a time. This reduces allocation frequency; it
+does not make an evolving world's total memory constant or eliminate a future
+replacement peak when the reserve is exhausted.
+
+A regression compares exact-capacity and reserved worlds after each of eight
+GPU steps for three genome sizes, including memory signal entries and active
+mutations. All scene descriptions must remain equal. The small-genome case also
+checks that the original node buffer survives the mutation batches.
+
+All 58 Mac CTest groups passed with Metal API and shader validation, normal
+pressure, and no added swap. A subsequent 2,419,611-object CLI check completed
+eight GPU steps and saved its result, peaking at 5,777.2 MiB. The first mutation
+batch requested three new genomes and reported `growth_mib=0`; the old allocation
+path replaced about 581 MiB across its genome planes at that batch. This short
+check validates reuse and the save path, not sustained memory or GUI throughput.
+Reports use the `genome-reserve-*` prefix under
+`build-agent-tools/mac-package-validation/`.
+
 ## Borrowed topology and compact geometry workspace
 
 Metal geometry extraction now borrows the live, strided connection table while

@@ -5605,3 +5605,37 @@ TEST(MetalConstructorBirthTests, removedSensorSlotsAreRecycledWithNewIdentityRan
     EXPECT_NE(0, std::memcmp(&oldStream, &actual, sizeof(actual)));
     checkGraph(physics);
 }
+
+TEST(MetalConstructorBirthTests, genomeHeadroomKeepsMutationResultsIdenticalToExactCapacity)
+{
+    for (auto count : {2, 17, 65})
+    {
+        SCOPED_TRACE(count);
+        std::vector<NodeDesc> nodes(count, NodeDesc().referenceAngle(17));
+        nodes.back()._cellType = MemoryGenomeDesc().mode(SignalStorageGenomeDesc())
+            .signalEntries({SignalEntryGenomeDesc().channels({0.75f, -0.5f, 0, 0, 0, 0, 0, 0})});
+        auto input = rootScene(nodes);
+        input._creatures.at(0)._mutationState = MutationState_NotMutated;
+        input._genomes.at(0)._mutationRates._neuronMutations.at(0)._nodeProbability = 0.5f;
+        auto config = allocationSettings();
+        config.randomSeed = 17;
+        MetalPhysics reserved(config);
+        config.genomeGrowthReserveBytes = 0;
+        MetalPhysics exact(config);
+        auto buffers = MetalSceneConverter::toBuffers(input);
+        upload(reserved, buffers);
+        upload(exact, buffers);
+        auto initial = reserved.getSceneView().genomeNodes.data();
+        for (int step = 0; step < 8; ++step)
+        {
+            reserved.step();
+            exact.step();
+            EXPECT_EQ(readback(input, exact), readback(input, reserved));
+        }
+        EXPECT_GT(reserved.getGenomeStates().size(), input._genomes.size());
+        if (count == 2)
+        {
+            EXPECT_EQ(initial, reserved.getSceneView().genomeNodes.data());
+        }
+    }
+}

@@ -138,6 +138,7 @@ namespace AlienMetal
         settings.worldHeight = extent;
         settings.layers.clear();
         settings.sources.clear();
+        settings.genomeGrowthReserveBytes = 0;
         MetalPhysics validator(settings);
         validator.setScene(MetalSceneConverter::toBuffers(_metadata));
         objectBatches(
